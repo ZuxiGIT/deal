@@ -17,3 +17,5 @@ avoid checkout assumptions. Distribution scripts stay outside the development ga
 - Tests compile to build/test-classes; coverage counts build/deal only and enforces
   unrounded 90% line/80% branch minima. Stateful tests require Python/Hypothesis from
   test/requirements.txt; missing dependencies fail, never skip.
+
+parity-js.sh is the ArkTS-vs-JVM js-backend parity harness (see test/parity/AGENTS.md); it stays standalone until the ArkTS compiler passes `compare`, then joins gate-manifest.sh. The JVM compiler is the authority for goldens; never weaken a comparison to let a divergence pass.

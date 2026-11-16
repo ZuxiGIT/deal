@@ -1,0 +1,26 @@
+// @spec: Parity — Control flow
+// @description: Compile-ok if/else, while loop and arithmetic
+// @expected: compile-ok
+// @features: control-flow, arithmetic
+
+export function classify(value: number): string {
+  if (value > 0) {
+    return "positive";
+  } else {
+    return "non-positive";
+  }
+}
+
+export function sum(limit: number): number {
+  let total: number = 0;
+  let i: number = 0;
+  while (i < limit) {
+    total = total + i;
+    i = i + 1;
+  }
+  return total;
+}
+
+export function main(): null {
+  return null;
+}
