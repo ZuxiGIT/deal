@@ -51,8 +51,8 @@ export class CompilerDiagnostic {
         || r.endLine < r.startLine
         || (r.endLine === r.startLine && r.endColumn < r.startColumn);
       if (invalidPositions) {
-        const sLine = Math.max(1, r.startLine);
-        const sCol = Math.max(1, r.startColumn);
+        const sLine: Int = r.startLine < 1 ? 1 as Int : r.startLine;
+        const sCol: Int = r.startColumn < 1 ? 1 as Int : r.startColumn;
         r = new DiagnosticRange(r.file, sLine, sCol, sLine, sCol,
           r.startScalarOffset, r.startScalarOffset, 0, r.origin);
         normalizedNotes.push(new DiagnosticNote('internal range defect: invalid line or column positions', null));

@@ -4,18 +4,18 @@ import { TokenType } from '../ast/token-type';
 import { DiagnosticRange, RangeOrigin } from '../diagnostics/range';
 
 export class Token {
-  static readonly UNKNOWN_OFFSET: number = -1;
+  static readonly UNKNOWN_OFFSET: Int = -1 as Int;
 
   readonly type: TokenType;
   readonly lexeme: string;
-  readonly line: number;
-  readonly column: number;
-  readonly length: number;
-  readonly startScalarOffset: number;
-  readonly scalarLength: number;
+  readonly line: Int;
+  readonly column: Int;
+  readonly length: Int;
+  readonly startScalarOffset: Int;
+  readonly scalarLength: Int;
 
-  constructor(type: TokenType, lexeme: string, line: number, column: number, length: number,
-              startScalarOffset: number, scalarLength: number) {
+  constructor(type: TokenType, lexeme: string, line: Int, column: Int, length: Int,
+              startScalarOffset: Int, scalarLength: Int) {
     if (type === null) {
       throw new Error('type must not be null');
     }
@@ -44,7 +44,7 @@ export class Token {
     return this.startScalarOffset >= 0 && this.scalarLength >= 0;
   }
 
-  endScalarOffset(): number {
+  endScalarOffset(): Int {
     return this.hasScalarOffsets() ? this.startScalarOffset + this.scalarLength : Token.UNKNOWN_OFFSET;
   }
 

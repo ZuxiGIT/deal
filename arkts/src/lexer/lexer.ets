@@ -58,12 +58,12 @@ export class Lexer {
   private readonly cursor: ScalarSourceCursor;
   private readonly diagnostics: CompilerDiagnostic[] = [];
   private readonly directiveEvents: CompilerDirective[] = [];
-  private readonly pendingDeclarationRun: number[] = [];
-  private nonCommentTokenCount: number = 0;
-  private pos: number = 0;
-  private tokenStartLine: number = 0;
-  private tokenStartCol: number = 0;
-  private tokenStartScalarOffset: number = 0;
+  private readonly pendingDeclarationRun: Int[] = [];
+  private nonCommentTokenCount: Int = 0;
+  private pos: Int = 0;
+  private tokenStartLine: Int = 0;
+  private tokenStartCol: Int = 0;
+  private tokenStartScalarOffset: Int = 0;
 
   constructor(source: string, file: string) {
     this.source = source;
@@ -96,7 +96,7 @@ export class Lexer {
   // Token dispatch
   // =========================================================================
 
-  private nextToken(nextTokenIndex: number): Token | null {
+  private nextToken(nextTokenIndex: Int): Token | null {
     this.skipWhitespaceAndComments();
     if (this.pos >= this.source.length) {
       return null;
@@ -123,7 +123,7 @@ export class Lexer {
     if (token !== null) {
       // D3: anchor before clear before token emission.
       if (this.pendingDeclarationRun.length > 0) {
-        for (let i = 0; i < this.pendingDeclarationRun.length; i++) {
+        for (let i: Int = 0; i < this.pendingDeclarationRun.length; i++) {
           const eventIndex = this.pendingDeclarationRun[i];
           this.directiveEvents[eventIndex] =
             this.directiveEvents[eventIndex].withDeclarationAnchor(nextTokenIndex);
@@ -224,7 +224,7 @@ export class Lexer {
 
     // D2 step 2: the five fixed alternatives in the fixed order.
     let matched: DirectiveName | null = null;
-    for (let i = 0; i < Lexer.FIXED_NAMES.length; i++) {
+    for (let i: Int = 0; i < Lexer.FIXED_NAMES.length; i++) {
       const candidate = Lexer.FIXED_NAMES[i];
       if (this.tryMatchLiteral(candidate.text)) {
         matched = candidate;
@@ -313,7 +313,7 @@ export class Lexer {
   private tryMatchLiteral(literal: string): boolean {
     const mark = this.cursor.mark();
     let matchedAll = true;
-    for (let i = 0; i < literal.length; i++) {
+    for (let i: Int = 0; i < literal.length; i++) {
       if (this.cursor.peekScalar() !== literal.charCodeAt(i)) {
         matchedAll = false;
         break;
@@ -374,9 +374,9 @@ export class Lexer {
   }
 
   private skipBlockComment(): void {
-    const startLine = this.cursor.line();
-    const startCol = this.cursor.column();
-    const startOffset = this.cursor.scalarOffset();
+    const startLine: Int = this.cursor.line();
+    const startCol: Int = this.cursor.column();
+    const startOffset: Int = this.cursor.scalarOffset();
     this.bump(); // first /
     this.bump(); // *
 
@@ -418,7 +418,7 @@ export class Lexer {
   // =========================================================================
 
   private readNumber(): Token {
-    const startPos = this.pos;
+    const startPos: Int = this.pos;
     let hasDot = false;
     let hasExponent = false;
 
@@ -462,7 +462,7 @@ export class Lexer {
     // Exponent part
     if (this.pos < this.source.length
         && (this.source.charCodeAt(this.pos) === 0x65 || this.source.charCodeAt(this.pos) === 0x45)) {
-      let lookahead = this.pos + 1;
+      let lookahead: Int = this.pos + 1;
       if (lookahead < this.source.length) {
         const nc = this.source.charCodeAt(lookahead);
         if (nc === 0x2B || nc === 0x2D) {
@@ -507,7 +507,7 @@ export class Lexer {
   // =========================================================================
 
   private readString(): Token {
-    const startPos = this.pos;
+    const startPos: Int = this.pos;
     const quote = this.source.charCodeAt(this.pos);
     this.bump(); // opening quote
 
@@ -544,7 +544,7 @@ export class Lexer {
         if (escaped !== 0x6E && escaped !== 0x74 && escaped !== 0x5C
             && escaped !== 0x22 && escaped !== 0x27) {
           this.error(DiagnosticCode.E1052,
-            'Unsupported string escape: \\' + escaped,
+            'Unsupported string escape: \\' + String.fromCharCode(escaped),
             this.tokenStartRange());
         }
         this.bump(); // the escaped character
@@ -570,7 +570,7 @@ export class Lexer {
 
   private readTemplateLiteral(): Token {
     this.bump(); // opening backtick
-    const contentStart = this.pos;
+    const contentStart: Int = this.pos;
 
     const scan = TemplateScanner.scan(this.source, contentStart);
     this.reportTemplateTrailingBackslashes(scan);
@@ -612,7 +612,7 @@ export class Lexer {
       return;
     }
     const entry = this.cursor.mark();
-    for (let i = 0; i < scan.violations.length; i++) {
+    for (let i: Int = 0; i < scan.violations.length; i++) {
       const violation = scan.violations[i];
       const start = this.markAt(violation.start);
       const end = this.markAt(violation.end);
@@ -633,12 +633,12 @@ export class Lexer {
     return "Invalid template literal: trailing backslashes before '${' must form pairs";
   }
 
-  private markAt(utf16Index: number): ScalarCursorMark {
+  private markAt(utf16Index: Int): ScalarCursorMark {
     this.advanceTo(utf16Index);
     return this.cursor.mark();
   }
 
-  private advanceTo(utf16Index: number): void {
+  private advanceTo(utf16Index: Int): void {
     while (this.pos < utf16Index && this.pos < this.source.length) {
       this.bump();
     }
@@ -649,7 +649,7 @@ export class Lexer {
   // =========================================================================
 
   private readIdentifierOrKeyword(): Token {
-    const startPos = this.pos;
+    const startPos: Int = this.pos;
     this.bump(); // first char
     while (this.pos < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) {
       this.bump();
@@ -819,7 +819,7 @@ export class Lexer {
 
     // E1001 = the offending single scalar (D5): the range covers exactly the
     // scalar at the current cursor position, before it is consumed.
-    this.error(DiagnosticCode.E1001, "Unrecognized character: '" + c + "'",
+    this.error(DiagnosticCode.E1001, "Unrecognized character: '" + String.fromCharCode(c) + "'",
       this.singleScalarRange(this.cursor.line(), this.cursor.column(), this.cursor.scalarOffset()));
     this.bump();
     return null;
@@ -874,7 +874,7 @@ export class Lexer {
   }
 
   private makeToken(type: TokenType, lexeme: string): Token {
-    const scalarLen = this.cursor.scalarOffset() - this.tokenStartScalarOffset;
+    const scalarLen: Int = this.cursor.scalarOffset() - this.tokenStartScalarOffset;
     return new Token(type, lexeme, this.tokenStartLine, this.tokenStartCol,
       lexeme.length, this.tokenStartScalarOffset, scalarLen);
   }
@@ -897,14 +897,14 @@ export class Lexer {
     return this.rangeFromStart(this.tokenStartLine, this.tokenStartCol, this.tokenStartScalarOffset);
   }
 
-  private rangeFromStart(startLine: number, startCol: number, startOffset: number): DiagnosticRange {
-    const endOffset = this.cursor.scalarOffset();
+  private rangeFromStart(startLine: Int, startCol: Int, startOffset: Int): DiagnosticRange {
+    const endOffset: Int = this.cursor.scalarOffset();
     return new DiagnosticRange(this.file, startLine, startCol,
       this.cursor.line(), this.cursor.column(), startOffset, endOffset,
       endOffset - startOffset, RangeOrigin.SOURCE);
   }
 
-  private singleScalarRange(line: number, col: number, offset: number): DiagnosticRange {
+  private singleScalarRange(line: Int, col: Int, offset: Int): DiagnosticRange {
     return new DiagnosticRange(this.file, line, col, line, col + 1,
       offset, offset + 1, 1, RangeOrigin.SOURCE);
   }

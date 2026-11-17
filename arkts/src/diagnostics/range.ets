@@ -14,18 +14,18 @@ export class RangeOrigin {
 
 export class DiagnosticRange {
   readonly file: string;
-  readonly startLine: number;
-  readonly startColumn: number;
-  readonly endLine: number;
-  readonly endColumn: number;
-  readonly startScalarOffset: number;
-  readonly endScalarOffset: number;
-  readonly scalarLength: number;
+  readonly startLine: Int;
+  readonly startColumn: Int;
+  readonly endLine: Int;
+  readonly endColumn: Int;
+  readonly startScalarOffset: Int;
+  readonly endScalarOffset: Int;
+  readonly scalarLength: Int;
   readonly origin: RangeOrigin;
 
-  constructor(file: string, startLine: number, startColumn: number, endLine: number,
-              endColumn: number, startScalarOffset: number, endScalarOffset: number,
-              scalarLength: number, origin: RangeOrigin) {
+  constructor(file: string, startLine: Int, startColumn: Int, endLine: Int,
+              endColumn: Int, startScalarOffset: Int, endScalarOffset: Int,
+              scalarLength: Int, origin: RangeOrigin) {
     this.file = file;
     this.startLine = startLine;
     this.startColumn = startColumn;
@@ -39,7 +39,7 @@ export class DiagnosticRange {
 
   static synthetic(file: string): DiagnosticRange {
     return new DiagnosticRange(file === null ? '' : file,
-      1, 1, 1, 1, 0, 0, 0, RangeOrigin.SYNTHETIC);
+      1 as Int, 1 as Int, 1 as Int, 1 as Int, 0 as Int, 0 as Int, 0 as Int, RangeOrigin.SYNTHETIC);
   }
 
   hasScalarOffsets(): boolean {

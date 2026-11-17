@@ -28,12 +28,12 @@ export class TemplateDelimiter {
 }
 
 export class TemplateSegment {
-  readonly start: number;
-  readonly end: number;
+  readonly start: Int;
+  readonly end: Int;
   readonly interpolation: boolean;
   readonly unterminated: boolean;
 
-  constructor(start: number, end: number, interpolation: boolean, unterminated: boolean) {
+  constructor(start: Int, end: Int, interpolation: boolean, unterminated: boolean) {
     this.start = start;
     this.end = end;
     this.interpolation = interpolation;
@@ -42,11 +42,11 @@ export class TemplateSegment {
 }
 
 export class TemplateViolation {
-  readonly start: number;
-  readonly end: number;
+  readonly start: Int;
+  readonly end: Int;
   readonly delimiter: TemplateDelimiter;
 
-  constructor(start: number, end: number, delimiter: TemplateDelimiter) {
+  constructor(start: Int, end: Int, delimiter: TemplateDelimiter) {
     this.start = start;
     this.end = end;
     this.delimiter = delimiter;
@@ -55,11 +55,11 @@ export class TemplateViolation {
 
 export class TemplateScan {
   readonly status: ScanStatus;
-  readonly endIndex: number;
+  readonly endIndex: Int;
   readonly segments: TemplateSegment[];
   readonly violations: TemplateViolation[];
 
-  constructor(status: ScanStatus, endIndex: number, segments: TemplateSegment[],
+  constructor(status: ScanStatus, endIndex: Int, segments: TemplateSegment[],
               violations: TemplateViolation[]) {
     this.status = status;
     this.endIndex = endIndex;
@@ -71,10 +71,10 @@ export class TemplateScan {
 class InterpolationScan {
   readonly terminated: boolean;
   readonly status: ScanStatus | null;
-  readonly index: number;
-  readonly outerTerminator: number;
+  readonly index: Int;
+  readonly outerTerminator: Int;
 
-  constructor(terminated: boolean, status: ScanStatus | null, index: number, outerTerminator: number) {
+  constructor(terminated: boolean, status: ScanStatus | null, index: Int, outerTerminator: Int) {
     this.terminated = terminated;
     this.status = status;
     this.index = index;
@@ -83,14 +83,14 @@ class InterpolationScan {
 }
 
 export class TemplateScanner {
-  static scan(source: string, start: number): TemplateScan {
+  static scan(source: string, start: Int): TemplateScan {
     return TemplateScanner.scanContent(source, start);
   }
 
-  private static scanContent(source: string, start: number): TemplateScan {
+  private static scanContent(source: string, start: Int): TemplateScan {
     const segments: TemplateSegment[] = [];
     const violations: TemplateViolation[] = [];
-    let pos = Math.max(0, start);
+    let pos: Int = start < 0 ? 0 as Int : start;
     let textStart = pos;
 
     while (pos < source.length) {
@@ -150,7 +150,7 @@ export class TemplateScanner {
     return new TemplateScan(ScanStatus.EOF, pos, segments.slice(), violations.slice());
   }
 
-  private static invalidEscape(source: string, pos: number, next: string): boolean {
+  private static invalidEscape(source: string, pos: Int, next: Int): boolean {
     if (next >= 0x31 && next <= 0x39) {
       return true;
     }
@@ -159,17 +159,17 @@ export class TemplateScanner {
         && source.charCodeAt(pos + 1) >= 0x30 && source.charCodeAt(pos + 1) <= 0x39;
     }
     if (next === 0x78) {
-      return !TemplateScanner.hexDigits(source, pos + 1, 2);
+      return !TemplateScanner.hexDigits(source, pos + 1, 2 as Int);
     }
     if (next !== 0x75) {
       return false;
     }
     if (pos + 1 >= source.length || source.charCodeAt(pos + 1) !== 0x7B) {
-      return !TemplateScanner.hexDigits(source, pos + 1, 4);
+      return !TemplateScanner.hexDigits(source, pos + 1, 4 as Int);
     }
-    let i = pos + 2;
-    let value = 0;
-    let digits = 0;
+    let i: Int = pos + 2;
+    let value: number = 0;
+    let digits: Int = 0;
     while (i < source.length && TemplateScanner.hex(source.charCodeAt(i)) >= 0) {
       value = Math.min(0x110000, value * 16 + TemplateScanner.hex(source.charCodeAt(i)));
       i++;
@@ -178,11 +178,11 @@ export class TemplateScanner {
     return digits === 0 || value > 0x10ffff || i >= source.length || source.charCodeAt(i) !== 0x7D;
   }
 
-  private static hexDigits(source: string, start: number, count: number): boolean {
+  private static hexDigits(source: string, start: Int, count: Int): boolean {
     if (start + count > source.length) {
       return false;
     }
-    for (let i = start; i < start + count; i++) {
+    for (let i: Int = start; i < start + count; i++) {
       if (TemplateScanner.hex(source.charCodeAt(i)) < 0) {
         return false;
       }
@@ -190,21 +190,21 @@ export class TemplateScanner {
     return true;
   }
 
-  private static hex(c: string): number {
+  private static hex(c: Int): Int {
     if (c >= 0x30 && c <= 0x39) {
-      return c.charCodeAt(0) - '0'.charCodeAt(0);
+      return c - 0x30;
     }
     if (c >= 0x61 && c <= 0x66) {
-      return c.charCodeAt(0) - 'a'.charCodeAt(0) + 10;
+      return c - 0x61 + 10;
     }
     if (c >= 0x41 && c <= 0x46) {
-      return c.charCodeAt(0) - 'A'.charCodeAt(0) + 10;
+      return c - 0x41 + 10;
     }
-    return -1;
+    return -1 as Int;
   }
 
-  private static recordTrailingBackslashes(source: string, textStart: number, delimiterStart: number,
-                                           delimiterEnd: number, delimiter: TemplateDelimiter,
+  private static recordTrailingBackslashes(source: string, textStart: Int, delimiterStart: Int,
+                                           delimiterEnd: Int, delimiter: TemplateDelimiter,
                                            violations: TemplateViolation[]): void {
     let runStart = delimiterStart;
     while (runStart > textStart && source.charCodeAt(runStart - 1) === 0x5C) {
@@ -215,7 +215,7 @@ export class TemplateScanner {
     }
   }
 
-  private static scanInterpolation(source: string, start: number): InterpolationScan {
+  private static scanInterpolation(source: string, start: Int): InterpolationScan {
     let pos = start;
     let depth = 0;
 
@@ -265,13 +265,13 @@ export class TemplateScanner {
     return new InterpolationScan(false, ScanStatus.UNTERMINATED_INTERPOLATION, pos, -1);
   }
 
-  private static addText(segments: TemplateSegment[], start: number, end: number): void {
+  private static addText(segments: TemplateSegment[], start: Int, end: Int): void {
     if (end > start) {
       segments.push(new TemplateSegment(start, end, false, false));
     }
   }
 
-  private static skipQuoted(source: string, start: number): number {
+  private static skipQuoted(source: string, start: Int): Int {
     const quote = source.charCodeAt(start);
     let pos = start + 1;
     while (pos < source.length) {
@@ -288,7 +288,7 @@ export class TemplateScanner {
     return pos;
   }
 
-  private static skipLineComment(source: string, start: number): number {
+  private static skipLineComment(source: string, start: Int): Int {
     let pos = start + 2;
     while (pos < source.length) {
       const c = source.charCodeAt(pos);
@@ -300,7 +300,7 @@ export class TemplateScanner {
     return pos;
   }
 
-  private static skipBlockComment(source: string, start: number): number {
+  private static skipBlockComment(source: string, start: Int): Int {
     let pos = start + 2;
     while (pos + 1 < source.length) {
       if (source.charCodeAt(pos) === 0x2A && source.charCodeAt(pos + 1) === 0x2F) {

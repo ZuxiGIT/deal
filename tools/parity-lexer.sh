@@ -47,6 +47,9 @@ check_case() {
     echo "FAIL $name: arkts dump exited $code" >&2
     return 1
   fi
+  # The ark runtime's console.log appends one trailing newline; the JVM dump
+  # prints none. Strip exactly one trailing newline for byte parity.
+  out="${out%$'\n'}"
   local tmp
   tmp="$(mktemp)"
   printf '%s' "$out" > "$tmp"
