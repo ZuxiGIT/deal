@@ -1,0 +1,15 @@
+let a = 1 + 2 * 3;
+let b = (a >= 4 && a < 8) || a === 0;
+let c = !b;
+let d = -a;
+let e = obj.field.method(1, "two");
+let f = arr[0];
+let g = [1, 2, 3];
+let h = { name: "x", count: 2 };
+let i = a as number;
+let j = x instanceof Point;
+let k = await fetch(x);
+let l = `text ${a} tail`;
+let m = `nested ${`inner ${b}`} done`;
+let n = (x: number, y: number) => number;
+delete obj.field;

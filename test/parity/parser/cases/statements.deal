@@ -1,0 +1,25 @@
+let x: number = 1;
+if (x > 0) {
+  x = x + 1;
+} else {
+  x = 0;
+}
+while (x < 10) {
+  x = x + 1;
+}
+for (let item of items) {
+  log(item);
+}
+function compute(a: number, b: number): number {
+  return a * b + 1;
+}
+export class Point {
+  x: number;
+  y: number;
+  label?: string;
+}
+try {
+  compute(1, 2);
+} catch (error) {
+  throw error;
+}

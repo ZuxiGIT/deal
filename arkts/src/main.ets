@@ -6,7 +6,7 @@
 // caller passes argv in explicitly; nothing here touches Node globals.
 
 import { CompileOptions, emptyCompileOptions } from './options';
-import { compile, lexDump } from './compiler';
+import { compile, lexDump, parseDump } from './compiler';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -62,6 +62,14 @@ export function compileMain(argv: string[]): number {
       return 1;
     }
     console.log(lexDump(argv[2], argv[1]));
+    return 0;
+  }
+  if (argv[0] === 'parse') {
+    if (argv.length < 3) {
+      console.error('usage: parse <file> <source>');
+      return 1;
+    }
+    console.log(parseDump(argv[2], argv[1]));
     return 0;
   }
   if (argv[0] !== 'compile') {
