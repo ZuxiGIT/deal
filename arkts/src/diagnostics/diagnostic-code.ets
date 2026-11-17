@@ -71,22 +71,182 @@ export class DiagnosticCode {
   static readonly E1058: DiagnosticCode = new DiagnosticCode('E1058', 'FRONTEND', 'Type name admits at most one qualifier');
   static readonly E1059: DiagnosticCode = new DiagnosticCode('E1059', 'FRONTEND', "Unexpected ';'");
 
+  static readonly E2000: DiagnosticCode = new DiagnosticCode('E2000', 'FRONTEND', "'break' or 'continue' outside loop");
+  static readonly E2001: DiagnosticCode = new DiagnosticCode('E2001', 'FRONTEND', 'Undeclared identifier');
+  static readonly E2002: DiagnosticCode = new DiagnosticCode('E2002', 'FRONTEND', 'Redeclaration in same scope');
+  static readonly E2003: DiagnosticCode = new DiagnosticCode('E2003', 'FRONTEND', 'Module not found');
+  static readonly E2004: DiagnosticCode = new DiagnosticCode('E2004', 'FRONTEND', 'Export not found in module');
+  static readonly E2005: DiagnosticCode = new DiagnosticCode('E2005', 'FRONTEND', 'Circular import');
+  static readonly E2006: DiagnosticCode = new DiagnosticCode('E2006', 'FRONTEND', 'Import-shadowed by earlier declaration');
+  static readonly E2007: DiagnosticCode = new DiagnosticCode('E2007', 'FRONTEND', 'Declaration shadowed by earlier import');
+  static readonly E2008: DiagnosticCode = new DiagnosticCode('E2008', 'FRONTEND', "User-declared identifiers must not contain '$'");
+  static readonly E2009: DiagnosticCode = new DiagnosticCode('E2009', 'FRONTEND', 'Import of external host module not declared in deal.json externals');
+  static readonly E2010: DiagnosticCode = new DiagnosticCode('E2010', 'FRONTEND', 'Invalid project configuration or class identity');
+  static readonly E2011: DiagnosticCode = new DiagnosticCode('E2011', 'FRONTEND', "Entry module 'main' must have non-async signature '(): null'");
+  static readonly E2012: DiagnosticCode = new DiagnosticCode('E2012', 'FRONTEND', "Entry module must export 'main'");
+  static readonly E2013: DiagnosticCode = new DiagnosticCode('E2013', 'FRONTEND', 'Class declaration shadows an enclosing class of the same name');
+  static readonly E3001: DiagnosticCode = new DiagnosticCode('E3001', 'FRONTEND', 'Type mismatch');
+  static readonly E3002: DiagnosticCode = new DiagnosticCode('E3002', 'FRONTEND', 'Cannot infer type of empty literal');
+  static readonly E3003: DiagnosticCode = new DiagnosticCode('E3003', 'FRONTEND', 'Table field read requires contextual target type');
+  static readonly E3004: DiagnosticCode = new DiagnosticCode('E3004', 'FRONTEND', 'Unknown type');
+  static readonly E3005: DiagnosticCode = new DiagnosticCode('E3005', 'FRONTEND', 'Invalid nullable type');
+  static readonly E3006: DiagnosticCode = new DiagnosticCode('E3006', 'FRONTEND', 'Incomparable types');
+  static readonly E3007: DiagnosticCode = new DiagnosticCode('E3007', 'FRONTEND', 'Invalid operand types');
+  static readonly E3008: DiagnosticCode = new DiagnosticCode('E3008', 'FRONTEND', 'Not callable');
+  static readonly E3009: DiagnosticCode = new DiagnosticCode('E3009', 'FRONTEND', 'Call argument count mismatch');
+  static readonly E3010: DiagnosticCode = new DiagnosticCode('E3010', 'FRONTEND', "Invalid operand types for '+'");
+  static readonly E3011: DiagnosticCode = new DiagnosticCode('E3011', 'FRONTEND', 'Array element type mismatch');
+  static readonly E3012: DiagnosticCode = new DiagnosticCode('E3012', 'FRONTEND', "'await' outside async function");
+  static readonly E3013: DiagnosticCode = new DiagnosticCode('E3013', 'FRONTEND', "'await' on non-async call");
+  static readonly E3014: DiagnosticCode = new DiagnosticCode('E3014', 'FRONTEND', "Async call without 'await'");
+  static readonly E3015: DiagnosticCode = new DiagnosticCode('E3015', 'FRONTEND', 'Invalid for-of iterable type');
+  static readonly E3016: DiagnosticCode = new DiagnosticCode('E3016', 'FRONTEND', 'Template literal interpolation type mismatch');
+  static readonly E3017: DiagnosticCode = new DiagnosticCode('E3017', 'FRONTEND', 'Array length is read-only');
+  static readonly E3018: DiagnosticCode = new DiagnosticCode('E3018', 'FRONTEND', 'Table index key must have static type string');
+  static readonly E3019: DiagnosticCode = new DiagnosticCode('E3019', 'FRONTEND', 'Class assignment across distinct declarations');
+  static readonly E4001: DiagnosticCode = new DiagnosticCode('E4001', 'FRONTEND', 'Class field without default is not valid');
+  static readonly E4002: DiagnosticCode = new DiagnosticCode('E4002', 'FRONTEND', 'Field not declared in class');
+  static readonly E4003: DiagnosticCode = new DiagnosticCode('E4003', 'FRONTEND', 'Field type mismatch in class literal');
+  static readonly E4004: DiagnosticCode = new DiagnosticCode('E4004', 'FRONTEND', 'Cannot delete required field');
+  static readonly E4005: DiagnosticCode = new DiagnosticCode('E4005', 'FRONTEND', 'Invalid has() argument');
+  static readonly E4006: DiagnosticCode = new DiagnosticCode('E4006', 'FRONTEND', 'Cannot declare class Error');
+  static readonly E4007: DiagnosticCode = new DiagnosticCode('E4007', 'FRONTEND', 'Non-jsonable field type');
+  static readonly E4008: DiagnosticCode = new DiagnosticCode('E4008', 'FRONTEND', 'Circular @jsonable class dependency');
+  static readonly E5001: DiagnosticCode = new DiagnosticCode('E5001', 'FRONTEND', 'Function argument mismatch');
+  static readonly E5002: DiagnosticCode = new DiagnosticCode('E5002', 'FRONTEND', 'Missing return on some path');
+  static readonly E5003: DiagnosticCode = new DiagnosticCode('E5003', 'FRONTEND', 'Return type mismatch');
+  static readonly E5004: DiagnosticCode = new DiagnosticCode('E5004', 'FRONTEND', 'Spread call argument count mismatch');
+  static readonly E6000: DiagnosticCode = new DiagnosticCode('E6000', 'BACKEND_LOWERING', 'Unsupported statement type');
+  static readonly E6001: DiagnosticCode = new DiagnosticCode('E6001', 'BACKEND_LOWERING', 'Continue outside loop');
+  static readonly E6002: DiagnosticCode = new DiagnosticCode('E6002', 'BACKEND_LOWERING', 'Cannot break/continue across try boundary');
+  static readonly E6003: DiagnosticCode = new DiagnosticCode('E6003', 'BACKEND_LOWERING', 'Rest parameters are not part of the language');
+  static readonly E6004: DiagnosticCode = new DiagnosticCode('E6004', 'BACKEND_LOWERING', 'Entry module must export non-async main(): null');
+  static readonly E6005: DiagnosticCode = new DiagnosticCode('E6005', 'BACKEND_LOWERING', 'Common semantic lowering failed');
+  static readonly E7001: DiagnosticCode = new DiagnosticCode('E7001', 'FRONTEND', 'Declaration file cannot contain executable statement');
+  static readonly E8001: DiagnosticCode = new DiagnosticCode('E8001', 'RUNTIME', 'Type check failed');
+  static readonly E8002: DiagnosticCode = new DiagnosticCode('E8002', 'RUNTIME', 'Array index out of bounds');
+  static readonly E8003: DiagnosticCode = new DiagnosticCode('E8003', 'RUNTIME', 'Array element type check failed');
+  static readonly E8006: DiagnosticCode = new DiagnosticCode('E8006', 'RUNTIME', 'Integer exponent must be non-negative');
+  static readonly E8007: DiagnosticCode = new DiagnosticCode('E8007', 'RUNTIME', 'Extra field in class instance');
+  static readonly E8010: DiagnosticCode = new DiagnosticCode('E8010', 'RUNTIME', 'Function signature mismatch');
+  static readonly E8011: DiagnosticCode = new DiagnosticCode('E8011', 'RUNTIME', 'Missing or invalid host export');
   private static ALL: DiagnosticCode[] = [
-    DiagnosticCode.E1001, DiagnosticCode.E1002, DiagnosticCode.E1003, DiagnosticCode.E1004,
-    DiagnosticCode.E1005, DiagnosticCode.E1006, DiagnosticCode.E1007, DiagnosticCode.E1008,
-    DiagnosticCode.E1009, DiagnosticCode.E1010, DiagnosticCode.E1011, DiagnosticCode.E1012,
-    DiagnosticCode.E1013, DiagnosticCode.E1014, DiagnosticCode.E1015, DiagnosticCode.E1016,
-    DiagnosticCode.E1017, DiagnosticCode.E1018, DiagnosticCode.E1019, DiagnosticCode.E1020,
-    DiagnosticCode.E1021, DiagnosticCode.E1022, DiagnosticCode.E1023, DiagnosticCode.E1024,
-    DiagnosticCode.E1025, DiagnosticCode.E1026, DiagnosticCode.E1027, DiagnosticCode.E1028,
-    DiagnosticCode.E1029, DiagnosticCode.E1030, DiagnosticCode.E1031, DiagnosticCode.E1032,
-    DiagnosticCode.E1033, DiagnosticCode.E1034, DiagnosticCode.E1035, DiagnosticCode.E1037,
-    DiagnosticCode.E1038, DiagnosticCode.E1039, DiagnosticCode.E1040, DiagnosticCode.E1041,
-    DiagnosticCode.E1042, DiagnosticCode.E1043, DiagnosticCode.E1044, DiagnosticCode.E1045,
-    DiagnosticCode.E1047, DiagnosticCode.E1048, DiagnosticCode.E1049, DiagnosticCode.E1050,
-    DiagnosticCode.E1051, DiagnosticCode.E1052, DiagnosticCode.E1053, DiagnosticCode.E1054,
-    DiagnosticCode.E1055, DiagnosticCode.E1056, DiagnosticCode.E1057, DiagnosticCode.E1058,
-    DiagnosticCode.E1059
+    DiagnosticCode.E1001,
+    DiagnosticCode.E1002,
+    DiagnosticCode.E1003,
+    DiagnosticCode.E1004,
+    DiagnosticCode.E1005,
+    DiagnosticCode.E1006,
+    DiagnosticCode.E1007,
+    DiagnosticCode.E1008,
+    DiagnosticCode.E1009,
+    DiagnosticCode.E1010,
+    DiagnosticCode.E1011,
+    DiagnosticCode.E1012,
+    DiagnosticCode.E1013,
+    DiagnosticCode.E1014,
+    DiagnosticCode.E1015,
+    DiagnosticCode.E1016,
+    DiagnosticCode.E1017,
+    DiagnosticCode.E1018,
+    DiagnosticCode.E1019,
+    DiagnosticCode.E1020,
+    DiagnosticCode.E1021,
+    DiagnosticCode.E1022,
+    DiagnosticCode.E1023,
+    DiagnosticCode.E1024,
+    DiagnosticCode.E1025,
+    DiagnosticCode.E1026,
+    DiagnosticCode.E1027,
+    DiagnosticCode.E1028,
+    DiagnosticCode.E1029,
+    DiagnosticCode.E1030,
+    DiagnosticCode.E1031,
+    DiagnosticCode.E1032,
+    DiagnosticCode.E1033,
+    DiagnosticCode.E1034,
+    DiagnosticCode.E1035,
+    DiagnosticCode.E1037,
+    DiagnosticCode.E1038,
+    DiagnosticCode.E1039,
+    DiagnosticCode.E1040,
+    DiagnosticCode.E1041,
+    DiagnosticCode.E1042,
+    DiagnosticCode.E1043,
+    DiagnosticCode.E1044,
+    DiagnosticCode.E1045,
+    DiagnosticCode.E1047,
+    DiagnosticCode.E1048,
+    DiagnosticCode.E1049,
+    DiagnosticCode.E1050,
+    DiagnosticCode.E1051,
+    DiagnosticCode.E1052,
+    DiagnosticCode.E1053,
+    DiagnosticCode.E1054,
+    DiagnosticCode.E1055,
+    DiagnosticCode.E1056,
+    DiagnosticCode.E1057,
+    DiagnosticCode.E1058,
+    DiagnosticCode.E1059,
+    DiagnosticCode.E2000,
+    DiagnosticCode.E2001,
+    DiagnosticCode.E2002,
+    DiagnosticCode.E2003,
+    DiagnosticCode.E2004,
+    DiagnosticCode.E2005,
+    DiagnosticCode.E2006,
+    DiagnosticCode.E2007,
+    DiagnosticCode.E2008,
+    DiagnosticCode.E2009,
+    DiagnosticCode.E2010,
+    DiagnosticCode.E2011,
+    DiagnosticCode.E2012,
+    DiagnosticCode.E2013,
+    DiagnosticCode.E3001,
+    DiagnosticCode.E3002,
+    DiagnosticCode.E3003,
+    DiagnosticCode.E3004,
+    DiagnosticCode.E3005,
+    DiagnosticCode.E3006,
+    DiagnosticCode.E3007,
+    DiagnosticCode.E3008,
+    DiagnosticCode.E3009,
+    DiagnosticCode.E3010,
+    DiagnosticCode.E3011,
+    DiagnosticCode.E3012,
+    DiagnosticCode.E3013,
+    DiagnosticCode.E3014,
+    DiagnosticCode.E3015,
+    DiagnosticCode.E3016,
+    DiagnosticCode.E3017,
+    DiagnosticCode.E3018,
+    DiagnosticCode.E3019,
+    DiagnosticCode.E4001,
+    DiagnosticCode.E4002,
+    DiagnosticCode.E4003,
+    DiagnosticCode.E4004,
+    DiagnosticCode.E4005,
+    DiagnosticCode.E4006,
+    DiagnosticCode.E4007,
+    DiagnosticCode.E4008,
+    DiagnosticCode.E5001,
+    DiagnosticCode.E5002,
+    DiagnosticCode.E5003,
+    DiagnosticCode.E5004,
+    DiagnosticCode.E6000,
+    DiagnosticCode.E6001,
+    DiagnosticCode.E6002,
+    DiagnosticCode.E6003,
+    DiagnosticCode.E6004,
+    DiagnosticCode.E6005,
+    DiagnosticCode.E7001,
+    DiagnosticCode.E8001,
+    DiagnosticCode.E8002,
+    DiagnosticCode.E8003,
+    DiagnosticCode.E8006,
+    DiagnosticCode.E8007,
+    DiagnosticCode.E8010,
+    DiagnosticCode.E8011,
   ];
 
   static fromCode(code: string): DiagnosticCode | null {
