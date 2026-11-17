@@ -1,0 +1,25 @@
+T|LET|let|1|1|3|0|3
+T|IDENTIFIER|x|1|5|1|4|1
+T|EQ_SIGN|=|1|7|1|6|1
+T|SEMICOLON|;|1|10|1|9|1
+T|LET|let|2|1|3|11|3
+T|IDENTIFIER|bad|2|5|3|15|3
+T|EQ_SIGN|=|2|9|1|19|1
+T|NUMBER_LITERAL|007|2|11|3|21|3
+T|SEMICOLON|;|2|14|1|24|1
+T|LET|let|3|1|3|26|3
+T|IDENTIFIER|s|3|5|1|30|1
+T|EQ_SIGN|=|3|7|1|32|1
+T|STRING_LITERAL|"unterminated|3|9|13|34|14
+T|LET|let|6|1|3|73|3
+T|IDENTIFIER|t|6|5|1|77|1
+T|EQ_SIGN|=|6|7|1|79|1
+T|TEMPLATE_LITERAL|no close;|6|9|9|81|10
+T|EOF||6|19|0|91|0
+D|error|E1001|Unrecognized character: '@'|1|9|1|10|8|9|1|SOURCE
+D|error|E1002|Leading-zero decimal literals are not supported|2|11|2|14|21|24|3|SOURCE
+D|error|E1003|Unterminated string literal: missing closing "|3|9|3|22|34|47|13|SOURCE
+D|error|E1044|Unrecognized compiler directive|4|5|4|22|52|69|17|SOURCE
+N|complete directive comment|4|1|4|22|48|69|21|SOURCE
+D|error|E1003|Unterminated template literal: missing closing backtick|6|9|6|10|81|82|1|SOURCE
+V|0|-|||13|-

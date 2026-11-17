@@ -1,0 +1,3 @@
+let a = `hello ${name} world`;
+let b = `bad \\`;
+let c = `nested ${`inner ${x}`} outer`;

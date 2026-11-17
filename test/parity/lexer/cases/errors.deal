@@ -1,0 +1,6 @@
+let x = @;
+let bad = 007;
+let s = "unterminated
+// @unknown-directive
+//
+let t = `no close;

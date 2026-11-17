@@ -6,7 +6,7 @@
 // caller passes argv in explicitly; nothing here touches Node globals.
 
 import { CompileOptions, emptyCompileOptions } from './options';
-import { compile } from './compiler';
+import { compile, lexDump } from './compiler';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -53,7 +53,16 @@ export function parseArgs(argv: string[]): CompileOptions {
 export function compileMain(argv: string[]): number {
   if (argv.length === 0) {
     console.error('usage: compile <entry> [--output <dir>] [--backend js] [--diagnostics-json <path>]');
+    console.error('       lex <file> <source>');
     return 1;
+  }
+  if (argv[0] === 'lex') {
+    if (argv.length < 3) {
+      console.error('usage: lex <file> <source>');
+      return 1;
+    }
+    console.log(lexDump(argv[2], argv[1]));
+    return 0;
   }
   if (argv[0] !== 'compile') {
     console.error('deal: unknown command ' + argv[0]);
@@ -72,4 +81,14 @@ export function compileMain(argv: string[]): number {
     console.error('deal: internal error: ' + error.message);
     return 2;
   }
+}
+
+// Ark runtime CLI entrypoint: the ark VM passes the command-line arguments
+// after '--' as a FixedArray<string>.
+export function main(argv: FixedArray<string>): void {
+  const args: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    args.push(argv[i]);
+  }
+  compileMain(args);
 }

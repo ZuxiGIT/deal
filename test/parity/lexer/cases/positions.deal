@@ -1,0 +1,2 @@
+let crlf = 1;
+let tab = 2;		let uni = "\u0041";let lone = 3;
