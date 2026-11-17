@@ -172,7 +172,34 @@ export class Types {
       return true;
     }
     // Same singleton class => equal; distinct singleton classes => false.
-    return a.constructor === b.constructor;
+    if (a instanceof TypeNull) {
+      return b instanceof TypeNull;
+    }
+    if (a instanceof TypeUndefined) {
+      return b instanceof TypeUndefined;
+    }
+    if (a instanceof TypeUnknown) {
+      return b instanceof TypeUnknown;
+    }
+    if (a instanceof TypeVoid) {
+      return b instanceof TypeVoid;
+    }
+    if (a instanceof TypeBoolean) {
+      return b instanceof TypeBoolean;
+    }
+    if (a instanceof TypeNumber) {
+      return b instanceof TypeNumber;
+    }
+    if (a instanceof TypeString) {
+      return b instanceof TypeString;
+    }
+    if (a instanceof TypeTable) {
+      return b instanceof TypeTable;
+    }
+    if (a instanceof TypeErrorType) {
+      return b instanceof TypeErrorType;
+    }
+    return false;
   }
 
   private static providerCompatible(a: string | null, b: string | null): boolean {

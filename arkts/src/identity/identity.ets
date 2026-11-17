@@ -8,6 +8,10 @@ export class CanonicalModuleIdentity {
   constructor(kind: string) {
     this.kind = kind;
   }
+
+  equals(other: CanonicalModuleIdentity): boolean {
+    return false;
+  }
 }
 
 export class ProjectModuleIdentity {

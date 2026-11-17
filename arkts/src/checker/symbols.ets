@@ -157,8 +157,9 @@ export class SymbolTable {
     if (s !== undefined) {
       return s;
     }
-    if (this.parentScope !== null) {
-      return this.parentScope.resolve(name);
+    const parent = this.parentScope;
+    if (parent !== null) {
+      return parent.resolve(name);
     }
     return null;
   }
