@@ -50,27 +50,38 @@ export function parseArgs(argv: string[]): CompileOptions {
   return options;
 }
 
+// Runs one dump command and returns the output text (no printing): the
+// device runner app calls this and writes the result to its sandbox.
+export function runCommand(argv: string[]): string {
+  if (argv[0] === 'lex') {
+    if (argv.length < 3) {
+      throw new Error('usage: lex <file> <source>');
+    }
+    return lexDump(argv[2], argv[1]);
+  }
+  if (argv[0] === 'parse') {
+    if (argv.length < 3) {
+      throw new Error('usage: parse <file> <source>');
+    }
+    return parseDump(argv[2], argv[1]);
+  }
+  throw new Error('deal: unsupported command ' + argv[0]);
+}
+
 export function compileMain(argv: string[]): number {
   if (argv.length === 0) {
     console.error('usage: compile <entry> [--output <dir>] [--backend js] [--diagnostics-json <path>]');
     console.error('       lex <file> <source>');
     return 1;
   }
-  if (argv[0] === 'lex') {
-    if (argv.length < 3) {
-      console.error('usage: lex <file> <source>');
+  if (argv[0] === 'lex' || argv[0] === 'parse') {
+    try {
+      console.log(runCommand(argv));
+      return 0;
+    } catch (error) {
+      console.error(error.message);
       return 1;
     }
-    console.log(lexDump(argv[2], argv[1]));
-    return 0;
-  }
-  if (argv[0] === 'parse') {
-    if (argv.length < 3) {
-      console.error('usage: parse <file> <source>');
-      return 1;
-    }
-    console.log(parseDump(argv[2], argv[1]));
-    return 0;
   }
   if (argv[0] !== 'compile') {
     console.error('deal: unknown command ' + argv[0]);
