@@ -41,7 +41,7 @@ record_case() {
 check_case() {
   local name="$1" case_file="$2"
   local out
-  out="$($ARKTS_RUNNER "$name.deal" "$(cat "$case_file")")"
+  out="$($ARKTS_RUNNER lex "$name.deal" "$(cat "$case_file")")"
   local code=$?
   if [ "$code" -ne 0 ]; then
     echo "FAIL $name: arkts dump exited $code" >&2
