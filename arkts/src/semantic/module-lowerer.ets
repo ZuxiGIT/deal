@@ -23,24 +23,35 @@ import { SemanticOpKind } from './ir/semantic-op-kind';
 import { SemanticOp, OperationContractSnapshot, InternalResultType } from './ir/semantic-op';
 import {
   KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
-  StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload
+  StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload,
+  StringConcatPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
 import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
 import {
-  ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr
+  ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
+  UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
+  NumberLiteral, StringLiteral
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
-import { ClosedSelector } from './ir/selectors';
-import { DealType } from '../types/types';
-import { DescFunc, DescUndefined } from './ir/runtime-descriptor';
-import { ScalarUndefined } from './ir/scalar-value';
+import {
+  ClosedSelector, UnarySelector, BinarySelector, ControlSelector
+} from './ir/selectors';
+import {
+  DealType, TypeBoolean, TypeNumber, TypeString
+} from '../types/types';
+import { DescFunc, DescUndefined, RuntimeDescriptor } from './ir/runtime-descriptor';
+import {
+  ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
+} from './ir/scalar-value';
 import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
 import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
+import { DescriptorService } from './checked-input';
+import { ComparisonSelectorLowering } from './comparison-selector-lowering';
 
 export class BlockExitState {
   readonly name: string;
@@ -817,5 +828,220 @@ export class ModuleLowerer {
       this.registerDynamicMaterialization(result, opId, descriptor);
     }
     return result;
+  }
+
+  private lowerOperand(expr: ExpressionNode, slot: ValueId | null): ValueId {
+    return this.lowerExpressionCore(expr, slot);
+  }
+
+  private lowerConst(literal: LiteralExpr, slot: ValueId | null): ValueId {
+    const type = this.checkedType(literal);
+    let scalar: ScalarValue;
+    const value = literal.value;
+    if (value instanceof NullLiteral) {
+      scalar = ScalarNull.INSTANCE;
+    } else if (value instanceof BooleanLiteral) {
+      scalar = new ScalarBoolean(value.value);
+    } else if (value instanceof NumberLiteral) {
+      scalar = new ScalarNumber(value.value);
+    } else if (value instanceof StringLiteral) {
+      scalar = new ScalarString(value.value);
+    } else {
+      throw new Error('unexpected literal value shape');
+    }
+    return this.emitOperandOp(SemanticOpKind.CONST, new ConstPayload(scalar), [], [],
+      literal.span, ContainerPayloadDescriptors.resultDescriptorOf(type),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private valueDescriptorOf(type: DealType): RuntimeDescriptor {
+    try {
+      return DescriptorService.describe(type);
+    } catch (error) {
+      throw new Error('value-slice descriptor position over unrepresentable checked type ('
+        + (error instanceof Error ? error.message : String(error)) + ')');
+    }
+  }
+
+  private static unaryPolicy(selector: UnarySelector): FailurePolicyId {
+    return FailurePolicyId.NO_DEAL_FAILURE;
+  }
+
+  private static binaryPolicy(selector: BinarySelector): FailurePolicyId {
+    return FailurePolicyId.NO_DEAL_FAILURE;
+  }
+
+  private lowerUnary(unary: UnaryExpr, slot: ValueId | null): ValueId {
+    const operandType = this.checkedType(unary.expr);
+    let selector: UnarySelector;
+    if (unary.op === UnaryOp.TYPEOF) {
+      selector = UnarySelector.TYPEOF;
+    } else if (unary.op === UnaryOp.NOT) {
+      if (!(operandType instanceof TypeBoolean)) {
+        throw new Error("unary '!' over non-boolean checked operand (a missing checker fact "
+          + 'is a producer defect)');
+      }
+      selector = UnarySelector.BOOL_NOT;
+    } else if (unary.op === UnaryOp.NEG) {
+      if (operandType instanceof TypeNumber) {
+        selector = UnarySelector.NUMBER_NEG;
+      } else {
+        throw new Error("unary '-' over non-number checked operand (a missing checker fact "
+          + 'is a producer defect)');
+      }
+    } else {
+      throw new Error('unary operator outside the closed UnarySelector rows (producer defect)');
+    }
+    const operand = this.lowerOperand(unary.expr, null);
+    return this.emitOperandOp(SemanticOpKind.UNARY, new UnaryPayload(selector),
+      [operand], [this.valueDescriptorOf(operandType)],
+      unary.span, this.valueDescriptorOf(this.checkedType(unary)),
+      ModuleLowerer.unaryPolicy(selector), slot);
+  }
+
+  private lowerArithmeticBinary(binary: BinaryExpr, slot: ValueId | null): ValueId {
+    const leftType = this.checkedType(binary.left);
+    let selector: BinarySelector;
+    if (leftType instanceof TypeNumber) {
+      if (binary.op === BinaryOp.ADD) {
+        selector = BinarySelector.NUMBER_ADD;
+      } else if (binary.op === BinaryOp.SUB) {
+        selector = BinarySelector.NUMBER_SUB;
+      } else if (binary.op === BinaryOp.MUL) {
+        selector = BinarySelector.NUMBER_MUL;
+      } else if (binary.op === BinaryOp.DIV) {
+        selector = BinarySelector.NUMBER_DIV_IEEE;
+      } else {
+        throw new Error('arithmetic operator outside the number rows (producer defect)');
+      }
+    } else {
+      throw new Error('arithmetic binary over non-number checked operand');
+    }
+    const left = this.lowerOperand(binary.left, null);
+    const right = this.lowerOperand(binary.right, null);
+    return this.emitOperandOp(SemanticOpKind.BINARY,
+      new BinaryPayload(selector, null, null),
+      [left, right],
+      [this.valueDescriptorOf(leftType), this.valueDescriptorOf(this.checkedType(binary.right))],
+      binary.span, this.valueDescriptorOf(this.checkedType(binary)),
+      ModuleLowerer.binaryPolicy(selector), slot);
+  }
+
+  private lowerStringConcat(binary: BinaryExpr, slot: ValueId | null): ValueId {
+    const left = this.lowerOperand(binary.left, null);
+    const right = this.lowerOperand(binary.right, null);
+    return this.emitOperandOp(SemanticOpKind.STRING_CONCAT,
+      new StringConcatPayload([left, right]), [], [],
+      binary.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerLogicalBranch(binary: BinaryExpr, slot: ValueId | null): ValueId {
+    if (!(this.checkedType(binary.left) instanceof TypeBoolean)
+        || !(this.checkedType(binary.right) instanceof TypeBoolean)) {
+      throw new Error('logical operator over a non-boolean checked operand (producer defect)');
+    }
+    const selector = binary.op === BinaryOp.AND
+      ? ControlSelector.LOGICAL_AND : ControlSelector.LOGICAL_OR;
+    const left = this.lowerOperand(binary.left, null);
+    const selectedBlock = this.allocateBlock();
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const mark = this.emitTarget().length;
+    this.pushBlockParent(opId);
+    this.pushBlock(selectedBlock);
+    let right: ValueId;
+    try {
+      right = this.lowerOperand(binary.right, slot);
+    } finally {
+      this.popBlock();
+      this.popBlockParent();
+    }
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(binary.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emitAt(mark, this.buildOpWith(opId, SemanticOpKind.BRANCH,
+      new BranchPayload(selector, left, selectedBlock, null),
+      right, ContainerPayloadDescriptors.resultDescriptorOf(TypeBoolean.INSTANCE), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return right;
+  }
+
+  private lowerTemplate(template: TemplateLiteralExpr, slot: ValueId | null): ValueId {
+    const fragments: ValueId[] = [];
+    const parts = template.parts;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (i % 2 === 0) {
+        if (!(part instanceof LiteralExpr) || !((part as LiteralExpr).value instanceof StringLiteral)) {
+          throw new Error('template literal part is not a literal string fragment');
+        }
+        fragments.push(this.lowerConst(part as LiteralExpr, null));
+      } else {
+        fragments.push(this.lowerOperand(part, null));
+      }
+    }
+    return this.emitOperandOp(SemanticOpKind.STRING_CONCAT,
+      new StringConcatPayload(fragments), [], [],
+      template.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerComparisonBinary(binary: BinaryExpr, slot: ValueId | null): ValueId {
+    const left = this.lowerOperand(binary.left, null);
+    const right = this.lowerOperand(binary.right, null);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(binary.span),
+      SourceOriginKind.USER, anchor,
+      this.chainParents.length > 0 ? this.chainParents[this.chainParents.length - 1] : null);
+    let comparison = ComparisonSelectorLowering.produce(this.module, binary.op,
+      this.checkedType(binary.left), this.checkedType(binary.right), left, right, origin,
+      this.ids, this.nextOrdinal, 0);
+    this.nextOrdinal++;
+    if (slot !== null && (comparison.result === null
+        || (comparison.result as ValueId).id !== slot.id)) {
+      comparison = new SemanticOp(comparison.opId, comparison.kind, comparison.origin, slot,
+        comparison.resultType, comparison.operands, comparison.operandTypes,
+        comparison.payload, comparison.failurePolicy, comparison.contract);
+    }
+    this.emit(comparison);
+    return comparison.result as ValueId;
+  }
+
+  private lowerExpressionCore(expr: ExpressionNode, slot: ValueId | null): ValueId {
+    if (expr instanceof LiteralExpr) {
+      return this.lowerConst(expr, slot);
+    }
+    if (expr instanceof IdentifierExpr) {
+      return this.lowerBindingLoad(expr, slot);
+    }
+    if (expr instanceof UnaryExpr) {
+      return this.lowerUnary(expr, slot);
+    }
+    if (expr instanceof BinaryExpr) {
+      const type = this.checkedType(expr);
+      if (expr.op === BinaryOp.ADD && type instanceof TypeString) {
+        return this.lowerStringConcat(expr, slot);
+      }
+      if (expr.op === BinaryOp.AND || expr.op === BinaryOp.OR) {
+        return this.lowerLogicalBranch(expr, slot);
+      }
+      if (expr.op === BinaryOp.EQ || expr.op === BinaryOp.NEQ
+          || expr.op === BinaryOp.LT || expr.op === BinaryOp.LTE
+          || expr.op === BinaryOp.GT || expr.op === BinaryOp.GTE) {
+        return this.lowerComparisonBinary(expr, slot);
+      }
+      if (expr.op === BinaryOp.ADD || expr.op === BinaryOp.SUB
+          || expr.op === BinaryOp.MUL || expr.op === BinaryOp.DIV
+          || expr.op === BinaryOp.POW) {
+        return this.lowerArithmeticBinary(expr, slot);
+      }
+      throw new Error('binary selector outside the closed rows (producer defect)');
+    }
+    if (expr instanceof TemplateLiteralExpr) {
+      return this.lowerTemplate(expr, slot);
+    }
+    throw new Error('expression construct outside the ported walker window: '
+      + (expr.constructor !== undefined && expr.constructor.name !== undefined
+        ? expr.constructor.name : '?') + ' expression');
   }
 }
