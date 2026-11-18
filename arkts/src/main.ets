@@ -6,7 +6,7 @@
 // caller passes argv in explicitly; nothing here touches Node globals.
 
 import { CompileOptions, emptyCompileOptions } from './options';
-import { compile, lexDump, parseDump, checkDump } from './compiler';
+import { compile, lexDump, parseDump, checkDump, checkSourceJson } from './compiler';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -70,6 +70,12 @@ export function runCommand(argv: string[]): string {
       throw new Error('usage: check <file> <source>');
     }
     return checkDump(argv[2], argv[1]);
+  }
+  if (argv[0] === 'check-json') {
+    if (argv.length < 3) {
+      throw new Error('usage: check-json <file> <source>');
+    }
+    return checkSourceJson(argv[2], argv[1]);
   }
   throw new Error('deal: unsupported command ' + argv[0]);
 }

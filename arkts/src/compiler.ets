@@ -385,3 +385,78 @@ export function checkDump(source: string, file: string): string {
   }
   return lines.join('\n');
 }
+
+// Compiler-adapter envelope: the structured check result in the exact JSON
+// shape the TeaVM compiler adapter produces for the embedding checker gate
+// ({source, augmentation, checked, diagnostics, internalError}). Diagnostics
+// carry code/severity/message/range/notes; the adapter-only fields
+// (expected/actual/repairArtifact) are null until the JVM diagnostics port
+// carries them.
+export function checkSourceJson(source: string, file: string): string {
+  const result = checkSource(source, file);
+  const diags: string[] = [];
+  for (let i = 0; i < result.diagnostics.length; i++) {
+    diags.push(diagnosticJson(result.diagnostics[i]));
+  }
+  const checked = result.diagnostics.length === 0;
+  return '{'
+    + '"source":' + jsonString(source) + ','
+    + '"augmentation":null,'
+    + '"checked":' + (checked ? 'true' : 'false') + ','
+    + '"diagnostics":[' + diags.join(',') + '],'
+    + '"internalError":null'
+    + '}';
+}
+
+function diagnosticJson(d: CompilerDiagnostic): string {
+  const notes: string[] = [];
+  for (let i = 0; i < d.notes.length; i++) {
+    const note = d.notes[i];
+    notes.push('{"message":' + jsonString(note.message) + ','
+      + '"range":' + (note.range === null ? 'null' : rangeJson(note.range)) + '}');
+  }
+  return '{'
+    + '"code":' + jsonString(d.code) + ','
+    + '"severity":' + jsonString(d.severity) + ','
+    + '"message":' + jsonString(d.message) + ','
+    + '"range":' + rangeJson(d.range) + ','
+    + '"expected":null,'
+    + '"actual":null,'
+    + '"repairArtifact":null,'
+    + '"notes":[' + notes.join(',') + ']'
+    + '}';
+}
+
+function rangeJson(r: DiagnosticRange): string {
+  return '{'
+    + '"file":' + jsonString(r.file) + ','
+    + '"startLine":' + r.startLine.toString() + ','
+    + '"startColumn":' + r.startColumn.toString() + ','
+    + '"endLine":' + r.endLine.toString() + ','
+    + '"endColumn":' + r.endColumn.toString()
+    + '}';
+}
+
+function jsonString(s: string): string {
+  let out = '"';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    const code = ch.charCodeAt(0);
+    if (ch === '"') {
+      out += '\\"';
+    } else if (ch === '\\') {
+      out += '\\\\';
+    } else if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\r') {
+      out += '\\r';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else if (code < 0x20) {
+      out += '\\u' + ('0000' + code.toString(16)).slice(-4);
+    } else {
+      out += ch;
+    }
+  }
+  return out + '"';
+}
