@@ -26,7 +26,7 @@ import {
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
-  OptionalReadPayload
+  OptionalReadPayload, ReturnPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -38,7 +38,7 @@ import {
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  IndexExpr, MemberAccessExpr
+  IndexExpr, MemberAccessExpr, ReturnStatement
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
@@ -46,9 +46,12 @@ import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation
 } from './ir/selectors';
 import {
-  DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable
+  DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
+  TypeUndefined
 } from '../types/types';
-import { DescFunc, DescUndefined, RuntimeDescriptor } from './ir/runtime-descriptor';
+import {
+  DescFunc, DescUndefined, DescVoid, RuntimeDescriptor
+} from './ir/runtime-descriptor';
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
 } from './ir/scalar-value';
@@ -244,6 +247,77 @@ export class CatchFrame {
   }
 }
 
+export class InvocationShape {
+  readonly name: string;
+
+  private constructor(name: string) {
+    this.name = name;
+  }
+
+  static readonly SOURCE_CALL: InvocationShape = new InvocationShape('SOURCE_CALL');
+  static readonly SOURCE_ASYNC: InvocationShape = new InvocationShape('SOURCE_ASYNC');
+  static readonly EXTERNAL_ENTRY_SHAPE: InvocationShape = new InvocationShape('EXTERNAL_ENTRY_SHAPE');
+  static readonly CALLBACK_SHAPE: InvocationShape = new InvocationShape('CALLBACK_SHAPE');
+
+  toString(): string {
+    return this.name;
+  }
+}
+
+export class FunctionContext {
+  readonly functionId: FunctionId;
+  readonly bodyBlock: BlockId;
+  readonly signature: DescFunc;
+  readonly returnBoundaryOpId: OpId;
+  readonly callSiteOpId: OpId;
+  readonly parameterTypeSpans: Span[];
+  returnBoundaryEmitted: boolean = false;
+  returnCellReturnParented: boolean = false;
+  callSiteUsed: boolean = false;
+  shape: InvocationShape | null = null;
+  shapeOpId: OpId | null = null;
+  generatedHelper: boolean = false;
+
+  constructor(functionId: FunctionId, bodyBlock: BlockId, signature: DescFunc,
+              returnBoundaryOpId: OpId, callSiteOpId: OpId,
+              parameterTypeSpans: Span[]) {
+    this.functionId = functionId;
+    this.bodyBlock = bodyBlock;
+    this.signature = signature;
+    this.returnBoundaryOpId = returnBoundaryOpId;
+    this.callSiteOpId = callSiteOpId;
+    this.parameterTypeSpans = parameterTypeSpans.slice();
+  }
+
+  parameterSpan(index: number): Span {
+    const span = index < this.parameterTypeSpans.length
+      ? this.parameterTypeSpans[index] : null;
+    if (span === null) {
+      throw new Error('the declared parameter ' + (index + 1) + ' of function id '
+        + this.functionId.id + ' has no recorded type annotation');
+    }
+    return span;
+  }
+
+  assignShape(candidate: InvocationShape, candidateOpId: OpId): void {
+    if (this.shape === null) {
+      this.shape = candidate;
+      this.shapeOpId = candidateOpId;
+      return;
+    }
+    if (this.shape !== candidate) {
+      throw new Error('function id ' + this.functionId.id
+        + ' is invoked under two invocation shapes (' + this.shape + ' and '
+        + candidate + ') — the statically-resolved slice admits exactly '
+        + 'one shape per function');
+    }
+  }
+
+  invocationOpId(): OpId {
+    return this.shapeOpId !== null ? this.shapeOpId : this.callSiteOpId;
+  }
+}
+
 export class BindingCell {
   readonly name: string;
   readonly id: BindingId;
@@ -347,6 +421,7 @@ export class ModuleLowerer {
   private readonly functionIdentity: Map<BindingCoreIncarnation, ValueId> =
     new Map<BindingCoreIncarnation, ValueId>();
   private readonly callArgumentReads: Set<MemberAccessExpr> = new Set<MemberAccessExpr>();
+  private readonly functionStack: FunctionContext[] = [];
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1530,6 +1605,71 @@ export class ModuleLowerer {
         access.span, this.checkedType(access), slot);
     }
     throw new Error('class/module member access not ported yet (E9/E10 arms)');
+  }
+
+  private ensureReturnBoundary(context: FunctionContext, value: ValueId, span: Span,
+                               returnOpId: OpId): void {
+    if (context.returnBoundaryEmitted) {
+      return;
+    }
+    context.returnBoundaryEmitted = true;
+    context.returnCellReturnParented = true;
+    const returnType = context.signature.returnType;
+    const policy = ModuleLowerer.descriptorKindPolicy(returnType);
+    const kind = this.returnBoundaryKind(context);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, returnOpId);
+    this.emit(this.buildOpWith(context.returnBoundaryOpId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(kind, returnType, value,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], policy, origin));
+  }
+
+  private returnBoundaryKind(context: FunctionContext): BoundaryKind {
+    if (context.shape === null
+        || context.shape === InvocationShape.SOURCE_CALL
+        || context.shape === InvocationShape.SOURCE_ASYNC) {
+      return BoundaryKind.FUNCTION_RETURN;
+    }
+    if (context.shape === InvocationShape.CALLBACK_SHAPE) {
+      return BoundaryKind.DEAL_TO_HOST;
+    }
+    if (context.shape === InvocationShape.EXTERNAL_ENTRY_SHAPE) {
+      return context.signature.isAsync
+        ? BoundaryKind.FUNCTION_RETURN : BoundaryKind.EXTERNAL_RETURN;
+    }
+    return BoundaryKind.FUNCTION_RETURN;
+  }
+
+  private lowerReturn(statement: ReturnStatement): void {
+    const context = this.functionStack[this.functionStack.length - 1];
+    if (context === undefined) {
+      throw new Error('return statement outside a function body');
+    }
+    let value: ValueId;
+    if (statement.expr !== null) {
+      const expr = statement.expr;
+      value = this.lowerExpressionCore(expr, null);
+    } else {
+      if (!(context.signature.returnType instanceof DescVoid)) {
+        throw new Error('bare return requires a void result');
+      }
+      value = this.emitOperandOp(SemanticOpKind.CONST,
+        new ConstPayload(ScalarUndefined.INSTANCE), [], [],
+        statement.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeUndefined.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE, null);
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const returnOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.ensureReturnBoundary(context, value, statement.span, returnOpId);
+    this.emit(this.buildOpWith(returnOpId, SemanticOpKind.RETURN,
+      new ReturnPayload(value, context.functionId, context.invocationOpId(),
+        context.returnBoundaryOpId),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.terminateBlock();
   }
 
   private lowerStatements(statements: StatementNode[]): void {
