@@ -36,6 +36,9 @@ import { SemanticIdAllocator } from './semantic/ir/id-allocator';
 import { LoweredModuleUnit } from './semantic/ir/lowered-module-unit';
 import { RuntimeDescriptor } from './semantic/ir/runtime-descriptor';
 import { CanonicalJson } from './semantic/ir/canonical-json';
+import {
+  JsEmissionInput, JsProjectEmission, JsModuleArtifact, JsSourceFile, emitProductionProject
+} from './backend/js-emitter';
 
 export function compile(options: CompileOptions): number {
   console.error('DEAL_ARKTS not implemented: the js-backend port has only the frontend phases yet (see arkts/MILESTONE.md)');
