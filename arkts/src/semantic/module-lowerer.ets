@@ -23,20 +23,24 @@ import { SemanticOpKind } from './ir/semantic-op-kind';
 import { SemanticOp, OperationContractSnapshot, InternalResultType } from './ir/semantic-op';
 import {
   KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
-  StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload
+  StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
 import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
-import { ProgramNode, StatementNode, Block, ExpressionNode } from '../ast/nodes';
+import {
+  ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr
+} from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import { ClosedSelector } from './ir/selectors';
 import { DealType } from '../types/types';
-import { DescFunc } from './ir/runtime-descriptor';
+import { DescFunc, DescUndefined } from './ir/runtime-descriptor';
+import { ScalarUndefined } from './ir/scalar-value';
 import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
 import { FunctionBindingRegistry } from './function-binding-registry';
+import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 
 export class BlockExitState {
   readonly name: string;
@@ -323,6 +327,8 @@ export class ModuleLowerer {
     new Map<BindingId, Set<string>>();
   private readonly checkerScopeNodes: StatementNode[] = [];
   private readonly registry: FunctionBindingRegistry = new FunctionBindingRegistry();
+  private readonly functionIdentity: Map<BindingCoreIncarnation, ValueId> =
+    new Map<BindingCoreIncarnation, ValueId>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -724,5 +730,92 @@ export class ModuleLowerer {
       throw new Error('closeForEachScope without an open loop-binding frame (producer defect)');
     }
     this.frames.splice(0, 1);
+  }
+
+  private assignedFunctionBinding(entry: FrameEntry): boolean {
+    return this.assignedBinding(entry.cell.id, entry.cell.name);
+  }
+
+  private assignedBinding(binding: BindingId, name: string): boolean {
+    const assigned = this.assignedNamesOfBinding.get(binding);
+    return assigned !== undefined && assigned.has(name);
+  }
+
+  private lowerBindingLoad(identifier: IdentifierExpr, slot: ValueId | null): ValueId {
+    const type = this.checkedType(identifier);
+    if (identifier.name === 'undefined') {
+      return this.emitOperandOp(SemanticOpKind.CONST,
+        new ConstPayload(ScalarUndefined.INSTANCE),
+        [], [], identifier.span, DescUndefined.INSTANCE, FailurePolicyId.NO_DEAL_FAILURE, slot);
+    }
+    for (let i = 0; i < this.frames.length; i++) {
+      const frame = this.frames[i];
+      if (frame.name === identifier.name) {
+        const loopResolution = this.resolveFrame(frame.name);
+        if (loopResolution !== null && loopResolution.entry.cell.id !== frame.binding) {
+          break;
+        }
+        if (this.closureCore && loopResolution !== null) {
+          this.maybeRegisterCapture(frame.name, loopResolution);
+        }
+        return this.emitDynamicAwareLoad(
+          new BindingLoadPayload(frame.binding, frame.generation),
+          identifier.span, ContainerPayloadDescriptors.resultDescriptorOf(type), slot);
+      }
+    }
+    if (!this.closureCore) {
+      for (let i = 0; i < this.catchFrames.length; i++) {
+        const frame = this.catchFrames[i];
+        if (frame.name === identifier.name) {
+          const catchResolution = this.resolveFrame(frame.name);
+          const innerFrames = this.bindingScopes.length - frame.outerFrameCount;
+          if (catchResolution !== null && catchResolution.frameIndex < innerFrames
+              && catchResolution.entry.cell.id !== frame.binding) {
+            break;
+          }
+          return this.emitDynamicAwareLoad(
+            new BindingLoadPayload(frame.binding, 0),
+            identifier.span, ContainerPayloadDescriptors.resultDescriptorOf(type), slot);
+        }
+      }
+    }
+    if (this.closureCore) {
+      const resolution = this.resolveFrame(identifier.name);
+      if (resolution === null) {
+        throw new Error("identifier '" + identifier.name
+          + "' is not a declared binding of the closure walk's environment "
+          + "(class/module members are E9's/E10's)");
+      }
+      this.maybeRegisterCapture(identifier.name, resolution);
+      return this.emitResolvedLoad(identifier, type, resolution.entry, slot);
+    }
+    throw new Error("identifier '" + identifier.name
+      + "' is not a load of an enclosing for-of loop binding or catch "
+      + 'binding in this stage\'s window');
+  }
+
+  private emitResolvedLoad(identifier: IdentifierExpr, type: DealType, entry: FrameEntry,
+                           slot: ValueId | null): ValueId {
+    const descriptor = ContainerPayloadDescriptors.resultDescriptorOf(type);
+    let result: ValueId | null = null;
+    if (descriptor instanceof DescFunc && !this.assignedFunctionBinding(entry)) {
+      const tracked = this.functionIdentity.get(entry.incarnation);
+      result = tracked === undefined ? null : tracked;
+    }
+    const trackedIdentity = result !== null;
+    if (result === null) {
+      result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(identifier.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.BINDING_LOAD,
+      new BindingLoadPayload(entry.cell.id, entry.incarnation.generation),
+      result, descriptor, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    if (!trackedIdentity) {
+      this.registerDynamicMaterialization(result, opId, descriptor);
+    }
+    return result;
   }
 }
