@@ -25,18 +25,20 @@ import {
   KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
   StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload,
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
-  ContinuePayload, DiscardPayload
+  ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
+  ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
-import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
+import { FailurePolicyId, BoundaryKind, IndexMode } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
   UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
-  ForOfStatement, DeleteStatement
+  ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
+  IndexExpr
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
@@ -44,7 +46,7 @@ import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation
 } from './ir/selectors';
 import {
-  DealType, TypeBoolean, TypeNumber, TypeString
+  DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable
 } from '../types/types';
 import { DescFunc, DescUndefined, RuntimeDescriptor } from './ir/runtime-descriptor';
 import {
@@ -55,6 +57,7 @@ import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
+import { SymbolTable, VariableSymbol } from '../checker/symbols';
 
 export class BlockExitState {
   readonly name: string;
@@ -1267,6 +1270,190 @@ export class ModuleLowerer {
     this.markStatementExit(block,
       left.canCompleteNormally || right.canCompleteNormally,
       left.transfers || right.transfers);
+  }
+
+  private currentCheckerScope(): SymbolTable {
+    if (this.checkerScopeNodes.length === 0) {
+      return this.checks.symbolTable;
+    }
+    const table = this.checks.scopeMap.get(
+      this.checkerScopeNodes[this.checkerScopeNodes.length - 1]);
+    return table === undefined ? this.checks.symbolTable : table;
+  }
+
+  private currentBlock(): BlockId {
+    return this.blockStack[this.blockStack.length - 1];
+  }
+
+  private declaredTypeOf(decl: VariableDeclaration): DealType {
+    const scope = this.currentCheckerScope();
+    if (scope !== null) {
+      const symbol = scope.resolveLocal(decl.name);
+      if (symbol instanceof VariableSymbol && symbol.type !== null) {
+        return symbol.type;
+      }
+    }
+    return this.checkedType(decl.initializer);
+  }
+
+  private emitUserNullOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                         policy: FailurePolicyId): OpId {
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.USER, anchor,
+      this.chainParents.length > 0 ? this.chainParents[this.chainParents.length - 1] : null);
+    this.emit(this.buildOpWith(opId, kind, payload, null, null, [], [], policy, origin));
+    return opId;
+  }
+
+  private descriptorOf(value: ValueId): RuntimeDescriptor {
+    const target = this.emitTarget();
+    for (let i = target.length - 1; i >= 0; i--) {
+      const op = target[i];
+      if (op.result !== null && (op.result as ValueId).id === value.id
+          && op.resultType instanceof RuntimeDescriptor) {
+        return op.resultType as RuntimeDescriptor;
+      }
+    }
+    throw new Error('no produced op publishes value ' + value + ' (producer defect)');
+  }
+
+  private containerElementDescriptor(element: DealType): RuntimeDescriptor {
+    return ContainerPayloadDescriptors.elementDescriptorOf(element);
+  }
+
+  private lowerBindingVarDecl(decl: VariableDeclaration): void {
+    const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    const incarnation = new BindingCoreIncarnation(0, this.currentBlock(), BindingCellKind.DIRECT,
+      true, BindingProducer.FOR_EACH, false);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(binding, this.currentBlock(), true,
+        this.cellKinds.cellKindOf(incarnation), 0),
+      decl.span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.lowerDeclaredInitializer(decl, binding, incarnation);
+  }
+
+  private lowerDeclaredInitializer(decl: VariableDeclaration, binding: BindingId,
+                                   incarnation: BindingCoreIncarnation): void {
+    const value = this.lowerExpressionCore(decl.initializer, null);
+    this.registerBinding(decl.name, binding, incarnation);
+    if (decl.typeAnnotation !== null) {
+      const descriptor = this.variableBoundaryDescriptor(decl);
+      const boundaryPolicy = descriptor instanceof DescFunc
+        ? FailurePolicyId.FUNCTION_SIGNATURE : FailurePolicyId.TYPE_DESCRIPTOR;
+      this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.VARIABLE_DECLARATION, descriptor, value,
+          new RuntimeValidation('runtime-validation')),
+        decl.typeAnnotation.span, boundaryPolicy, SourceOriginKind.SYNTHETIC, null);
+    }
+    if (this.closureCore && this.descriptorOf(value) instanceof DescFunc) {
+      this.functionIdentity.set(incarnation, value);
+    }
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(binding, 0, value),
+      decl.span, FailurePolicyId.NO_DEAL_FAILURE);
+  }
+
+  private variableBoundaryDescriptor(decl: VariableDeclaration): RuntimeDescriptor {
+    return ContainerPayloadDescriptors.resultDescriptorOf(this.declaredTypeOf(decl));
+  }
+
+  private lowerArrayNew(literal: ArrayLiteralExpr, slot: ValueId | null): ValueId {
+    const type = this.checkedType(literal);
+    if (!(type instanceof TypeArray)) {
+      throw new Error('array literal of non-array checked type (producer defect)');
+    }
+    const elementDescriptor = this.containerElementDescriptor((type as TypeArray).element);
+    const values: ValueId[] = [];
+    for (let i = 0; i < literal.elements.length; i++) {
+      values.push(this.lowerExpressionCore(literal.elements[i], null));
+    }
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaryIds: OpId[] = [];
+    const children: SemanticOp[] = [];
+    for (let i = 0; i < literal.elements.length; i++) {
+      const child = this.buildNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.ARRAY_LITERAL_ELEMENT, elementDescriptor, values[i],
+          new RuntimeValidation('runtime-validation')),
+        literal.elements[i].span, FailurePolicyId.ARRAY_ELEMENT_DESCRIPTOR,
+        SourceOriginKind.SYNTHETIC, opId);
+      boundaryIds.push(child.opId);
+      children.push(child);
+    }
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(literal.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.ARRAY_NEW,
+      new ArrayNewPayload(elementDescriptor, values, boundaryIds),
+      result, ContainerPayloadDescriptors.resultDescriptorOf(type as TypeArray),
+      [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    for (let i = 0; i < children.length; i++) {
+      this.emit(children[i]);
+    }
+    return result;
+  }
+
+  private lowerTableNew(literal: ObjectLiteralExpr, slot: ValueId | null): ValueId {
+    const type = this.checkedType(literal);
+    if (!(type instanceof TypeTable)) {
+      throw new Error('object literal of non-table checked type (producer defect)');
+    }
+    const entries: TableEntry[] = [];
+    for (let i = 0; i < literal.properties.length; i++) {
+      const property = literal.properties[i];
+      const value = this.lowerExpressionCore(property.value, null);
+      entries.push(new TableEntry(property.name, value));
+    }
+    return this.emitOperandOp(SemanticOpKind.TABLE_NEW,
+      new TableNewPayload(entries), [], [],
+      literal.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeTable.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerIndexRead(index: IndexExpr, slot: ValueId | null): ValueId {
+    const objectType = this.checkedType(index.array);
+    if (objectType instanceof TypeTable) {
+      throw new Error('table index reads not ported yet (E2 arm)');
+    }
+    if (!(objectType instanceof TypeArray)) {
+      throw new Error('index read on a non-array checked type (producer defect)');
+    }
+    const resultType = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(index));
+    const container = this.lowerOperand(index.array, null);
+    const key = this.lowerOperand(index.index, null);
+    const length = this.emitOperandOp(SemanticOpKind.ARRAY_LENGTH,
+      new ArrayLengthPayload(container), [], [],
+      index.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, null);
+    const intDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE);
+    const normalize = this.emitOperandOp(SemanticOpKind.INDEX_NORMALIZE,
+      new IndexNormalizePayload(IndexMode.ARRAY_READ, key, length),
+      [key, length],
+      [ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(index.index)),
+        intDescriptor],
+      index.span, intDescriptor, FailurePolicyId.NO_DEAL_FAILURE, null);
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaryAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const boundaryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(index.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.INDEX_READ,
+      new IndexReadPayload(container, normalize, boundaryOpId),
+      result, resultType, [container, normalize],
+      [ContainerPayloadDescriptors.resultDescriptorOf(objectType), intDescriptor],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    const boundaryOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(index.span),
+      SourceOriginKind.SYNTHETIC, boundaryAnchor, opId);
+    this.emit(this.buildOpWith(boundaryOpId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.ARRAY_ELEMENT_READ, resultType, result,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], FailurePolicyId.ARRAY_READ_INDEX_THEN_DESCRIPTOR,
+      boundaryOrigin));
+    return result;
   }
 
   private lowerStatements(statements: StatementNode[]): void {
