@@ -7,3 +7,5 @@ scratch-review/
 arkts/out/
 arkts/test-harness/out/
 arkts/test-harness/entry/build/
+arkts/test-harness/.hvigor/
+arkts/test-harness/**/oh_modules/

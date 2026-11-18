@@ -1,0 +1,11 @@
+import * as console from "std/console";
+import * as math from "std/math";
+import * as string from "std/string";
+
+export function main(): null {
+  let n: number = math.floor(1.5);
+  let s: string = string.trim("  hi  ");
+  console.log(s);
+  let bad: number = console.log("x");
+  return null;
+}

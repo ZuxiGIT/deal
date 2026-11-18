@@ -1,0 +1,6 @@
+D|error|E3001|Cannot assign string to number|2|19|2|26|49|56|7|SOURCE
+D|error|E3001|Cannot assign number to boolean|3|20|3|21|77|78|1|SOURCE
+D|error|E3010|Invalid operand types for '+': number and boolean|4|19|4|27|98|106|8|SOURCE
+D|error|E3007|Invalid operand types for comparison: number and boolean|5|20|5|25|127|132|5|SOURCE
+D|error|E2001|Undeclared identifier 'unknownFn'|6|19|6|28|152|161|9|SOURCE
+D|error|E2001|Undeclared identifier 'g'|7|19|7|20|187|188|1|SOURCE

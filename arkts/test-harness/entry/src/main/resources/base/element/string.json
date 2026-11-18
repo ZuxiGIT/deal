@@ -1,0 +1,7 @@
+{
+  "string": [
+    {"name": "app_name", "value": "DEAL compiler harness"},
+    {"name": "module_desc", "value": "DEAL compiler harness"},
+    {"name": "ability_desc", "value": "DEAL compiler harness"}
+  ]
+}

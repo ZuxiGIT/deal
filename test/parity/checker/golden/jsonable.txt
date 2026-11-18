@@ -1,0 +1,1 @@
+D|error|E4008|Circular @jsonable class dependency: A → B → A|7|8|9|2|61|80|19|SOURCE

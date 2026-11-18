@@ -1,0 +1,4 @@
+D|error|E4001|Missing required field 'y' in class literal for 'Point'|7|18|7|26|98|106|8|SOURCE
+D|error|E4002|Extra field 'z' in class literal for 'Point'|8|32|8|36|139|143|4|SOURCE
+D|error|E4003|Type mismatch for field 'x': expected number, got string|9|20|9|28|166|174|8|SOURCE
+D|error|E4004|Cannot delete required field 'x'|11|3|12|9|197|217|20|SOURCE

@@ -1,0 +1,2 @@
+D|error|E5002|Function 'missing' must return a value on all paths|1|8|5|7|7|66|59|SOURCE
+D|error|E5003|Return type mismatch: expected number, got string|6|10|6|16|103|109|6|SOURCE

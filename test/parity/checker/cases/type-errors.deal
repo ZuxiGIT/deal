@@ -1,0 +1,9 @@
+export function main(): null {
+  let a: number = "hello";
+  let b: boolean = 1;
+  let c: number = a + true;
+  let d: boolean = a < b;
+  let e: number = unknownFn(1, 2);
+  let f: number = g;
+  return null;
+}

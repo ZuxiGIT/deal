@@ -1,0 +1,2160 @@
+// Parser — port of deal.parser.Parser: hand-written recursive descent with
+// precedence climbing for expressions. Produces the raw AST from a token
+// list, emits E1xxx diagnostics, recovers at statement boundaries, and runs
+// the directive binding (D4) and template-embedded expression machinery
+// (D10/D11).
+
+import {
+  Span, BinaryOp, UnaryOp, DeclarationDirective, LiteralValue, NullLiteral, BooleanLiteral,
+  NumberLiteral, StringLiteral, FileDirectives, StatementNode, ExpressionNode, TypeNode,
+  Block, ClassField, ClassDeclaration, Parameter, FunctionDeclaration, VariableDeclaration,
+  ReturnStatement, ElseIfBranch, ElseBlockBranch, IfStatement, WhileStatement, ForOfStatement,
+  BreakStatement, ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
+  DeleteStatement, TryStatement, ThrowStatement, LiteralExpr, IdentifierExpr, BinaryExpr,
+  UnaryExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr,
+  ArrayLiteralExpr, ObjectLiteralExpr, FunctionExpr, HasExpr, AssignmentExpr,
+  TemplateLiteralExpr, AwaitExpression, NamedType, ArrayTypeNode, NullableType, FunctionTypeParam,
+  FunctionTypeNode, QualifiedType, Property, ProgramNode
+} from '../ast/nodes';
+import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
+import { DiagnosticCode } from '../diagnostics/diagnostic-code';
+import { DiagnosticNote, DiagnosticRange, RangeOrigin } from '../diagnostics/range';
+import { CompilerDirective, DirectiveName } from '../lexer/compiler-directive';
+import { Lexer } from '../lexer/lexer';
+import { Token } from '../lexer/token';
+import { TokenType } from '../ast/token-type';
+import { TemplateScanner } from '../lexer/template-scanner';
+import { TemplateScalarMap } from './template-scalar-map';
+import { ScalarSourceCursor } from '../source/scalar-cursor';
+
+export class ParseResult {
+  readonly program: ProgramNode;
+  readonly diagnostics: CompilerDiagnostic[];
+
+  constructor(program: ProgramNode, diagnostics: CompilerDiagnostic[]) {
+    if (program === null) {
+      throw new Error('program must not be null');
+    }
+    if (diagnostics === null) {
+      throw new Error('diagnostics must not be null');
+    }
+    this.program = program;
+    this.diagnostics = diagnostics;
+  }
+
+  hasErrors(): boolean {
+    for (let i = 0; i < this.diagnostics.length; i++) {
+      if (this.diagnostics[i].severity === 'error') {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+class FunctionSuffix {
+  readonly params: Parameter[];
+  readonly returnType: TypeNode;
+  readonly body: Block;
+  readonly isExternal: boolean;
+  readonly isAsync: boolean;
+
+  constructor(params: Parameter[], returnType: TypeNode, body: Block, isExternal: boolean,
+              isAsync: boolean) {
+    this.params = params;
+    this.returnType = returnType;
+    this.body = body;
+    this.isExternal = isExternal;
+    this.isAsync = isAsync;
+  }
+}
+
+class ResultAnnotation {
+  readonly type: TypeNode | null;
+  readonly isAsync: boolean;
+
+  constructor(type: TypeNode | null, isAsync: boolean) {
+    this.type = type;
+    this.isAsync = isAsync;
+  }
+}
+
+class ParamListResult {
+  readonly params: Parameter[];
+
+  constructor(params: Parameter[]) {
+    this.params = params;
+  }
+}
+
+class FileDirectiveEvaluator {
+  private diagnostics: CompilerDiagnostic[];
+
+  constructor(diagnostics: CompilerDiagnostic[]) {
+    this.diagnostics = diagnostics;
+  }
+
+  evaluateParentEvents(events: CompilerDirective[]): void {
+    for (let i = 0; i < events.length; i++) {
+      this.evaluateMergedEvent(events[i]);
+    }
+  }
+
+  evaluateMergedEvent(event: CompilerDirective): void {
+    const eventName = event.name;
+    const trimmedArgument = event.trimmedArgument;
+    if (eventName !== null && trimmedArgument.length > 0) {
+      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1045,
+        '@' + eventName.text + " takes no argument, got: '" + trimmedArgument + "'",
+        event.sourceRange));
+    }
+  }
+
+  build(): FileDirectives {
+    return FileDirectives.empty();
+  }
+}
+
+export class Parser {
+  private static readonly PREC_NONE: number = 0;
+  private static readonly PREC_OR: number = 1;
+  private static readonly PREC_AND: number = 2;
+  private static readonly PREC_EQUALITY: number = 3;
+  private static readonly PREC_RELATIONAL: number = 4;
+  private static readonly PREC_ADDITIVE: number = 5;
+  private static readonly PREC_MULTIPLICATIVE: number = 6;
+
+  private tokens: Token[];
+  private originalTokenIndices: number[] = [];
+  private file: string;
+  private diagnostics: CompilerDiagnostic[] = [];
+  private inputEofToken: Token | null;
+  private pos: number = 0;
+  private directiveEvents: CompilerDirective[] = [];
+  private evaluator: FileDirectiveEvaluator;
+  private claimedEvents: CompilerDirective[] = [];
+
+  constructor(tokens: Token[], file: string, directiveEvents: CompilerDirective[]) {
+    this.tokens = tokens.slice();
+    for (let i: number = 0; i < tokens.length; i++) {
+      this.originalTokenIndices.push(i);
+    }
+    this.file = file;
+    this.pos = 0;
+    this.inputEofToken = Parser.findEofToken(this.tokens);
+    if (directiveEvents !== null) {
+      this.directiveEvents = this.directiveEvents.concat(directiveEvents);
+    }
+    this.evaluator = new FileDirectiveEvaluator(this.diagnostics);
+  }
+
+  static findEofToken(tokens: Token[]): Token | null {
+    for (let i: number = tokens.length - 1; i >= 0; i--) {
+      if (tokens[i].type === TokenType.EOF) {
+        return tokens[i];
+      }
+    }
+    return null;
+  }
+
+  // =======================================================================
+  // Public API
+  // =======================================================================
+
+  parse(): ParseResult {
+    this.evaluator.evaluateParentEvents(this.directiveEvents);
+
+    const statements: StatementNode[] = [];
+
+    while (!this.isAtEnd()) {
+      const diagCountBefore = this.diagnostics.length;
+      const stmt = this.parseStatement();
+      if (stmt !== null) {
+        this.checkStatementTerminator(stmt, diagCountBefore);
+        statements.push(stmt);
+      }
+    }
+
+    this.sweepUnclaimedAndUnanchored();
+
+    let progSpan: Span;
+    if (statements.length === 0) {
+      progSpan = new Span(this.file, 1 as number, 1 as number, 1 as number, 1 as number, 0 as number, 0 as number);
+    } else {
+      const first = statements[0];
+      const last = statements[statements.length - 1];
+      progSpan = this.spanBetweenSpans(first.span, last.span);
+    }
+
+    const program = new ProgramNode(progSpan, statements.slice(), this.evaluator.build());
+    return new ParseResult(program, this.diagnostics.slice());
+  }
+
+  // =======================================================================
+  // Directive binding (D4)
+  // =======================================================================
+
+  private isDeclarationFile(): boolean {
+    return this.file !== null && this.file.endsWith('.d.deal');
+  }
+
+  private claimAnchoredAt(tokenIndex: number): CompilerDirective[] {
+    const type = this.peek().type;
+    if (type !== TokenType.EXPORT && type !== TokenType.CLASS
+        && type !== TokenType.FUNCTION && type !== TokenType.ASYNC) {
+      return [];
+    }
+    const anchored: CompilerDirective[] = [];
+    for (let i = 0; i < this.directiveEvents.length; i++) {
+      const e = this.directiveEvents[i];
+      if (e.declarationAnchorTokenIndex !== null
+          && e.declarationAnchorTokenIndex === this.originalTokenIndices[tokenIndex]
+          && !this.isClaimed(e)) {
+        anchored.push(e);
+      }
+    }
+    return anchored;
+  }
+
+  private isClaimed(e: CompilerDirective): boolean {
+    for (let i = 0; i < this.claimedEvents.length; i++) {
+      if (this.claimedEvents[i] === e) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyBinding(stmt: StatementNode | null, anchored: CompilerDirective[]): StatementNode | null {
+    if (anchored.length === 0 || stmt === null) {
+      return stmt;
+    }
+    if (stmt instanceof ExportDeclaration && stmt.declaration instanceof ClassDeclaration) {
+      const cd = stmt.declaration as ClassDeclaration;
+      const dirs = cd.directives.slice();
+      let changed = false;
+      for (let i = 0; i < anchored.length; i++) {
+        const e = anchored[i];
+        this.claimedEvents.push(e);
+        if (e.name === DirectiveName.JSONABLE) {
+          if (!this.isDeclarationFile()) {
+            dirs.push(DeclarationDirective.JSONABLE);
+            changed = true;
+          }
+        }
+      }
+      if (!changed) {
+        return stmt;
+      }
+      const newCd = new ClassDeclaration(cd.span, cd.name, cd.fields, dirs);
+      return new ExportDeclaration(stmt.span, newCd);
+    }
+    for (let i = 0; i < anchored.length; i++) {
+      const e = anchored[i];
+      if (e.name === DirectiveName.JSONABLE) {
+        this.errorJsonable(e);
+        this.claimedEvents.push(e);
+      } else {
+        this.claimedEvents.push(e);
+      }
+    }
+    return stmt;
+  }
+
+  private sweepUnclaimedAndUnanchored(): void {
+    for (let i = 0; i < this.directiveEvents.length; i++) {
+      const e = this.directiveEvents[i];
+      if (this.isClaimed(e)) {
+        continue;
+      }
+      if (e.name === DirectiveName.JSONABLE) {
+        this.errorJsonable(e);
+      }
+    }
+  }
+
+  private errorJsonable(e: CompilerDirective): void {
+    this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1043,
+      "@jsonable directive is only valid on 'export class'", e.sourceRange));
+  }
+
+  // =======================================================================
+  // Statement parsing
+  // =======================================================================
+
+  private parseStatement(): StatementNode | null {
+    const startIndex = this.pos;
+    const anchored = this.claimAnchoredAt(startIndex);
+
+    const type = this.peek().type;
+    let stmt: StatementNode | null = null;
+    if (type === TokenType.LBRACE) {
+      stmt = this.parseBlock();
+    } else if (type === TokenType.CLASS) {
+      stmt = this.parseClassDeclaration();
+    } else if (type === TokenType.FUNCTION) {
+      if (this.pos + 1 < this.tokens.length
+          && Parser.isIdentifier(this.tokens[this.pos + 1].type)
+          && this.pos + 2 < this.tokens.length
+          && this.tokens[this.pos + 2].type === TokenType.LPAREN) {
+        stmt = this.parseFunctionDeclaration();
+      } else {
+        this.error(DiagnosticCode.E1042, 'Function expression statements require parentheses', this.peek());
+        stmt = this.parseExpressionStatement();
+      }
+    } else if (type === TokenType.ASYNC) {
+      if (this.pos + 1 < this.tokens.length
+          && this.tokens[this.pos + 1].type === TokenType.FUNCTION
+          && this.pos + 2 < this.tokens.length
+          && Parser.isIdentifier(this.tokens[this.pos + 2].type)
+          && this.pos + 3 < this.tokens.length
+          && this.tokens[this.pos + 3].type === TokenType.LPAREN) {
+        stmt = this.parseFunctionDeclaration();
+      } else {
+        if (this.pos + 1 < this.tokens.length && this.tokens[this.pos + 1].type === TokenType.FUNCTION) {
+          this.error(DiagnosticCode.E1042, 'Function expression statements require parentheses', this.peek());
+        }
+        stmt = this.parseExpressionStatement();
+      }
+    } else if (type === TokenType.LET) {
+      stmt = this.parseVariableDeclaration();
+    } else if (type === TokenType.RETURN) {
+      stmt = this.parseReturnStatement();
+    } else if (type === TokenType.IF) {
+      stmt = this.parseIfStatement();
+    } else if (type === TokenType.WHILE) {
+      stmt = this.parseWhileStatement();
+    } else if (type === TokenType.FOR) {
+      stmt = this.parseForOfStatement();
+    } else if (type === TokenType.BREAK) {
+      stmt = this.parseBreakStatement();
+    } else if (type === TokenType.CONTINUE) {
+      stmt = this.parseContinueStatement();
+    } else if (type === TokenType.IMPORT) {
+      stmt = this.parseImportDeclaration();
+    } else if (type === TokenType.EXPORT) {
+      stmt = this.parseExportDeclaration();
+    } else if (type === TokenType.DELETE) {
+      stmt = this.parseDeleteStatement();
+    } else if (type === TokenType.TRY) {
+      stmt = this.parseTryStatement();
+    } else if (type === TokenType.THROW) {
+      stmt = this.parseThrowStatement();
+    } else if (type === TokenType.SEMICOLON) {
+      this.error(DiagnosticCode.E1059, "Unexpected ';'", this.peek());
+      this.advance();
+      stmt = null;
+    } else if (type === TokenType.EOF) {
+      stmt = null;
+    } else if (type === TokenType.RBRACE) {
+      this.advance();
+      this.error(DiagnosticCode.E1041, "Unexpected '}'", this.previous());
+      stmt = null;
+    } else {
+      stmt = this.parseExpressionStatement();
+    }
+    if (stmt !== null) {
+      stmt = this.applyBinding(stmt, anchored);
+    }
+    return stmt;
+  }
+
+  private parseBlock(): Block {
+    const lbrace = this.expect(TokenType.LBRACE, DiagnosticCode.E1005, "Expected '{'");
+    if (lbrace === null) {
+      this.synchronize();
+      return this.emptyBlock();
+    }
+
+    const statements: StatementNode[] = [];
+    while (!this.isAtEnd() && this.peek().type !== TokenType.RBRACE) {
+      const diagCountBefore = this.diagnostics.length;
+      const stmt = this.parseStatement();
+      if (stmt !== null) {
+        this.checkStatementTerminator(stmt, diagCountBefore);
+        statements.push(stmt);
+      }
+    }
+
+    let rbrace: Token;
+    if (this.match(TokenType.RBRACE)) {
+      rbrace = this.previous();
+    } else {
+      this.error(DiagnosticCode.E1006, "Expected '}'", this.peek());
+      rbrace = this.previousOrCurrent();
+    }
+    return new Block(this.spanBetween(lbrace, rbrace), statements.slice());
+  }
+
+  private parseClassDeclaration(): StatementNode | null {
+    const classToken = this.advance();
+    const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, "Expected class name after 'class'");
+    if (nameToken === null) {
+      this.synchronize();
+      return null;
+    }
+
+    const lbrace = this.expect(TokenType.LBRACE, DiagnosticCode.E1005, "Expected '{' after class name");
+    if (lbrace === null) {
+      this.synchronize();
+      return null;
+    }
+
+    const fields: ClassField[] = [];
+    while (!this.isAtEnd() && this.peek().type !== TokenType.RBRACE) {
+      const field = this.parseClassField();
+      if (field !== null) {
+        fields.push(field);
+      } else {
+        this.synchronizeTo(TokenType.RBRACE, TokenType.IDENTIFIER);
+        if (this.peek().type === TokenType.RBRACE) {
+          break;
+        }
+        if (this.peek().type !== TokenType.IDENTIFIER) {
+          break;
+        }
+      }
+    }
+
+    let rbrace: Token;
+    if (this.match(TokenType.RBRACE)) {
+      rbrace = this.previous();
+    } else {
+      this.error(DiagnosticCode.E1006, "Expected '}' at end of class body", this.peek());
+      rbrace = this.previousOrCurrent();
+    }
+    return new ClassDeclaration(this.spanBetween(classToken, rbrace),
+      nameToken.lexeme, fields.slice(), []);
+  }
+
+  private parseClassField(): ClassField | null {
+    if (!Parser.isPropertyName(this.peek())) {
+      this.error(DiagnosticCode.E1007, 'Expected field name (identifier)', this.peek());
+      this.advance();
+      return null;
+    }
+    const nameToken = this.advance();
+    if (nameToken.lexeme === 'constructor') {
+      this.error(DiagnosticCode.E1042, "Class fields cannot be named 'constructor'", nameToken);
+    }
+    const optional = this.match(TokenType.QUESTION);
+
+    if (!this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1008, "Expected ':' after field name", this.peek());
+      return null;
+    }
+    const type = this.parseType();
+    if (type === null) {
+      return null;
+    }
+
+    const nullable = type instanceof NullableType;
+
+    const diagCountBefore = this.diagnostics.length;
+    if (this.match(TokenType.EQ_SIGN)) {
+      this.error(DiagnosticCode.E1007, 'Class field initializers are not supported', this.previous());
+      this.parseExpression();
+    }
+    this.optionalSemicolon();
+    this.checkTerminator(diagCountBefore);
+
+    const sp = this.spanBetween(nameToken, this.previousOrCurrent());
+    return new ClassField(sp, nameToken.lexeme, optional, nullable, type);
+  }
+
+  private parseFunctionDeclaration(): StatementNode | null {
+    const isAsync = this.match(TokenType.ASYNC);
+    const startToken = isAsync ? this.previous() : this.peek();
+    if (isAsync && this.peek().line !== startToken.line) {
+      this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+    }
+    this.advance(); // consumes FUNCTION
+    const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, "Expected function name after 'function'");
+    if (nameToken === null) {
+      this.synchronize();
+      return null;
+    }
+
+    const suffix = this.parseFunctionSuffix("Expected '(' after function name",
+      "Expected ':' return type annotation", true);
+    if (suffix === null) {
+      return null;
+    }
+
+    const sp = this.spanBetween(startToken, this.previousOrCurrent());
+    if (isAsync !== suffix.isAsync && !suffix.isExternal) {
+      this.error(DiagnosticCode.E1011,
+        'Async implementations require Promise result notation; sync implementations forbid it',
+        startToken);
+    }
+    if (isAsync && suffix.isExternal) {
+      this.error(DiagnosticCode.E1011, 'External declarations must omit async', startToken);
+    }
+    return new FunctionDeclaration(sp, nameToken.lexeme,
+      suffix.params, suffix.returnType, suffix.body, suffix.isAsync, suffix.isExternal);
+  }
+
+  private parseFunctionSuffix(lparenMessage: string, returnTypeMessage: string,
+                              allowExternal: boolean): FunctionSuffix | null {
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1009, lparenMessage);
+    const paramResult = this.parseParameterList();
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after function parameters");
+
+    if (!this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1011, returnTypeMessage, this.peek());
+      this.synchronize();
+      return null;
+    }
+    const result = this.parseResultAnnotation();
+    const returnType = result.type;
+    if (returnType === null) {
+      this.synchronize();
+      return null;
+    }
+
+    let body: Block;
+    let isExternal = false;
+    if (this.peek().type === TokenType.LBRACE) {
+      body = this.parseBlock();
+    } else if (allowExternal && this.match(TokenType.SEMICOLON)) {
+      body = new Block(this.spanOf(this.previous()), []);
+      isExternal = true;
+    } else {
+      this.error(DiagnosticCode.E1012, "Expected '{' for function body", this.peek());
+      body = this.emptyBlock();
+      this.synchronize();
+    }
+    return new FunctionSuffix(paramResult.params, returnType, body, isExternal, result.isAsync);
+  }
+
+  private parseResultAnnotation(): ResultAnnotation {
+    if (this.peek().type === TokenType.IDENTIFIER && this.peek().lexeme === 'Promise') {
+      this.advance();
+      this.expect(TokenType.LT, DiagnosticCode.E1032, "Expected '<' after Promise");
+      const result = this.parseType();
+      this.expect(TokenType.GT, DiagnosticCode.E1032, "Expected '>' after Promise result");
+      return new ResultAnnotation(result, true);
+    }
+    return new ResultAnnotation(this.parseType(), false);
+  }
+
+  private parseVariableDeclaration(): StatementNode | null {
+    const letToken = this.advance();
+    const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, "Expected variable name after 'let'");
+    if (nameToken === null) {
+      this.synchronize();
+      return null;
+    }
+
+    let typeAnnotation: TypeNode | null = null;
+    if (this.match(TokenType.COLON)) {
+      typeAnnotation = this.parseType();
+    }
+
+    if (!this.match(TokenType.EQ_SIGN)) {
+      this.error(DiagnosticCode.E1013, "Expected '=' initializer in variable declaration", this.peek());
+      this.synchronize();
+      return null;
+    }
+
+    const init = this.parseExpression();
+    if (init === null) {
+      this.synchronize();
+      return null;
+    }
+
+    this.optionalSemicolon();
+
+    const sp = this.spanBetween(letToken, this.previousOrCurrent());
+    return new VariableDeclaration(sp, nameToken.lexeme, typeAnnotation, init);
+  }
+
+  private parseReturnStatement(): StatementNode | null {
+    const retToken = this.advance();
+
+    let expr: ExpressionNode | null = null;
+    if (!this.isAtEnd() && Parser.canStartExpression(this.peek().type)) {
+      if (this.peek().line !== retToken.line) {
+        this.error(DiagnosticCode.E1007, 'No line terminator between return and its operand', this.peek());
+      }
+      expr = this.parseExpression();
+    }
+    this.optionalSemicolon();
+
+    const sp = this.spanBetween(retToken, this.previousOrCurrent());
+    return new ReturnStatement(sp, expr);
+  }
+
+  private parseIfStatement(): StatementNode | null {
+    const ifToken = this.advance();
+
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1014, "Expected '(' after 'if'");
+    const condition = this.parseExpression();
+    if (condition === null) {
+      this.synchronize();
+      return null;
+    }
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after if condition");
+
+    const thenBlock = this.parseBlock();
+
+    let elseBranch: ElseIfBranch | ElseBlockBranch | null = null;
+    if (this.match(TokenType.ELSE)) {
+      if (this.peek().type === TokenType.IF) {
+        const elseIfStmt = this.parseIfStatement();
+        if (elseIfStmt instanceof IfStatement) {
+          elseBranch = new ElseIfBranch(elseIfStmt as IfStatement);
+        }
+      } else if (this.peek().type === TokenType.LBRACE) {
+        const elseBlock = this.parseBlock();
+        elseBranch = new ElseBlockBranch(elseBlock);
+      } else {
+        this.error(DiagnosticCode.E1016, "Expected 'if' or '{' after 'else'", this.peek());
+      }
+    }
+
+    const sp = this.spanBetween(ifToken, this.previousOrCurrent());
+    return new IfStatement(sp, condition, thenBlock, elseBranch);
+  }
+
+  private parseWhileStatement(): StatementNode | null {
+    const whileToken = this.advance();
+
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1014, "Expected '(' after 'while'");
+    const condition = this.parseExpression();
+    if (condition === null) {
+      this.synchronize();
+      return null;
+    }
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after while condition");
+
+    const body = this.parseBlock();
+
+    const sp = this.spanBetween(whileToken, this.previousOrCurrent());
+    return new WhileStatement(sp, condition, body);
+  }
+
+  private parseForOfStatement(): StatementNode | null {
+    const forToken = this.advance();
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1014, "Expected '(' after 'for'");
+    this.expect(TokenType.LET, DiagnosticCode.E1007, "Expected 'let' in for-of loop");
+    const name = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, 'Expected iteration variable name');
+    if (name === null) {
+      this.synchronize();
+      return null;
+    }
+    let type: TypeNode | null = null;
+    if (this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1013, 'For-of bindings must not have a type annotation', this.previous());
+      this.parseType();
+    }
+    if (!this.match(TokenType.OF)) {
+      this.error(DiagnosticCode.E1013, "Expected 'of'; C-style for loops are not supported", this.peek());
+      this.synchronize();
+      return null;
+    }
+    const iterable = this.parseExpression();
+    if (iterable === null) {
+      this.synchronize();
+      return null;
+    }
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after for-of iterable");
+    const body = this.parseBlock();
+    return new ForOfStatement(this.spanBetween(forToken, this.previousOrCurrent()),
+      name.lexeme, type, iterable, body);
+  }
+
+  private parseBreakStatement(): StatementNode {
+    const t = this.advance();
+    this.optionalSemicolon();
+    return new BreakStatement(this.spanOf(t));
+  }
+
+  private parseContinueStatement(): StatementNode {
+    const t = this.advance();
+    this.optionalSemicolon();
+    return new ContinueStatement(this.spanOf(t));
+  }
+
+  private parseImportDeclaration(): StatementNode | null {
+    const importToken = this.advance();
+
+    if (!this.match(TokenType.STAR)) {
+      this.error(DiagnosticCode.E1019, "Expected '*' after 'import' (only namespace imports supported)", this.peek());
+      this.synchronize();
+      return null;
+    }
+    if (!this.match(TokenType.AS)) {
+      this.error(DiagnosticCode.E1020, "Expected 'as' after '*' in import", this.peek());
+      this.synchronize();
+      return null;
+    }
+    const aliasToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1021, 'Expected import alias name');
+    if (aliasToken === null) {
+      this.synchronize();
+      return null;
+    }
+
+    if (!this.match(TokenType.FROM)) {
+      this.error(DiagnosticCode.E1022, "Expected 'from' after import alias", this.peek());
+      this.synchronize();
+      return null;
+    }
+    const pathToken = this.expect(TokenType.STRING_LITERAL, DiagnosticCode.E1023,
+      "Expected module path string literal after 'from'");
+    if (pathToken === null) {
+      this.synchronize();
+      return null;
+    }
+
+    const modulePath = Parser.unescapeString(pathToken.lexeme);
+
+    this.optionalSemicolon();
+    const sp = this.spanBetween(importToken, this.previousOrCurrent());
+    return new ImportDeclaration(sp, aliasToken.lexeme, modulePath);
+  }
+
+  private parseExportDeclaration(): StatementNode | null {
+    const exportToken = this.advance();
+    let declaration: StatementNode | null;
+
+    const nextType = this.peek().type;
+    if (nextType === TokenType.FUNCTION || nextType === TokenType.ASYNC) {
+      declaration = this.parseFunctionDeclaration();
+    } else if (nextType === TokenType.CLASS) {
+      declaration = this.parseClassDeclaration();
+    } else {
+      this.error(DiagnosticCode.E1024,
+        "'export' must be followed by 'function', 'async function', or 'class'", this.peek());
+      this.synchronize();
+      return null;
+    }
+
+    if (declaration === null) {
+      return null;
+    }
+
+    const sp = this.spanBetween(exportToken, this.previousOrCurrent());
+    return new ExportDeclaration(sp, declaration);
+  }
+
+  private parseDeleteStatement(): StatementNode | null {
+    const deleteToken = this.advance();
+
+    const target = this.parseExpression();
+    if (target === null) {
+      this.synchronize();
+      return null;
+    }
+
+    if (!(target instanceof MemberAccessExpr) && !(target instanceof IndexExpr)) {
+      this.errorOnNode(DiagnosticCode.E1025,
+        'Delete target must be a member access (obj.field) or index access (arr[idx])', target);
+    }
+
+    this.optionalSemicolon();
+    const sp = this.spanBetween(deleteToken, this.previousOrCurrent());
+    return new DeleteStatement(sp, target);
+  }
+
+  private parseTryStatement(): StatementNode | null {
+    const tryToken = this.advance();
+    const tryBlock = this.parseBlock();
+
+    if (!this.match(TokenType.CATCH)) {
+      this.error(DiagnosticCode.E1026, "Expected 'catch' after try block", this.peek());
+      this.synchronize();
+      return null;
+    }
+
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1027, "Expected '(' after 'catch'");
+    const catchVarToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1028, 'Expected catch variable name');
+    if (catchVarToken === null) {
+      this.synchronize();
+      return null;
+    }
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after catch variable");
+
+    const catchBlock = this.parseBlock();
+
+    const sp = this.spanBetween(tryToken, this.previousOrCurrent());
+    return new TryStatement(sp, tryBlock, catchVarToken.lexeme,
+      this.spanOf(catchVarToken), catchBlock);
+  }
+
+  private parseThrowStatement(): StatementNode | null {
+    const throwToken = this.advance();
+    if (this.peek().line !== throwToken.line) {
+      this.error(DiagnosticCode.E1007, 'No line terminator between throw and its operand', this.peek());
+    }
+
+    const expr = this.parseExpression();
+    if (expr === null) {
+      this.synchronize();
+      return null;
+    }
+
+    this.optionalSemicolon();
+    const sp = this.spanBetween(throwToken, this.previousOrCurrent());
+    return new ThrowStatement(sp, expr);
+  }
+
+  private parseExpressionStatement(): StatementNode | null {
+    const expr = this.parseExpression();
+    if (expr === null) {
+      this.synchronize();
+      return null;
+    }
+
+    this.optionalSemicolon();
+    return new ExpressionStatement(expr.span, expr);
+  }
+
+  // =======================================================================
+  // Type parsing
+  // =======================================================================
+
+  private parseType(): TypeNode | null {
+    if (this.peek().type === TokenType.LPAREN) {
+      const funcType = this.tryParseFunctionTypeNode();
+      if (funcType !== null) {
+        return funcType;
+      }
+    }
+    return this.parseNullableType();
+  }
+
+  private tryParseFunctionTypeNode(): TypeNode | null {
+    const savedPos = this.pos;
+    const diagSize = this.diagnostics.length;
+
+    const lparen = this.advance();
+
+    const params: FunctionTypeParam[] = [];
+
+    if (this.peek().type !== TokenType.RPAREN) {
+      if (this.peek().type === TokenType.ELLIPSIS) {
+        this.error(DiagnosticCode.E1047,
+          'Rest parameters are not supported (function types carry no rest arm)', this.peek());
+        this.skipRestArmTokens();
+      } else {
+        const first = this.parseFunctionTypeParam();
+        if (first !== null) {
+          params.push(first);
+        }
+
+        while (this.match(TokenType.COMMA)) {
+          if (this.peek().type === TokenType.RPAREN) {
+            this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+            break;
+          }
+          if (this.peek().type === TokenType.ELLIPSIS) {
+            this.error(DiagnosticCode.E1047,
+              'Rest parameters are not supported (function types carry no rest arm)', this.peek());
+            this.skipRestArmTokens();
+            break;
+          }
+          const param = this.parseFunctionTypeParam();
+          if (param !== null) {
+            params.push(param);
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    if (!this.match(TokenType.RPAREN) || !this.match(TokenType.ARROW)) {
+      this.pos = savedPos;
+      while (this.diagnostics.length > diagSize) {
+        this.diagnostics.pop();
+      }
+      return null;
+    }
+
+    const result = this.parseResultAnnotation();
+    let returnType = result.type;
+    if (returnType === null) {
+      returnType = new NamedType(this.spanOf(this.previousOrCurrent()), 'void');
+    }
+
+    return new FunctionTypeNode(this.spanBetween(lparen, this.previousOrCurrent()),
+      params.slice(), returnType, result.isAsync);
+  }
+
+  private parseFunctionTypeParam(): FunctionTypeParam | null {
+    const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1029,
+      'Expected parameter name in function type');
+    if (nameToken === null) {
+      return null;
+    }
+
+    if (!this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1008, "Expected ':' after parameter name in function type", this.peek());
+      return null;
+    }
+    const type = this.parseType();
+    if (type === null) {
+      return null;
+    }
+
+    return new FunctionTypeParam(this.spanBetween(nameToken, this.previousOrCurrent()),
+      nameToken.lexeme, type);
+  }
+
+  private skipRestArmTokens(): void {
+    this.advance(); // ELLIPSIS
+    if (this.match(TokenType.IDENTIFIER)) {
+      this.match(TokenType.COLON);
+      this.parseType();
+    }
+  }
+
+  private parseNullableType(): TypeNode | null {
+    if (this.peek().type === TokenType.NULL || Parser.isUndefinedToken(this.peek())) {
+      const nullToken = this.advance();
+      const nullType = this.parseArraySuffixes(new NamedType(this.spanOf(nullToken), nullToken.lexeme));
+      if (Parser.isPlainNullish(nullType) && this.match(TokenType.PIPE)) {
+        const inner = this.parseNullableType();
+        if (inner === null) {
+          return null;
+        }
+        return new NullableType(this.spanBetween(nullToken, this.previousOrCurrent()), inner,
+          nullToken.lexeme === 'undefined');
+      }
+      return this.parseNullableSuffix(nullType);
+    }
+
+    const inner = this.parseArrayTypeNode();
+    if (inner === null) {
+      return null;
+    }
+
+    return this.parseNullableSuffix(inner);
+  }
+
+  private static isPlainNullish(type: TypeNode): boolean {
+    return type instanceof NamedType
+      && ((type as NamedType).name === 'null' || (type as NamedType).name === 'undefined');
+  }
+
+  private static isUndefinedToken(token: Token): boolean {
+    return token.type === TokenType.IDENTIFIER && token.lexeme === 'undefined';
+  }
+
+  private parseNullableSuffix(type: TypeNode): TypeNode {
+    let inner = type;
+    while (this.match(TokenType.PIPE)) {
+      if (this.peek().type === TokenType.NULL || Parser.isUndefinedToken(this.peek())) {
+        const member = this.advance();
+        inner = new NullableType(
+          this.spanBetween(this.tokenSpanStartOfType(inner), this.previousOrCurrent()),
+          inner, member.lexeme === 'undefined');
+      } else {
+        this.error(DiagnosticCode.E1030, "Expected 'null' after '|' in nullable type", this.peek());
+        break;
+      }
+    }
+    return inner;
+  }
+
+  private parseArrayTypeNode(): TypeNode | null {
+    const type = this.parsePrimaryType();
+    if (type === null) {
+      return null;
+    }
+    return this.parseArraySuffixes(type);
+  }
+
+  private parseArraySuffixes(primary: TypeNode): TypeNode {
+    let type = primary;
+    while (this.match(TokenType.LBRACKET)) {
+      if (!this.match(TokenType.RBRACKET)) {
+        this.error(DiagnosticCode.E1031, "Expected ']' in array type", this.peek());
+      }
+      type = new ArrayTypeNode(this.spanBetween(this.tokenSpanStartOfType(type), this.previousOrCurrent()), type);
+    }
+    return type;
+  }
+
+  private parsePrimaryType(): TypeNode | null {
+    const tt = this.peek().type;
+
+    if (tt === TokenType.LPAREN) {
+      const lparen = this.advance();
+      const inner = this.parseType();
+      if (inner === null) {
+        return null;
+      }
+      if (inner instanceof NamedType && (inner as NamedType).name === 'void') {
+        this.error(DiagnosticCode.E1032, 'Parenthesized void is not a data type', lparen);
+      }
+      if (!this.match(TokenType.RPAREN)) {
+        this.error(DiagnosticCode.E1015, "Expected ')' after type", this.peek());
+      }
+      return inner;
+    }
+
+    if (tt === TokenType.NULL) {
+      const t = this.advance();
+      return new NamedType(this.spanOf(t), 'null');
+    }
+
+    if (Parser.isIdentifier(tt)) {
+      const first = this.advance();
+      if (first.lexeme === 'Record') {
+        this.expect(TokenType.LT, DiagnosticCode.E1032, "Expected '<' after Record");
+        const key = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected string key type');
+        this.expect(TokenType.COMMA, DiagnosticCode.E1032, "Expected ',' in Record type");
+        const value = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected unknown value type');
+        this.expect(TokenType.GT, DiagnosticCode.E1032, "Expected '>' after Record type");
+        if (key === null || key.lexeme !== 'string' || value === null || value.lexeme !== 'unknown') {
+          this.error(DiagnosticCode.E1032, 'Only Record<string, unknown> is supported', first);
+        }
+        return new NamedType(this.spanBetween(first, this.previousOrCurrent()), 'Record<string, unknown>');
+      }
+
+      if (this.peek().type === TokenType.DOT) {
+        this.advance();
+        const nameToken = this.expect(TokenType.IDENTIFIER,
+          DiagnosticCode.E1032, "Expected type name after '.'");
+        if (nameToken === null) {
+          return new NamedType(this.spanOf(first), first.lexeme);
+        }
+        if (this.peek().type === TokenType.DOT) {
+          this.error(DiagnosticCode.E1058,
+            'Type names admit at most one module or class qualifier component', this.peek());
+          while (this.peek().type === TokenType.DOT) {
+            this.advance();
+            if (this.peek().type === TokenType.IDENTIFIER) {
+              this.advance();
+            } else {
+              break;
+            }
+          }
+        }
+        const qspan = this.spanBetween(first, nameToken);
+        return new QualifiedType(qspan, first.lexeme, nameToken.lexeme);
+      }
+
+      return new NamedType(this.spanOf(first), first.lexeme);
+    }
+
+    if (tt === TokenType.TRUE || tt === TokenType.FALSE) {
+      const t = this.advance();
+      return new NamedType(this.spanOf(t), t.lexeme);
+    }
+
+    this.error(DiagnosticCode.E1032, 'Expected type name', this.peek());
+    return null;
+  }
+
+  // =======================================================================
+  // Parameter list parsing
+  // =======================================================================
+
+  private parseParameterList(): ParamListResult {
+    const params: Parameter[] = [];
+
+    if (this.peek().type === TokenType.RPAREN) {
+      return new ParamListResult(params);
+    }
+
+    if (this.peek().type === TokenType.ELLIPSIS) {
+      this.error(DiagnosticCode.E1047, 'Rest parameters are not supported', this.peek());
+      this.skipRestParameterTokens();
+      return new ParamListResult(params);
+    }
+
+    const first = this.parseParameter();
+    if (first !== null) {
+      params.push(first);
+    }
+
+    while (this.match(TokenType.COMMA)) {
+      if (this.peek().type === TokenType.RPAREN) {
+        this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+        break;
+      }
+      if (this.peek().type === TokenType.ELLIPSIS) {
+        this.error(DiagnosticCode.E1047, 'Rest parameters are not supported', this.peek());
+        this.skipRestParameterTokens();
+        break;
+      }
+      const param = this.parseParameter();
+      if (param !== null) {
+        params.push(param);
+      } else {
+        break;
+      }
+    }
+
+    return new ParamListResult(params);
+  }
+
+  private parseParameter(): Parameter | null {
+    const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1029, 'Expected parameter name');
+    if (nameToken === null) {
+      return null;
+    }
+
+    if (!this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1008, "Expected ':' after parameter name", this.peek());
+      return null;
+    }
+    const type = this.parseType();
+    if (type === null) {
+      return null;
+    }
+
+    return new Parameter(this.spanBetween(nameToken, this.previousOrCurrent()),
+      nameToken.lexeme, type);
+  }
+
+  private skipRestParameterTokens(): void {
+    this.advance(); // ELLIPSIS
+    if (this.match(TokenType.IDENTIFIER)) {
+      this.match(TokenType.COLON);
+      this.parseType();
+    }
+  }
+
+  // =======================================================================
+  // Expression parsing (precedence climbing)
+  // =======================================================================
+
+  private parseExpression(): ExpressionNode | null {
+    return this.parseAssignment();
+  }
+
+  private parseAssignment(): ExpressionNode | null {
+    const firstLeft = this.parseBinary(Parser.PREC_OR);
+    if (firstLeft === null) {
+      return null;
+    }
+    let left: ExpressionNode = firstLeft;
+
+    if (this.match(TokenType.EQ_SIGN)) {
+      const right = this.parseAssignment();
+      if (right === null) {
+        return left;
+      }
+
+      if (!Parser.isValidAssignmentTarget(left)) {
+        this.errorOnNode(DiagnosticCode.E1033, 'Invalid assignment target', left);
+      }
+
+      const sp = this.spanBetweenSpans(left.span, right.span);
+      return new AssignmentExpr(sp, left, right);
+    }
+
+    return left;
+  }
+
+  private parseBinary(minPrec: number): ExpressionNode | null {
+    const firstLeft = this.parseUnary();
+    if (firstLeft === null) {
+      return null;
+    }
+    let left: ExpressionNode = firstLeft;
+
+    while (true) {
+      const op = this.peek();
+      const prec = this.getBinaryPrecedence(op.type);
+      if (prec < minPrec) {
+        break;
+      }
+
+      this.advance();
+      if (op.type === TokenType.AS || op.type === TokenType.INSTANCEOF) {
+        const target = op.type === TokenType.AS ? this.parseType() : this.parsePrimaryType();
+        if (target === null) {
+          return left;
+        }
+        const sp = this.spanBetweenSpans(left.span, target.span);
+        left = op.type === TokenType.AS ? new AssertionExpr(sp, left, target)
+          : new InstanceofExpr(sp, left, target);
+        if (this.getBinaryPrecedence(this.peek().type) === prec) {
+          this.error(DiagnosticCode.E1056, 'Chained relational expression is not supported', this.peek());
+        }
+        continue;
+      }
+      const nextMinPrec = prec + 1;
+      const right = this.parseBinary(nextMinPrec);
+      if (right === null) {
+        return left;
+      }
+
+      const binaryOp = Parser.tokenToBinaryOp(op.type);
+      const sp = this.spanBetweenSpans(left.span, right.span);
+      left = new BinaryExpr(sp, left, binaryOp, right);
+
+      if ((prec === Parser.PREC_EQUALITY || prec === Parser.PREC_RELATIONAL)
+          && this.getBinaryPrecedence(this.peek().type) === prec) {
+        this.error(DiagnosticCode.E1056,
+          'Chained comparison is not allowed; parenthesize the operands', this.peek());
+      }
+    }
+
+    return left;
+  }
+
+  private parseUnary(): ExpressionNode | null {
+    if (this.match(TokenType.TYPEOF)) {
+      const token = this.previous();
+      const value = this.parseUnary();
+      return value === null ? null
+        : new UnaryExpr(this.combineTokenAndSpan(token, value.span), UnaryOp.TYPEOF, value);
+    }
+    if (this.match(TokenType.AWAIT)) {
+      const awaitToken = this.previous();
+      const expr = this.parsePostfix();
+      if (expr === null) {
+        return null;
+      }
+      if (!(expr instanceof CallExpr)) {
+        this.error(DiagnosticCode.E1042, "'await' must be followed by a function call", awaitToken);
+      }
+      const sp = this.spanBetweenSpans(this.spanOf(awaitToken), expr.span);
+      return new AwaitExpression(sp, expr);
+    }
+
+    if (this.match(TokenType.BANG)) {
+      const bang = this.previous();
+      const operand = this.parseUnary();
+      if (operand === null) {
+        return null;
+      }
+      const sp = this.spanBetweenSpans(this.spanOf(bang), operand.span);
+      return new UnaryExpr(sp, UnaryOp.NOT, operand);
+    }
+
+    if (this.match(TokenType.MINUS)) {
+      const minus = this.previous();
+      const operand = this.parseUnary();
+      if (operand === null) {
+        return null;
+      }
+      const sp = this.spanBetweenSpans(this.spanOf(minus), operand.span);
+      return new UnaryExpr(sp, UnaryOp.NEG, operand);
+    }
+
+    return this.parsePostfix();
+  }
+
+  private parsePostfix(): ExpressionNode | null {
+    const firstExpr = this.parsePrimary();
+    if (firstExpr === null) {
+      return null;
+    }
+    let expr: ExpressionNode = firstExpr;
+
+    while (true) {
+      if (this.match(TokenType.DOT)) {
+        const fieldToken = this.expectPropertyName(DiagnosticCode.E1034, "Expected field name after '.'");
+        if (fieldToken === null) {
+          break;
+        }
+        const sp = this.spanBetweenSpans(expr.span, this.spanOf(fieldToken));
+        expr = new MemberAccessExpr(sp, expr, fieldToken.lexeme);
+      } else if (this.match(TokenType.LBRACKET)) {
+        const index = this.parseExpression();
+        if (index === null) {
+          this.synchronize();
+          break;
+        }
+        const rbracket = this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']'");
+        let sp: Span;
+        if (rbracket !== null) {
+          sp = this.spanBetweenSpans(expr.span, this.spanOf(rbracket));
+        } else {
+          sp = this.spanBetweenSpans(expr.span, index.span);
+        }
+        expr = new IndexExpr(sp, expr, index);
+      } else if (this.match(TokenType.LPAREN)) {
+        const args: ExpressionNode[] = [];
+        if (this.peek().type !== TokenType.RPAREN) {
+          const first = this.parseExpression();
+          if (first !== null) {
+            args.push(first);
+          }
+          while (this.match(TokenType.COMMA)) {
+            if (this.peek().type === TokenType.RPAREN) {
+              this.error(DiagnosticCode.E1055, 'Trailing comma in argument list is not allowed', this.peek());
+              break;
+            }
+            const arg = this.parseExpression();
+            if (arg !== null) {
+              args.push(arg);
+            } else {
+              break;
+            }
+          }
+        }
+        const rparen = this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after arguments");
+        let sp: Span;
+        if (rparen !== null) {
+          sp = this.spanBetweenSpans(expr.span, this.spanOf(rparen));
+        } else {
+          sp = this.spanBetweenSpans(expr.span, this.spanOf(this.previousOrCurrent()));
+        }
+        if (expr instanceof MemberAccessExpr
+            && expr.obj instanceof IdentifierExpr
+            && (expr.obj as IdentifierExpr).name === 'Object'
+            && expr.field === 'hasOwn'
+            && args.length === 2) {
+          const key = args[1];
+          let literal: string | null = null;
+          if (key instanceof LiteralExpr && key.value instanceof StringLiteral) {
+            literal = (key.value as StringLiteral).value;
+          }
+          expr = new HasExpr(sp, args[0], literal === null ? '' : literal, key);
+        } else {
+          expr = new CallExpr(sp, expr, args.slice());
+        }
+      } else {
+        break;
+      }
+    }
+
+    return expr;
+  }
+
+  private parsePrimary(): ExpressionNode | null {
+    const token = this.peek();
+
+    if (token.type === TokenType.NULL) {
+      this.advance();
+      return new LiteralExpr(this.spanOf(this.previous()), new NullLiteral());
+    }
+    if (token.type === TokenType.TRUE) {
+      this.advance();
+      return new LiteralExpr(this.spanOf(this.previous()), new BooleanLiteral(true));
+    }
+    if (token.type === TokenType.FALSE) {
+      this.advance();
+      return new LiteralExpr(this.spanOf(this.previous()), new BooleanLiteral(false));
+    }
+    if (token.type === TokenType.NUMBER_LITERAL) {
+      this.advance();
+      let value = parseFloat(this.previous().lexeme);
+      if (Number.isNaN(value)) {
+        this.error(DiagnosticCode.E1002, 'Invalid number literal: ' + this.previous().lexeme, this.previous());
+        value = 0.0;
+      }
+      return new LiteralExpr(this.spanOf(this.previous()), new NumberLiteral(value));
+    }
+    if (token.type === TokenType.STRING_LITERAL) {
+      this.advance();
+      const value = Parser.unescapeString(this.previous().lexeme);
+      return new LiteralExpr(this.spanOf(this.previous()), new StringLiteral(value));
+    }
+    if (token.type === TokenType.TEMPLATE_LITERAL) {
+      this.advance();
+      return this.parseTemplateLiteral();
+    }
+    if (token.type === TokenType.IDENTIFIER || token.type === TokenType.AS
+        || token.type === TokenType.FROM || token.type === TokenType.OF) {
+      this.advance();
+      return new IdentifierExpr(this.spanOf(this.previous()), this.previous().lexeme);
+    }
+    if (token.type === TokenType.LPAREN) {
+      this.advance();
+      const inner = this.parseExpression();
+      if (inner === null) {
+        this.synchronize();
+        return new LiteralExpr(this.spanOf(token), new NullLiteral());
+      }
+      this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after expression");
+      return inner;
+    }
+    if (token.type === TokenType.LBRACKET) {
+      return this.parseArrayLiteral();
+    }
+    if (token.type === TokenType.LBRACE) {
+      return this.parseObjectLiteral();
+    }
+    if (token.type === TokenType.FUNCTION) {
+      return this.parseFunctionExpression();
+    }
+    if (token.type === TokenType.ASYNC) {
+      if (this.pos + 1 < this.tokens.length && this.tokens[this.pos + 1].type === TokenType.FUNCTION) {
+        return this.parseFunctionExpression();
+      }
+      this.advance();
+      return new IdentifierExpr(this.spanOf(token), token.lexeme);
+    }
+    this.error(DiagnosticCode.E1037, 'Expected expression', token);
+    if (!Parser.isStatementBoundary(token.type)) {
+      this.advance();
+    }
+    return null;
+  }
+
+  // =======================================================================
+  // Template literal parsing
+  // =======================================================================
+
+  private parseTemplateLiteral(): ExpressionNode {
+    const token = this.previous();
+    const templatePrecedingCount = this.pos;
+    const raw = token.lexeme;
+    const parts = this.splitTemplateLiteral(raw, token.line, token.column,
+      token.startScalarOffset, templatePrecedingCount);
+    return new TemplateLiteralExpr(this.templateLiteralSpan(token, raw), parts);
+  }
+
+  private templateLiteralSpan(token: Token, raw: string): Span {
+    const contentScalars = ScalarSourceCursor.scalarCount(raw);
+    const terminated = token.scalarLength === contentScalars + 2;
+    if (terminated) {
+      const closingBacktick = TemplateScalarMap.positionAt(raw,
+        token.line, token.column, contentScalars);
+      return new Span(this.file, token.line, token.column,
+        closingBacktick[0], closingBacktick[1],
+        token.startScalarOffset, token.endScalarOffset());
+    }
+    if (raw.length === 0) {
+      return new Span(this.file, token.line, token.column,
+        token.line, token.column, token.startScalarOffset, token.startScalarOffset);
+    }
+    const lastContent = TemplateScalarMap.positionAt(raw, token.line,
+      token.column, contentScalars - 1);
+    const endOffset = token.hasScalarOffsets()
+      ? token.startScalarOffset + 1 + contentScalars
+      : Token.UNKNOWN_OFFSET;
+    return new Span(this.file, token.line, token.column,
+      lastContent[0], lastContent[1], token.startScalarOffset, endOffset);
+  }
+
+  private splitTemplateLiteral(raw: string, baseLine: number, baseCol: number,
+                               templateTokenStartScalarOffset: number,
+                               templatePrecedingCount: number): ExpressionNode[] {
+    const parts: ExpressionNode[] = [];
+    const scan = TemplateScanner.scan(raw, 0 as number);
+
+    let textStart: number = 0;
+    for (let i = 0; i < scan.segments.length; i++) {
+      const seg = scan.segments[i];
+      if (!seg.interpolation) {
+        continue;
+      }
+      let exprUtf16Start: number = seg.start + 2;
+      if (exprUtf16Start > raw.length) {
+        exprUtf16Start = raw.length;
+      }
+      let exprUtf16End: number = seg.end;
+      if (exprUtf16End > raw.length) {
+        exprUtf16End = raw.length;
+      }
+      parts.push(this.textPart(raw, baseLine, baseCol,
+        templateTokenStartScalarOffset, textStart, seg.start));
+      const exprStartRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, exprUtf16Start);
+      const exprEndRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, exprUtf16End);
+      if (seg.unterminated) {
+        this.error(DiagnosticCode.E1042,
+          "Unterminated '${' in template literal",
+          this.rawPositionedToken(raw, baseLine, baseCol,
+            templateTokenStartScalarOffset, exprUtf16Start, 2 as number));
+      }
+      const map = new TemplateScalarMap(raw, baseLine, baseCol,
+        templateTokenStartScalarOffset, exprStartRaw, exprEndRaw);
+      parts.push(this.parseEmbeddedExpression(
+        raw.substring(exprUtf16Start, exprUtf16End), map, exprEndRaw,
+        templatePrecedingCount));
+      let nextTextStart: number = seg.end + 1;
+      if (nextTextStart > raw.length) {
+        nextTextStart = raw.length;
+      }
+      textStart = nextTextStart;
+    }
+    parts.push(this.textPart(raw, baseLine, baseCol, templateTokenStartScalarOffset,
+      textStart, raw.length));
+    return parts;
+  }
+
+  private textPart(raw: string, baseLine: number, baseCol: number,
+                   templateTokenStartScalarOffset: number,
+                   utf16Start: number, utf16End: number): LiteralExpr {
+    const value = raw.substring(utf16Start, utf16End);
+    const startRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16Start);
+    const endRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16End);
+    const startPosition = TemplateScalarMap.positionAt(raw, baseLine, baseCol, startRaw);
+    const startOffset = templateTokenStartScalarOffset >= 0
+      ? templateTokenStartScalarOffset + 1 + startRaw
+      : Token.UNKNOWN_OFFSET;
+    let endLine = startPosition[0];
+    let endColumn = startPosition[1];
+    let endOffset = startOffset;
+    if (utf16End > utf16Start) {
+      const endPosition = TemplateScalarMap.positionAt(raw, baseLine, baseCol, endRaw - 1);
+      endLine = endPosition[0];
+      endColumn = endPosition[1];
+      endOffset = templateTokenStartScalarOffset >= 0
+        ? templateTokenStartScalarOffset + 1 + endRaw
+        : Token.UNKNOWN_OFFSET;
+    }
+    const sp = new Span(this.file, startPosition[0], startPosition[1],
+      endLine, endColumn, startOffset, endOffset);
+    return new LiteralExpr(sp, new StringLiteral(value));
+  }
+
+  private rawPositionedToken(raw: string, baseLine: number, baseCol: number,
+                             templateTokenStartScalarOffset: number,
+                             rawUtf16Pos: number, runUtf16Length: number): Token {
+    const rawScalarIndex = ScalarSourceCursor.scalarCountRange(raw, 0 as number, rawUtf16Pos);
+    const runScalars = ScalarSourceCursor.scalarCountRange(raw, rawUtf16Pos,
+      rawUtf16Pos + runUtf16Length);
+    const startOffset = templateTokenStartScalarOffset >= 0
+      ? templateTokenStartScalarOffset + 1 + rawScalarIndex
+      : Token.UNKNOWN_OFFSET;
+    const scalarLength = startOffset >= 0 ? runScalars : Token.UNKNOWN_OFFSET;
+    return new Token(TokenType.IDENTIFIER, '', baseLine, baseCol + 1 + rawScalarIndex,
+      runUtf16Length, startOffset, scalarLength);
+  }
+
+  private parseEmbeddedExpression(source: string, map: TemplateScalarMap,
+                                  eofRawScalarIndex: number,
+                                  templatePrecedingCount: number): ExpressionNode {
+    // 1. Sub-lex the expression substring
+    const subLexer = new Lexer(source, this.file);
+    const subResult = subLexer.tokenize();
+
+    // 2. Merge sub-lexer diagnostics rebased through the scalar map.
+    for (let i = 0; i < subResult.diagnostics.length; i++) {
+      const d = subResult.diagnostics[i];
+      const rebased = this.rebaseSubRange(d.range, map);
+      if (rebased !== null) {
+        const rebasedNotes: DiagnosticNote[] = [];
+        for (let j = 0; j < d.notes.length; j++) {
+          const n = d.notes[j];
+          if (n.range === null) {
+            rebasedNotes.push(n);
+            continue;
+          }
+          const rebasedNote = this.rebaseSubRange(n.range as DiagnosticRange, map);
+          rebasedNotes.push(rebasedNote !== null
+            ? new DiagnosticNote(n.message, rebasedNote) : n);
+        }
+        this.diagnostics.push(new CompilerDiagnostic(d.code, d.severity,
+          d.message, rebased, rebasedNotes));
+      } else {
+        this.diagnostics.push(d);
+      }
+    }
+
+    // 2b. Merge sub-lexer directive events.
+    for (let i = 0; i < subResult.directiveEvents.length; i++) {
+      const e = subResult.directiveEvents[i];
+      let rebasedSource = this.rebaseSubRange(e.sourceRange, map);
+      let rebasedName = this.rebaseSubRange(e.nameRange, map);
+      if (rebasedSource === null) {
+        rebasedSource = e.sourceRange;
+      }
+      if (rebasedName === null) {
+        rebasedName = e.nameRange;
+      }
+      const merged = new CompilerDirective(
+        this.directiveEvents.length, e.name, e.rawArgument,
+        e.trimmedArgument, rebasedSource, rebasedName,
+        templatePrecedingCount, null);
+      this.directiveEvents.push(merged);
+      this.evaluator.evaluateMergedEvent(merged);
+    }
+
+    // 3. Rebuild the adjusted token list.
+    const adjusted: Token[] = [];
+    for (let i = 0; i < subResult.tokens.length; i++) {
+      const t = subResult.tokens[i];
+      if (t.type === TokenType.EOF) {
+        break;
+      }
+      adjusted.push(this.rebaseSubToken(t, map));
+    }
+    adjusted.push(new Token(TokenType.EOF, '',
+      map.sourceLineAtRawScalar(eofRawScalarIndex),
+      map.sourceColumnAtRawScalar(eofRawScalarIndex), 0 as number,
+      map.sourceOffsetAtRawScalar(eofRawScalarIndex), 0 as number));
+
+    // 4. Empty-expression detection.
+    let hasExpressionTokens = false;
+    for (let i = 0; i < adjusted.length; i++) {
+      if (adjusted[i].type !== TokenType.EOF) {
+        hasExpressionTokens = true;
+        break;
+      }
+    }
+    if (!hasExpressionTokens) {
+      const rawScalarIndex = map.expressionStartRawScalarIndexValue();
+      this.error(DiagnosticCode.E1042,
+        'Empty expression in template literal',
+        new Token(TokenType.IDENTIFIER, '',
+          map.sourceLineAtRawScalar(rawScalarIndex),
+          map.sourceColumnAtRawScalar(rawScalarIndex), 0 as number,
+          map.sourceOffsetAtRawScalar(rawScalarIndex), 0 as number));
+      return this.placeholderLiteral(map);
+    }
+
+    // 5. Parse the interpolated expression under the sub-parser.
+    const subParser = new Parser(adjusted, this.file, []);
+    let expr = subParser.parseExpression();
+
+    // 6. Merge sub-parser diagnostics.
+    for (let i = 0; i < subParser.diagnostics.length; i++) {
+      this.diagnostics.push(subParser.diagnostics[i]);
+    }
+
+    // 7. Exactly one complete expression.
+    if (expr !== null && subParser.peek().type !== TokenType.EOF) {
+      this.error(DiagnosticCode.E1042,
+        'Template literal interpolation must contain exactly one complete expression',
+        subParser.peek());
+    }
+
+    // 8. Nested-template events bubble up.
+    for (let i = 0; i < subParser.directiveEvents.length; i++) {
+      const e = subParser.directiveEvents[i];
+      this.directiveEvents.push(new CompilerDirective(
+        this.directiveEvents.length, e.name, e.rawArgument,
+        e.trimmedArgument, e.sourceRange, e.nameRange,
+        e.precedingNonCommentTokenCount, null));
+    }
+
+    // D16: substitute a placeholder for a syntactically invalid expression.
+    if (expr === null) {
+      expr = this.placeholderLiteral(map);
+    }
+
+    return expr;
+  }
+
+  private rebaseSubRange(r: DiagnosticRange, map: TemplateScalarMap): DiagnosticRange | null {
+    if (r === null || r.origin !== RangeOrigin.SOURCE || !r.hasScalarOffsets()
+        || !map.hasTemplateScalarOffsets()) {
+      return null;
+    }
+    const decodedStart = r.startScalarOffset;
+    const decodedEnd = r.endScalarOffset;
+    const rawStart = map.decodedToRawStart(decodedStart);
+    const rawEnd = decodedEnd > decodedStart
+      ? map.decodedToRawEnd(decodedEnd - 1)
+      : rawStart;
+    const startOffset = map.sourceOffsetAtRawScalar(rawStart);
+    const endOffset = map.sourceOffsetAtRawScalar(rawEnd);
+    return new DiagnosticRange(this.file, map.sourceLineAtRawScalar(rawStart),
+      map.sourceColumnAtRawScalar(rawStart),
+      map.sourceLineAtRawScalar(rawEnd),
+      map.sourceColumnAtRawScalar(rawEnd),
+      startOffset, endOffset, endOffset - startOffset, RangeOrigin.SOURCE);
+  }
+
+  private rebaseSubToken(t: Token, map: TemplateScalarMap): Token {
+    if (!t.hasScalarOffsets()) {
+      return new Token(t.type, t.lexeme,
+        map.sourceLineAtRawScalar(map.expressionStartRawScalarIndexValue()),
+        map.sourceColumnAtRawScalar(map.expressionStartRawScalarIndexValue()) + t.column - 1,
+        t.length, Token.UNKNOWN_OFFSET, Token.UNKNOWN_OFFSET);
+    }
+    const decodedStart = t.startScalarOffset;
+    const decodedEnd = t.endScalarOffset();
+    const rawStart = map.decodedToRawStart(decodedStart);
+    const rawEnd = decodedEnd > decodedStart
+      ? map.decodedToRawEnd(decodedEnd - 1)
+      : rawStart;
+    const rawLength = rawEnd - rawStart > 0 ? rawEnd - rawStart : 0 as number;
+    return new Token(t.type, t.lexeme,
+      map.sourceLineAtRawScalar(rawStart),
+      map.sourceColumnAtRawScalar(rawStart), t.length,
+      map.sourceOffsetAtRawScalar(rawStart), rawLength);
+  }
+
+  private placeholderLiteral(map: TemplateScalarMap): LiteralExpr {
+    const rawScalarIndex = map.expressionStartRawScalarIndexValue();
+    const line = map.sourceLineAtRawScalar(rawScalarIndex);
+    const column = map.sourceColumnAtRawScalar(rawScalarIndex);
+    const offset = map.sourceOffsetAtRawScalar(rawScalarIndex);
+    return new LiteralExpr(
+      new Span(this.file, line, column, line, column, offset, offset),
+      new StringLiteral(''));
+  }
+
+  private parseFunctionExpression(): ExpressionNode | null {
+    const isAsync = this.match(TokenType.ASYNC);
+    const startToken = isAsync ? this.previous() : this.peek();
+    if (isAsync && this.peek().line !== startToken.line) {
+      this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+    }
+    this.advance(); // consumes FUNCTION
+
+    const suffix = this.parseFunctionSuffix("Expected '(' after 'function'",
+      "Expected ':' return type annotation on function expression", false);
+    if (suffix === null) {
+      return null;
+    }
+
+    if (isAsync !== suffix.isAsync) {
+      this.error(DiagnosticCode.E1011,
+        'Async implementations require Promise result notation; sync implementations forbid it',
+        startToken);
+    }
+    const sp = this.spanBetween(startToken, this.previousOrCurrent());
+    return new FunctionExpr(sp, suffix.params, suffix.returnType, suffix.body, suffix.isAsync);
+  }
+
+  private parseArrayLiteral(): ExpressionNode {
+    const lbracket = this.advance();
+    const elements: ExpressionNode[] = [];
+
+    if (this.peek().type !== TokenType.RBRACKET) {
+      const first = this.parseExpression();
+      if (first !== null) {
+        elements.push(first);
+      }
+
+      while (this.match(TokenType.COMMA)) {
+        if (this.peek().type === TokenType.RBRACKET) {
+          break;
+        }
+        const elem = this.parseExpression();
+        if (elem !== null) {
+          elements.push(elem);
+        } else {
+          break;
+        }
+      }
+    }
+
+    let rbracket: Token;
+    if (this.match(TokenType.RBRACKET)) {
+      rbracket = this.previous();
+    } else {
+      this.error(DiagnosticCode.E1035, "Expected ']' to close array literal", this.peek());
+      rbracket = this.previousOrCurrent();
+    }
+
+    return new ArrayLiteralExpr(this.spanBetween(lbracket, rbracket), elements.slice());
+  }
+
+  private parseObjectLiteral(): ExpressionNode {
+    const lbrace = this.advance();
+    const properties: Property[] = [];
+
+    if (Parser.isPropertyName(this.peek())) {
+      const first = this.parseProperty();
+      if (first !== null) {
+        properties.push(first);
+      }
+
+      while (this.match(TokenType.COMMA)) {
+        if (this.peek().type === TokenType.RBRACE) {
+          break;
+        }
+        if (!Parser.isPropertyName(this.peek())) {
+          this.error(DiagnosticCode.E1038,
+            'Expected property name (identifier) in object literal', this.peek());
+          break;
+        }
+        const prop = this.parseProperty();
+        if (prop !== null) {
+          properties.push(prop);
+        } else {
+          break;
+        }
+      }
+    } else if (this.peek().type !== TokenType.RBRACE) {
+      this.error(DiagnosticCode.E1038, "Expected property name or '}' in object literal", this.peek());
+    }
+
+    let rbrace: Token;
+    if (this.match(TokenType.RBRACE)) {
+      rbrace = this.previous();
+    } else {
+      this.error(DiagnosticCode.E1006, "Expected '}' to close object literal", this.peek());
+      rbrace = this.previousOrCurrent();
+    }
+
+    return new ObjectLiteralExpr(this.spanBetween(lbrace, rbrace), properties.slice());
+  }
+
+  private static isPropertyName(token: Token): boolean {
+    const t = token.type;
+    return t === TokenType.IDENTIFIER || t === TokenType.LET || t === TokenType.CLASS
+      || t === TokenType.FUNCTION || t === TokenType.ASYNC || t === TokenType.AWAIT
+      || t === TokenType.RETURN || t === TokenType.IF || t === TokenType.ELSE
+      || t === TokenType.WHILE || t === TokenType.FOR || t === TokenType.OF
+      || t === TokenType.BREAK || t === TokenType.CONTINUE || t === TokenType.NULL
+      || t === TokenType.TRUE || t === TokenType.FALSE || t === TokenType.IMPORT
+      || t === TokenType.EXPORT || t === TokenType.FROM || t === TokenType.DELETE
+      || t === TokenType.TYPEOF || t === TokenType.INSTANCEOF || t === TokenType.TRY
+      || t === TokenType.CATCH || t === TokenType.THROW || t === TokenType.AS;
+  }
+
+  private expectPropertyName(code: DiagnosticCode, message: string): Token | null {
+    if (Parser.isPropertyName(this.peek())) {
+      return this.advance();
+    }
+    this.error(code, message, this.peek());
+    return null;
+  }
+
+  private parseProperty(): Property | null {
+    const nameToken = this.advance();
+
+    if (!this.match(TokenType.COLON)) {
+      this.error(DiagnosticCode.E1008, "Expected ':' after property name", this.peek());
+      return null;
+    }
+
+    const value = this.parseExpression();
+    if (value === null) {
+      return null;
+    }
+
+    const sp = this.combineTokenAndSpan(nameToken, value.span);
+    return new Property(sp, nameToken.lexeme, value);
+  }
+
+  // =======================================================================
+  // Helper methods — token stream
+  // =======================================================================
+
+  private peek(): Token {
+    if (this.pos >= this.tokens.length) {
+      const eofToken = this.inputEofToken;
+      if (eofToken !== null) {
+        return new Token(TokenType.EOF, '',
+          eofToken.line, eofToken.column, 0 as number,
+          eofToken.startScalarOffset, eofToken.scalarLength);
+      }
+      return new Token(TokenType.EOF, '', 1 as number, 1 as number, 0 as number,
+        Token.UNKNOWN_OFFSET, Token.UNKNOWN_OFFSET);
+    }
+    return this.tokens[this.pos];
+  }
+
+  private advance(): Token {
+    const t = this.peek();
+    if (this.pos < this.tokens.length) {
+      this.pos++;
+    }
+    return t;
+  }
+
+  private previous(): Token {
+    return this.pos > 0 ? this.tokens[this.pos - 1] : this.tokens[0];
+  }
+
+  private previousOrCurrent(): Token {
+    if (this.pos === 0) {
+      return this.peek();
+    }
+    let index: number = this.pos;
+    if (index > this.tokens.length - 1) {
+      index = this.tokens.length - 1;
+    }
+    return this.tokens[index];
+  }
+
+  private match(type: TokenType): boolean {
+    if (this.peek().type === type) {
+      this.advance();
+      return true;
+    }
+    return false;
+  }
+
+  private isAtEnd(): boolean {
+    return this.peek().type === TokenType.EOF;
+  }
+
+  private static isIdentifier(type: TokenType): boolean {
+    return type === TokenType.IDENTIFIER || type === TokenType.ASYNC
+      || type === TokenType.AS || type === TokenType.FROM || type === TokenType.OF;
+  }
+
+  private expect(type: TokenType, code: DiagnosticCode, message: string): Token | null {
+    if (type === TokenType.GT && this.peek().type === TokenType.GTE) {
+      const t = this.peek();
+      this.tokens.splice(this.pos, 1, new Token(TokenType.GT, '>', t.line, t.column, 1 as number,
+        t.startScalarOffset, 1 as number));
+      this.originalTokenIndices.splice(this.pos + 1, 0, this.originalTokenIndices[this.pos]);
+      this.tokens.splice(this.pos + 1, 0, new Token(TokenType.EQ_SIGN, '=', t.line, t.column + 1, 1 as number,
+        t.startScalarOffset < 0 ? t.startScalarOffset : t.startScalarOffset + 1, 1 as number));
+    }
+    if (this.peek().type === type
+        || (type === TokenType.IDENTIFIER && Parser.isIdentifier(this.peek().type))) {
+      return this.advance();
+    }
+    this.error(code, message, this.peek());
+    return null;
+  }
+
+  private optionalSemicolon(): void {
+    this.match(TokenType.SEMICOLON);
+  }
+
+  private checkTerminator(diagCountBefore: number): void {
+    if (this.diagnostics.length > diagCountBefore) {
+      return;
+    }
+    if (this.pos > 0 && this.tokens[this.pos - 1].type === TokenType.SEMICOLON) {
+      return;
+    }
+    this.error(DiagnosticCode.E1053, this.missingTerminatorMessage(), this.peek());
+  }
+
+  private missingTerminatorMessage(): string {
+    const next = this.peek();
+    if (next.type === TokenType.EOF) {
+      return "Missing ';' at end of input";
+    }
+    return "Missing ';' before '" + next.lexeme + "'";
+  }
+
+  private static requiresTerminator(stmt: StatementNode): boolean {
+    return stmt instanceof VariableDeclaration
+      || stmt instanceof ReturnStatement
+      || stmt instanceof BreakStatement
+      || stmt instanceof ContinueStatement
+      || stmt instanceof ExpressionStatement
+      || stmt instanceof DeleteStatement
+      || stmt instanceof ThrowStatement
+      || stmt instanceof ImportDeclaration;
+  }
+
+  private checkStatementTerminator(stmt: StatementNode, diagCountBefore: number): void {
+    if (!Parser.requiresTerminator(stmt)) {
+      return;
+    }
+    this.checkTerminator(diagCountBefore);
+  }
+
+  // =======================================================================
+  // Helper methods — spans
+  // =======================================================================
+
+  private tokenEndColumn(token: Token): number {
+    const len = token.hasScalarOffsets() ? token.scalarLength : token.length;
+    const adjusted = len - 1 > 0 ? len - 1 : 0 as number;
+    return token.column + adjusted;
+  }
+
+  private spanOf(token: Token): Span {
+    const endCol = this.tokenEndColumn(token);
+    return new Span(this.file, token.line, token.column, token.line, endCol,
+      token.startScalarOffset, token.endScalarOffset());
+  }
+
+  private spanBetween(start: Token, end: Token): Span {
+    const endCol = this.tokenEndColumn(end);
+    return new Span(this.file, start.line, start.column, end.line, endCol,
+      start.startScalarOffset, end.endScalarOffset());
+  }
+
+  private spanBetweenSpans(start: Span, end: Span): Span {
+    return new Span(this.file, start.startLine, start.startColumn,
+      end.endLine, end.endColumn,
+      start.startScalarOffset, end.endScalarOffset);
+  }
+
+  private tokenSpanStartOfType(type: TypeNode): Token {
+    const sp = type.span;
+    return new Token(TokenType.IDENTIFIER, '', sp.startLine, sp.startColumn, 1 as number,
+      sp.startScalarOffset, 0 as number);
+  }
+
+  private combineTokenAndSpan(start: Token, end: Span): Span {
+    return new Span(this.file, start.line, start.column,
+      end.endLine, end.endColumn,
+      start.startScalarOffset, end.endScalarOffset);
+  }
+
+  // =======================================================================
+  // Helper methods — errors
+  // =======================================================================
+
+  private error(code: DiagnosticCode, message: string, token: Token): void {
+    this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token));
+  }
+
+  private errorOnNode(code: DiagnosticCode, message: string, node: ExpressionNode): void {
+    const range = node.span.range();
+    const notes: DiagnosticNote[] = [];
+    if (range.origin === RangeOrigin.SYNTHETIC) {
+      notes.push(new DiagnosticNote(
+        'missing anchor: ' + this.file + ':' + node.span.startLine + ':' + node.span.startColumn, null));
+    }
+    this.diagnostics.push(new CompilerDiagnostic(code.code, 'error', message, range, notes));
+  }
+
+  private fromTokenAnchor(code: DiagnosticCode, severity: string,
+                          message: string, token: Token): CompilerDiagnostic {
+    const range = token.range(this.file);
+    const notes: DiagnosticNote[] = [];
+    if (range.origin === RangeOrigin.SYNTHETIC) {
+      notes.push(new DiagnosticNote(
+        'missing anchor: ' + this.file + ':' + token.line + ':' + token.column, null));
+    }
+    return new CompilerDiagnostic(code.code, severity, message, range, notes);
+  }
+
+  // =======================================================================
+  // Helper methods — error recovery
+  // =======================================================================
+
+  private synchronize(): void {
+    while (!this.isAtEnd()) {
+      if (Parser.isStatementBoundary(this.peek().type)) {
+        if (this.peek().type === TokenType.SEMICOLON) {
+          this.advance();
+        }
+        return;
+      }
+      this.advance();
+    }
+  }
+
+  private synchronizeTo(...targets: TokenType[]): void {
+    while (!this.isAtEnd()) {
+      const type = this.peek().type;
+      for (let i = 0; i < targets.length; i++) {
+        if (type === targets[i]) {
+          return;
+        }
+      }
+      if (Parser.isStatementBoundary(type)) {
+        return;
+      }
+      this.advance();
+    }
+  }
+
+  private static isStatementBoundary(type: TokenType): boolean {
+    return type === TokenType.RBRACE || type === TokenType.LET || type === TokenType.CLASS
+      || type === TokenType.FUNCTION || type === TokenType.ASYNC || type === TokenType.RETURN
+      || type === TokenType.IF || type === TokenType.WHILE || type === TokenType.FOR
+      || type === TokenType.BREAK || type === TokenType.CONTINUE || type === TokenType.IMPORT
+      || type === TokenType.EXPORT || type === TokenType.DELETE || type === TokenType.TRY
+      || type === TokenType.THROW || type === TokenType.SEMICOLON || type === TokenType.EOF;
+  }
+
+  private static canStartExpression(type: TokenType): boolean {
+    return type === TokenType.NULL || type === TokenType.TRUE || type === TokenType.FALSE
+      || type === TokenType.NUMBER_LITERAL || type === TokenType.STRING_LITERAL
+      || type === TokenType.TEMPLATE_LITERAL || type === TokenType.IDENTIFIER
+      || type === TokenType.BANG || type === TokenType.MINUS || type === TokenType.LPAREN
+      || type === TokenType.LBRACKET || type === TokenType.LBRACE || type === TokenType.FUNCTION
+      || type === TokenType.AWAIT || type === TokenType.ASYNC || type === TokenType.AS
+      || type === TokenType.FROM || type === TokenType.OF || type === TokenType.TYPEOF;
+  }
+
+  // =======================================================================
+  // Helper methods — precedence
+  // =======================================================================
+
+  private getBinaryPrecedence(type: TokenType): number {
+    if (type === TokenType.OR) {
+      return Parser.PREC_OR;
+    }
+    if (type === TokenType.AND) {
+      return Parser.PREC_AND;
+    }
+    if (type === TokenType.EQ_STRICT || type === TokenType.NEQ_STRICT) {
+      return Parser.PREC_EQUALITY;
+    }
+    if (type === TokenType.LT || type === TokenType.LTE || type === TokenType.GT
+        || type === TokenType.GTE || type === TokenType.AS || type === TokenType.INSTANCEOF) {
+      return Parser.PREC_RELATIONAL;
+    }
+    if (type === TokenType.PLUS || type === TokenType.MINUS) {
+      return Parser.PREC_ADDITIVE;
+    }
+    if (type === TokenType.STAR || type === TokenType.SLASH) {
+      return Parser.PREC_MULTIPLICATIVE;
+    }
+    return Parser.PREC_NONE;
+  }
+
+  private static tokenToBinaryOp(type: TokenType): BinaryOp {
+    if (type === TokenType.PLUS) {
+      return BinaryOp.ADD;
+    }
+    if (type === TokenType.MINUS) {
+      return BinaryOp.SUB;
+    }
+    if (type === TokenType.STAR) {
+      return BinaryOp.MUL;
+    }
+    if (type === TokenType.SLASH) {
+      return BinaryOp.DIV;
+    }
+    if (type === TokenType.EQ_STRICT) {
+      return BinaryOp.EQ;
+    }
+    if (type === TokenType.NEQ_STRICT) {
+      return BinaryOp.NEQ;
+    }
+    if (type === TokenType.LT) {
+      return BinaryOp.LT;
+    }
+    if (type === TokenType.LTE) {
+      return BinaryOp.LTE;
+    }
+    if (type === TokenType.GT) {
+      return BinaryOp.GT;
+    }
+    if (type === TokenType.GTE) {
+      return BinaryOp.GTE;
+    }
+    if (type === TokenType.AND) {
+      return BinaryOp.AND;
+    }
+    if (type === TokenType.OR) {
+      return BinaryOp.OR;
+    }
+    throw new Error('Unexpected binary operator token: ' + type.name);
+  }
+
+  private static isValidAssignmentTarget(expr: ExpressionNode): boolean {
+    return expr instanceof IdentifierExpr
+      || expr instanceof MemberAccessExpr
+      || expr instanceof IndexExpr;
+  }
+
+  // =======================================================================
+  // Helper methods — misc
+  // =======================================================================
+
+  private emptyBlock(): Block {
+    return new Block(new Span(this.file, 1 as number, 1 as number, 1 as number, 1 as number,
+      Span.UNKNOWN_OFFSET, Span.UNKNOWN_OFFSET), []);
+  }
+
+  private static unescapeString(lexeme: string): string {
+    const inner = lexeme.substring(1, lexeme.length - 1);
+    let sb = '';
+    for (let i = 0; i < inner.length; i++) {
+      const c = inner.charCodeAt(i);
+      if (c === 0x5C && i + 1 < inner.length) {
+        i++;
+        const esc = inner.charCodeAt(i);
+        if (esc === 0x6E) {
+          sb += '\n';
+        } else if (esc === 0x74) {
+          sb += '\t';
+        } else if (esc === 0x5C) {
+          sb += '\\';
+        } else if (esc === 0x22) {
+          sb += '"';
+        } else if (esc === 0x27) {
+          sb += '\'';
+        } else {
+          sb += '\\' + String.fromCharCode(esc);
+        }
+      } else {
+        sb += String.fromCharCode(c);
+      }
+    }
+    return sb;
+  }
+}

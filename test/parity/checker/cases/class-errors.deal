@@ -1,0 +1,13 @@
+export class Point {
+  x: number;
+  y: number;
+}
+
+export function main(): null {
+  let p: Point = { x: 1 };
+  let q: Point = { x: 1, y: 2, z: 3 };
+  let r: Point = { x: "bad", y: 2 };
+  p.x = 5;
+  delete p.x;
+  return null;
+}

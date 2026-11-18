@@ -1,0 +1,11 @@
+export function missing(): number {
+  let x: number = 1;
+}
+
+export function wrong(): number {
+  return "nope";
+}
+
+export function main(): null {
+  return null;
+}

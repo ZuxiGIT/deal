@@ -1,0 +1,13 @@
+// @jsonable
+export class A {
+  b: B;
+}
+
+// @jsonable
+export class B {
+  a: A;
+}
+
+export function main(): null {
+  return null;
+}
