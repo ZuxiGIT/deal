@@ -24,6 +24,18 @@ import { Lexer } from './lexer/lexer';
 import { Token } from './lexer/token';
 import { ParseResult, Parser } from './parser/parser';
 import { checkSource } from './checker/checker-driver';
+// Lowering surface — imported so the whole semantic layer participates in the
+// compile graph (the walker is the next milestone phase).
+import { ModuleLowerer } from './semantic/module-lowerer';
+import { CheckedModuleInput, CheckedModuleKind } from './semantic/checked-input';
+import { ContractSnapshotCanonicalizer } from './semantic/ir/contract-canonicalizer';
+import { FunctionBindingRegistry } from './semantic/function-binding-registry';
+import { ComparisonSelectorLowering } from './semantic/comparison-selector-lowering';
+import { ContainerPayloadDescriptors } from './semantic/container-payload-descriptors';
+import { SemanticIdAllocator } from './semantic/ir/id-allocator';
+import { LoweredModuleUnit } from './semantic/ir/lowered-module-unit';
+import { RuntimeDescriptor } from './semantic/ir/runtime-descriptor';
+import { CanonicalJson } from './semantic/ir/canonical-json';
 
 export function compile(options: CompileOptions): number {
   console.error('DEAL_ARKTS not implemented: the js-backend port has only the frontend phases yet (see arkts/MILESTONE.md)');

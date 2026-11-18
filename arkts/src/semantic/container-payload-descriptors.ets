@@ -21,11 +21,8 @@ export class ContainerPayloadDescriptors {
     try {
       return DescriptorService.describe(elementType);
     } catch (error) {
-      if (error instanceof DescriptorDefect) {
-        throw new ContainerPayloadDefect('ContainerPayloadDescriptors.elementDescriptorOf: '
-          + error.message);
-      }
-      throw error;
+      throw new ContainerPayloadDefect('ContainerPayloadDescriptors.elementDescriptorOf: '
+        + (error instanceof Error ? error.message : String(error)));
     }
   }
 
@@ -36,11 +33,8 @@ export class ContainerPayloadDescriptors {
     try {
       return DescriptorService.describe(resultType);
     } catch (error) {
-      if (error instanceof DescriptorDefect) {
-        throw new ContainerPayloadDefect('ContainerPayloadDescriptors.resultDescriptorOf: '
-          + error.message);
-      }
-      throw error;
+      throw new ContainerPayloadDefect('ContainerPayloadDescriptors.resultDescriptorOf: '
+        + (error instanceof Error ? error.message : String(error)));
     }
   }
 }

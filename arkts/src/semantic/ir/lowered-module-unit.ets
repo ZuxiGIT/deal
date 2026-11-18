@@ -111,10 +111,12 @@ export class ClassFactoryRegistry {
       owner = module;
       factoryOpId = candidate;
     });
-    if (factoryOpId !== null && owner !== null && factoryOpId.module !== owner) {
+    const resolvedFactory: OpId | null = factoryOpId as OpId | null;
+    const resolvedOwner: ModuleId | null = owner as ModuleId | null;
+    if (resolvedFactory !== null && resolvedOwner !== null && resolvedFactory.module !== resolvedOwner) {
       throw new Error('constructionEntry ' + classFactoryRef
-        + ' is registered under module ' + owner + ' but binds op '
-        + factoryOpId + ": a module's registry binds a factory op of that"
+        + ' is registered under module ' + resolvedOwner + ' but binds op '
+        + resolvedFactory + ": a module's registry binds a factory op of that"
         + ' module (producer defect)');
     }
     return factoryOpId;

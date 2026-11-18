@@ -1,8 +1,8 @@
 // Source origin family — port of deal.semantic.ir.SourceOrigin / SourceSpan /
 // AnchorId / SourceOriginKind. Pure copied origin metadata of a SemanticOp.
 
-import { SemanticId } from './ids';
-import { DiagnosticRange } from '../../diagnostics/range';
+import { SemanticId, OpId } from './ids';
+import { DiagnosticRange, RangeOrigin } from '../../diagnostics/range';
 
 export class AnchorId implements SemanticId {
   readonly id: number;

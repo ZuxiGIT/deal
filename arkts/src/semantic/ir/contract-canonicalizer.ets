@@ -495,7 +495,7 @@ export class ContractSnapshotCanonicalizer {
     const idJson = ContractSnapshotCanonicalizer.semanticIdJson;
     const descText = ContractSnapshotCanonicalizer.descriptorText;
     const idValue = ContractSnapshotCanonicalizer.idValue;
-    const arrOf = (items: Object[], map: (x: Object) => CanonicalValue): CanonicalValue => {
+    const arrOf = <T>(items: T[], map: (x: T) => CanonicalValue): CanonicalValue => {
       const out: CanonicalValue[] = [];
       for (let i = 0; i < items.length; i++) {
         out.push(map(items[i]));

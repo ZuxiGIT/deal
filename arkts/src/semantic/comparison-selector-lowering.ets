@@ -9,8 +9,9 @@ import {
 } from '../types/types';
 import { ModuleId, OpId, ValueId } from './ir/ids';
 import {
-  BinarySelector, NullableSide, ClosedSelector
+  BinarySelector, ClosedSelector
 } from './ir/selectors';
+import { NullableSide } from './ir/ir-enums';
 import { RuntimeDescriptor, DescUnknown } from './ir/runtime-descriptor';
 import { BinaryPayload, KindPayload } from './ir/kind-payload';
 import { SourceOrigin } from './ir/source-origin';

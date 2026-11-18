@@ -10,12 +10,15 @@ import {
   RuntimeDescriptor, DescFunc, DescClass
 } from './runtime-descriptor';
 import {
-  UnarySelector, BinarySelector, ControlSelector, IndexMode, IterationMode, NullableSide,
-  ParameterBoundaryMode, ModuleImportKind, BoundaryKind, BoundaryRealization, BindingCellKind,
+  UnarySelector, BinarySelector, ControlSelector, BoundaryRealization, BindingCellKind,
   BindingGeneration, CaptureMode, AssignTargetKind, DeleteTargetKind, CallMode, AsyncStartSource,
   ExternalAsyncLink, ConstructionProvider, SemanticCapability, StdlibFunctionId, ClosedSelector,
   BindingImmutabilityProof
 } from './selectors';
+import {
+  IndexMode, IterationMode, NullableSide, ParameterBoundaryMode, ModuleImportKind,
+  BoundaryKind
+} from './ir-enums';
 import { AsyncTokenId } from './async-token-id';
 import { ClassLayout } from './execution-binding';
 import { FunctionExecutionBinding } from './execution-binding';

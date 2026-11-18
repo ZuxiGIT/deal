@@ -8,7 +8,6 @@ import {
 import {
   BindingGeneration, BindingCellKind, SemanticCapability
 } from './ir/selectors';
-import { DescFunc, RuntimeDescriptor } from './ir/runtime-descriptor';
 import { ClassLayout, FunctionExecutionBinding } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
@@ -26,7 +25,8 @@ import {
   StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload,
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
-  ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry
+  ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
+  OptionalReadPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -38,7 +38,7 @@ import {
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  IndexExpr
+  IndexExpr, MemberAccessExpr
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
@@ -46,7 +46,7 @@ import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation
 } from './ir/selectors';
 import {
-  DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable
+  DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable
 } from '../types/types';
 import { DescFunc, DescUndefined, RuntimeDescriptor } from './ir/runtime-descriptor';
 import {
@@ -346,6 +346,7 @@ export class ModuleLowerer {
   private readonly registry: FunctionBindingRegistry = new FunctionBindingRegistry();
   private readonly functionIdentity: Map<BindingCoreIncarnation, ValueId> =
     new Map<BindingCoreIncarnation, ValueId>();
+  private readonly callArgumentReads: Set<MemberAccessExpr> = new Set<MemberAccessExpr>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1454,6 +1455,81 @@ export class ModuleLowerer {
       null, null, [], [], FailurePolicyId.ARRAY_READ_INDEX_THEN_DESCRIPTOR,
       boundaryOrigin));
     return result;
+  }
+
+  private lowerArrayLength(access: MemberAccessExpr, slot: ValueId | null): ValueId {
+    const receiver = this.lowerOperand(access.obj, null);
+    return this.emitOperandOp(SemanticOpKind.ARRAY_LENGTH,
+      new ArrayLengthPayload(receiver), [], [],
+      access.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerTableRead(receiver: ValueId, key: string, readSpan: Span,
+                         contextualType: DealType, slot: ValueId | null): ValueId {
+    const resultType = ContainerPayloadDescriptors.resultDescriptorOf(contextualType);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(readSpan),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const childPolicy = resultType instanceof DescFunc
+      ? FailurePolicyId.FUNCTION_SIGNATURE : FailurePolicyId.TYPE_DESCRIPTOR;
+    if (contextualType instanceof TypeNullable) {
+      const inner = ContainerPayloadDescriptors.resultDescriptorOf(
+        (contextualType as TypeNullable).inner);
+      const readResult = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+      this.emit(this.buildOpWith(opId, SemanticOpKind.MEMBER_READ,
+        new MemberReadPayload(receiver, key),
+        readResult, InternalResultType.INTERNAL_MISSING, [], [],
+        FailurePolicyId.NO_DEAL_FAILURE, origin));
+      const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+      const optionalAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+      const optionalOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      const optionalOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(readSpan),
+        SourceOriginKind.USER, optionalAnchor, this.currentParent());
+      this.emit(this.buildOpWith(optionalOpId, SemanticOpKind.OPTIONAL_READ,
+        new OptionalReadPayload(readResult, true, inner),
+        result, resultType, [readResult], [resultType],
+        FailurePolicyId.NO_DEAL_FAILURE, optionalOrigin));
+      this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.CONTEXTUAL_TABLE_READ, resultType, result,
+          new RuntimeValidation('runtime-validation')),
+        readSpan, childPolicy, SourceOriginKind.SYNTHETIC, optionalOpId);
+      return result;
+    }
+    const readResult = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    this.emit(this.buildOpWith(opId, SemanticOpKind.MEMBER_READ,
+      new MemberReadPayload(receiver, key),
+      readResult, resultType, [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.emitNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.CONTEXTUAL_TABLE_READ, resultType, readResult,
+        new RuntimeValidation('runtime-validation')),
+      readSpan, childPolicy, SourceOriginKind.SYNTHETIC, opId);
+    this.registerDynamicMaterialization(readResult, opId, resultType);
+    return readResult;
+  }
+
+  private lowerTableIndexRead(index: IndexExpr, slot: ValueId | null): ValueId {
+    if (index.index instanceof LiteralExpr
+        && (index.index as LiteralExpr).value instanceof StringLiteral) {
+      return this.lowerTableRead(this.lowerOperand(index.array, null),
+        ((index.index as LiteralExpr).value as StringLiteral).value,
+        index.span, this.checkedType(index), slot);
+    }
+    throw new Error('dynamic table index reads not ported yet');
+  }
+
+  private lowerMemberAccess(access: MemberAccessExpr, slot: ValueId | null): ValueId {
+    const objectType = this.checkedType(access.obj);
+    if (objectType instanceof TypeArray && access.field === 'length') {
+      return this.lowerArrayLength(access, slot);
+    }
+    if (objectType instanceof TypeTable) {
+      return this.lowerTableRead(this.lowerOperand(access.obj, null), access.field,
+        access.span, this.checkedType(access), slot);
+    }
+    throw new Error('class/module member access not ported yet (E9/E10 arms)');
   }
 
   private lowerStatements(statements: StatementNode[]): void {
