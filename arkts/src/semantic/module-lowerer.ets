@@ -3,12 +3,12 @@
 // the JVM class; this file grows as the walkers land.
 
 import {
-  BindingId, BlockId, FunctionId, ModuleId, OpId, ValueId
+  BindingId, BlockId, FunctionId, ModuleId, OpId, ValueId, ClassFactoryId
 } from './ir/ids';
 import {
   BindingGeneration, BindingCellKind
 } from './ir/selectors';
-import { ClassLayout, FunctionExecutionBinding } from './ir/execution-binding';
+import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -25,32 +25,35 @@ import {
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
-  OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload
+  OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload,
+  ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
+  ModuleInitPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
-import { FailurePolicyId, BoundaryKind, IndexMode } from './ir/ir-enums';
+import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
   UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr
+  IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
+  ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
-  StdlibFunctionId, SemanticCapability, AssignTargetKind
+  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
-  TypeUndefined
+  TypeUndefined, TypeNull
 } from '../types/types';
 import {
-  DescFunc, DescUndefined, DescVoid, RuntimeDescriptor
+  DescFunc, DescUndefined, DescVoid, DescNull, RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
@@ -60,9 +63,10 @@ import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
-import { SymbolTable, VariableSymbol, ModuleSymbol } from '../checker/symbols';
+import { SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol } from '../checker/symbols';
 import { StdlibCallRecognition, StdlibCatalogEntry } from './stdlib-function-catalog';
 import { ExternalModuleKind, ResolvedImport } from './ir/module-tail';
+import { LoweringContextHash } from './ir/lowering-context-hash';
 
 export class BlockExitState {
   readonly name: string;
@@ -272,7 +276,7 @@ export class FunctionContext {
   readonly signature: DescFunc;
   readonly returnBoundaryOpId: OpId;
   readonly callSiteOpId: OpId;
-  readonly parameterTypeSpans: Span[];
+  readonly parameterTypeSpans: (Span | null)[];
   returnBoundaryEmitted: boolean = false;
   returnCellReturnParented: boolean = false;
   callSiteUsed: boolean = false;
@@ -282,7 +286,7 @@ export class FunctionContext {
 
   constructor(functionId: FunctionId, bodyBlock: BlockId, signature: DescFunc,
               returnBoundaryOpId: OpId, callSiteOpId: OpId,
-              parameterTypeSpans: Span[]) {
+              parameterTypeSpans: (Span | null)[]) {
     this.functionId = functionId;
     this.bodyBlock = bodyBlock;
     this.signature = signature;
@@ -373,6 +377,71 @@ export class CapturedCell {
   }
 }
 
+export class ClosureCapture {
+  readonly name: string;
+  readonly binding: BindingId;
+  readonly generation: number;
+  readonly scope: BlockId;
+  readonly producer: BindingProducer;
+
+  constructor(name: string, binding: BindingId, generation: number, scope: BlockId,
+              producer: BindingProducer) {
+    this.name = name;
+    this.binding = binding;
+    this.generation = generation;
+    this.scope = scope;
+    this.producer = producer;
+  }
+}
+
+export class ClosureFacts {
+  readonly functionId: FunctionId;
+  readonly signature: DescFunc;
+  readonly bodyBlock: BlockId;
+  readonly captures: ClosureCapture[];
+
+  constructor(functionId: FunctionId, signature: DescFunc, bodyBlock: BlockId,
+              captures: ClosureCapture[]) {
+    this.functionId = functionId;
+    this.signature = signature;
+    this.bodyBlock = bodyBlock;
+    this.captures = captures.slice();
+  }
+}
+
+export class GroupMemberFacts {
+  readonly name: string;
+  readonly binding: BindingId;
+  readonly functionId: FunctionId;
+  readonly identity: ValueId;
+  readonly signature: DescFunc;
+  readonly bodyBlock: BlockId;
+  readonly captures: ClosureCapture[];
+
+  constructor(name: string, binding: BindingId, functionId: FunctionId, identity: ValueId,
+              signature: DescFunc, bodyBlock: BlockId, captures: ClosureCapture[]) {
+    this.name = name;
+    this.binding = binding;
+    this.functionId = functionId;
+    this.identity = identity;
+    this.signature = signature;
+    this.bodyBlock = bodyBlock;
+    this.captures = captures.slice();
+  }
+}
+
+export class GroupFacts {
+  readonly opId: OpId;
+  readonly members: GroupMemberFacts[];
+  readonly block: BlockId;
+
+  constructor(opId: OpId, members: GroupMemberFacts[], block: BlockId) {
+    this.opId = opId;
+    this.members = members.slice();
+    this.block = block;
+  }
+}
+
 export class ModuleLowerer {
   private readonly module: ModuleId;
   private readonly sourceId: string;
@@ -426,6 +495,10 @@ export class ModuleLowerer {
   private readonly functionStack: FunctionContext[] = [];
   private moduleImports: ResolvedImport[] = [];
   private moduleExports: ExportInterface[] = [];
+  private readonly functionContexts: Map<BindingCoreIncarnation, FunctionContext> =
+    new Map<BindingCoreIncarnation, FunctionContext>();
+  private readonly moduleFunctionContexts: Map<string, FunctionContext> =
+    new Map<string, FunctionContext>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1940,5 +2013,1077 @@ export class ModuleLowerer {
         + (statement.constructor !== undefined && statement.constructor.name !== undefined
           ? statement.constructor.name : '?') + ' statement');
     }
+  }
+
+  private registerDeclaredBody(identity: FunctionAllocationIdentity, functionId: FunctionId,
+                               bodyBlock: BlockId): void {
+    const previous = this.registry.registrationOf(identity);
+    if (previous === null) {
+      this.registry.registerClosure(identity, functionId, bodyBlock);
+      return;
+    }
+    if (!(previous instanceof LoweredBodyBinding)
+        || (previous as LoweredBodyBinding).functionId !== functionId
+        || (previous as LoweredBodyBinding).blockId !== bodyBlock) {
+      throw new Error('the declared body\'s allocation identity ' + identity
+        + ' carries a different function-binding registration (' + previous + ') than the '
+        + 'declared body (producer defect)');
+    }
+  }
+
+  private lowerParameterBindings(bodyBlock: BlockId, params: Parameter[]): void {
+    for (let i = 0; i < params.length; i++) {
+      const parameter = params[i];
+      const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+      const incarnation = new BindingCoreIncarnation(0, bodyBlock, BindingCellKind.DIRECT,
+        true, BindingProducer.FOR_EACH, false);
+      this.registerBinding(parameter.name, binding, incarnation);
+      this.parameterBindings.add(binding);
+      this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+        new BindingAllocPayload(binding, bodyBlock, true,
+          this.cellKinds.cellKindOf(incarnation), 0),
+        parameter.span, FailurePolicyId.NO_DEAL_FAILURE);
+    }
+  }
+
+  private functionSignatureOf(functionDecl: FunctionDeclaration): DescFunc {
+    const scope = this.checks.scopeMap.get(functionDecl);
+    let table: SymbolTable | null;
+    if (scope === undefined || scope === null) {
+      table = this.checks.symbolTable;
+    } else {
+      const parentScope = scope.parent();
+      table = parentScope === null ? this.checks.symbolTable : parentScope;
+    }
+    const symbol = table.resolveLocal(functionDecl.name);
+    if (symbol instanceof FunctionSymbol) {
+      return ContainerPayloadDescriptors.resultDescriptorOf(symbol.funcType) as DescFunc;
+    }
+    throw new Error("function declaration '" + functionDecl.name
+      + "' without a checked FunctionSymbol fact (a missing checker fact is a producer defect)");
+  }
+
+  private static parameterTypeSpans(params: Parameter[]): (Span | null)[] {
+    const spans: (Span | null)[] = [];
+    for (let i = 0; i < params.length; i++) {
+      spans.push(params[i].type === null ? null : params[i].type.span);
+    }
+    return spans;
+  }
+
+  private pushAssignedNameScope(body: StatementNode[]): void {
+    this.assignedNameScopes.push(ModuleLowerer.assignedNamesIn(body));
+  }
+
+  private popAssignedNameScope(): void {
+    if (this.assignedNameScopes.length > 0) {
+      this.assignedNameScopes.pop();
+    }
+  }
+
+  private static assignedNamesIn(statements: StatementNode[]): Set<string> {
+    const assigned = new Set<string>();
+    ModuleLowerer.collectAssignedNames(statements, assigned);
+    return assigned;
+  }
+
+  private static collectAssignedNames(statements: StatementNode[], assigned: Set<string>): void {
+    for (let i = 0; i < statements.length; i++) {
+      ModuleLowerer.collectAssignedNamesStmt(statements[i], assigned);
+    }
+  }
+
+  private static collectAssignedNamesStmt(statement: StatementNode, assigned: Set<string>): void {
+    if (statement instanceof VariableDeclaration) {
+      ModuleLowerer.collectAssignedNamesExpr((statement as VariableDeclaration).initializer, assigned);
+    } else if (statement instanceof FunctionDeclaration) {
+      ModuleLowerer.collectAssignedNames((statement as FunctionDeclaration).body.statements, assigned);
+    } else if (statement instanceof Block) {
+      ModuleLowerer.collectAssignedNames((statement as Block).statements, assigned);
+    } else if (statement instanceof IfStatement) {
+      const ifStmt = statement as IfStatement;
+      ModuleLowerer.collectAssignedNamesExpr(ifStmt.condition, assigned);
+      ModuleLowerer.collectAssignedNames(ifStmt.thenBlock.statements, assigned);
+      if (ifStmt.elseBranch !== null) {
+        if (ifStmt.elseBranch instanceof ElseIfBranch) {
+          ModuleLowerer.collectAssignedNamesStmt((ifStmt.elseBranch as ElseIfBranch).value, assigned);
+        } else {
+          ModuleLowerer.collectAssignedNames((ifStmt.elseBranch as ElseBlockBranch).value.statements, assigned);
+        }
+      }
+    } else if (statement instanceof WhileStatement) {
+      const whileStmt = statement as WhileStatement;
+      ModuleLowerer.collectAssignedNamesExpr(whileStmt.condition, assigned);
+      ModuleLowerer.collectAssignedNames(whileStmt.body.statements, assigned);
+    } else if (statement instanceof ForOfStatement) {
+      const forOf = statement as ForOfStatement;
+      ModuleLowerer.collectAssignedNamesExpr(forOf.iterable, assigned);
+      ModuleLowerer.collectAssignedNames(forOf.body.statements, assigned);
+    } else if (statement instanceof TryStatement) {
+      const tryStmt = statement as TryStatement;
+      ModuleLowerer.collectAssignedNames(tryStmt.tryBlock.statements, assigned);
+      ModuleLowerer.collectAssignedNames(tryStmt.catchBlock.statements, assigned);
+    } else if (statement instanceof ExpressionStatement) {
+      ModuleLowerer.collectAssignedNamesExpr((statement as ExpressionStatement).expr, assigned);
+    } else if (statement instanceof ReturnStatement) {
+      const ret = statement as ReturnStatement;
+      if (ret.expr !== null) {
+        ModuleLowerer.collectAssignedNamesExpr(ret.expr, assigned);
+      }
+    } else if (statement instanceof ThrowStatement) {
+      ModuleLowerer.collectAssignedNamesExpr((statement as ThrowStatement).expr, assigned);
+    } else if (statement instanceof DeleteStatement) {
+      ModuleLowerer.collectAssignedNamesExpr((statement as DeleteStatement).target, assigned);
+    } else if (statement instanceof ExportDeclaration) {
+      ModuleLowerer.collectAssignedNamesStmt((statement as ExportDeclaration).declaration, assigned);
+    }
+  }
+
+  private static collectAssignedNamesExpr(expr: ExpressionNode, assigned: Set<string>): void {
+    if (expr instanceof LiteralExpr || expr instanceof IdentifierExpr) {
+      return;
+    }
+    if (expr instanceof BinaryExpr) {
+      const b = expr as BinaryExpr;
+      ModuleLowerer.collectAssignedNamesExpr(b.left, assigned);
+      ModuleLowerer.collectAssignedNamesExpr(b.right, assigned);
+    } else if (expr instanceof UnaryExpr) {
+      ModuleLowerer.collectAssignedNamesExpr((expr as UnaryExpr).expr, assigned);
+    } else if (expr instanceof CallExpr) {
+      const c = expr as CallExpr;
+      ModuleLowerer.collectAssignedNamesExpr(c.callee, assigned);
+      for (let i = 0; i < c.args.length; i++) {
+        ModuleLowerer.collectAssignedNamesExpr(c.args[i], assigned);
+      }
+    } else if (expr instanceof MemberAccessExpr) {
+      ModuleLowerer.collectAssignedNamesExpr((expr as MemberAccessExpr).obj, assigned);
+    } else if (expr instanceof IndexExpr) {
+      const idx = expr as IndexExpr;
+      ModuleLowerer.collectAssignedNamesExpr(idx.array, assigned);
+      ModuleLowerer.collectAssignedNamesExpr(idx.index, assigned);
+    } else if (expr instanceof ArrayLiteralExpr) {
+      const arr = expr as ArrayLiteralExpr;
+      for (let i = 0; i < arr.elements.length; i++) {
+        ModuleLowerer.collectAssignedNamesExpr(arr.elements[i], assigned);
+      }
+    } else if (expr instanceof ObjectLiteralExpr) {
+      const objLit = expr as ObjectLiteralExpr;
+      for (let i = 0; i < objLit.properties.length; i++) {
+        ModuleLowerer.collectAssignedNamesExpr(objLit.properties[i].value, assigned);
+      }
+    } else if (expr instanceof AssignmentExpr) {
+      const assign = expr as AssignmentExpr;
+      if (assign.target instanceof IdentifierExpr) {
+        assigned.add((assign.target as IdentifierExpr).name);
+      }
+      ModuleLowerer.collectAssignedNamesExpr(assign.target, assigned);
+      ModuleLowerer.collectAssignedNamesExpr(assign.value, assigned);
+    } else if (expr instanceof TemplateLiteralExpr) {
+      const tmpl = expr as TemplateLiteralExpr;
+      for (let i = 0; i < tmpl.parts.length; i++) {
+        ModuleLowerer.collectAssignedNamesExpr(tmpl.parts[i], assigned);
+      }
+    }
+  }
+
+  private finalizeCellKinds(): void {
+    for (let i = 0; i < this.ops.length; i++) {
+      const op = this.ops[i];
+      if (!(op.payload instanceof BindingAllocPayload)) {
+        continue;
+      }
+      const alloc = op.payload as BindingAllocPayload;
+      const cell = this.cellsById.get(alloc.binding);
+      if (cell === undefined) {
+        continue;
+      }
+      let incarnation: BindingCoreIncarnation | null = null;
+      for (let j = 0; j < cell.incarnations.length; j++) {
+        const candidate = cell.incarnations[j];
+        if (candidate.generation === alloc.generation && candidate.scope === alloc.scope) {
+          incarnation = candidate;
+          break;
+        }
+      }
+      if (incarnation === null) {
+        throw new Error('BINDING_ALLOC of ' + alloc.binding + ' generation ' + alloc.generation
+          + ' in ' + alloc.scope + ' matches no registered incarnation (producer defect)');
+      }
+      const finalKind = this.cellKinds.cellKindOf(incarnation);
+      if (finalKind === alloc.cellKind) {
+        continue;
+      }
+      this.ops.splice(i, 1, this.rebuildAllocOp(op, finalKind));
+    }
+  }
+
+  private rebuildAllocOp(op: SemanticOp, finalKind: BindingCellKind): SemanticOp {
+    const alloc = op.payload as BindingAllocPayload;
+    const rebuilt = new BindingAllocPayload(alloc.binding, alloc.scope, alloc.mutable, finalKind,
+      alloc.generation);
+    const placeholder = this.contractOf(op.kind, rebuilt, op.resultType, op.operandTypes,
+      op.failurePolicy, 'placeholder');
+    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
+    const contract = this.contractOf(op.kind, rebuilt, op.resultType, op.operandTypes,
+      op.failurePolicy, digest);
+    return new SemanticOp(op.opId, op.kind, op.origin, op.result, op.resultType, op.operands,
+      op.operandTypes, rebuilt, op.failurePolicy, contract);
+  }
+
+  private lowerImplicitReturn(context: FunctionContext, span: Span): void {
+    const value = this.emitOperandOp(SemanticOpKind.CONST,
+      new ConstPayload(ScalarUndefined.INSTANCE), [], [],
+      span, ContainerPayloadDescriptors.resultDescriptorOf(TypeUndefined.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, null);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const returnOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, this.currentParent());
+    this.ensureReturnBoundary(context, value, span, returnOpId);
+    this.emit(this.buildOpWith(returnOpId, SemanticOpKind.RETURN,
+      new ReturnPayload(value, context.functionId, context.invocationOpId(),
+        context.returnBoundaryOpId),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.terminateBlock();
+  }
+
+  private static captureGenerations(captured: CapturedCell[]): BindingGeneration[] {
+    const captures: BindingGeneration[] = [];
+    for (let i = 0; i < captured.length; i++) {
+      captures.push(new BindingGeneration(captured[i].cell.id,
+        captured[i].incarnation.generation));
+    }
+    return captures;
+  }
+
+  private emitClosureNew(functionId: FunctionId, result: ValueId, signature: DescFunc,
+                         captures: BindingGeneration[], bodyBlock: BlockId, span: Span,
+                         captured: CapturedCell[], sourceName: string): void {
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const binding = new LoweredBodyBinding(functionId, bodyBlock);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.CLOSURE_NEW,
+      new ClosureNewPayload(functionId, signature, captures, binding),
+      result, signature, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.functions.set(functionId, new LoweredFunction(functionId, signature, captures,
+      bodyBlock, sourceName));
+    const identity = new FunctionAllocationIdentity(result.id);
+    const previous = this.registry.registrationOf(identity);
+    if (previous === null) {
+      this.registry.registerClosure(identity, functionId, bodyBlock);
+    } else if (!(previous instanceof LoweredBodyBinding)
+        || (previous as LoweredBodyBinding).functionId !== functionId
+        || (previous as LoweredBodyBinding).blockId !== bodyBlock) {
+      throw new Error('the allocation identity ' + result
+        + ' carries a different function-binding registration (producer defect)');
+    }
+  }
+
+  private lowerBindingFunctionDecl(functionDecl: FunctionDeclaration, moduleLevel: boolean): void {
+    let nameIncarnation: BindingCoreIncarnation | null = null;
+    let nameBinding: BindingId | null = null;
+    if (!moduleLevel) {
+      nameBinding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+      nameIncarnation = new BindingCoreIncarnation(0, this.currentBlock(), BindingCellKind.DIRECT,
+        true, BindingProducer.FOR_EACH, false);
+      this.registerBinding(functionDecl.name, nameBinding, nameIncarnation);
+      this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+        new BindingAllocPayload(nameBinding, this.currentBlock(), true,
+          this.cellKinds.cellKindOf(nameIncarnation), 0),
+        functionDecl.span, FailurePolicyId.NO_DEAL_FAILURE);
+    }
+    if (!this.closureCore) {
+      const bodyBlock = this.allocateBlock();
+      this.checkerScopeNodes.push(functionDecl);
+      this.pushBindingFrame();
+      this.pushAssignedNameScope(functionDecl.body.statements);
+      this.blockStack.push(bodyBlock);
+      this.lowerParameterBindings(bodyBlock, functionDecl.params);
+      this.checkerScopeNodes.push(functionDecl.body);
+      try {
+        this.lowerStatements(functionDecl.body.statements);
+      } finally {
+        this.popAssignedNameScope();
+        this.checkerScopeNodes.pop();
+        this.blockStack.pop();
+        this.popBindingFrame();
+        this.checkerScopeNodes.pop();
+      }
+      return;
+    }
+    let hoisted: FrameEntry | null = null;
+    if (moduleLevel) {
+      hoisted = this.frameEntryOf(functionDecl.name);
+      if (hoisted === null) {
+        throw new Error("hoisted module-level function ALLOC missing for '"
+          + functionDecl.name + "' (producer defect)");
+      }
+      nameBinding = hoisted.cell.id;
+      nameIncarnation = hoisted.incarnation;
+    }
+    const reservedContext = this.functionContexts.get(nameIncarnation as BindingCoreIncarnation);
+    const bodyBlock = reservedContext !== undefined
+      ? reservedContext.bodyBlock : this.allocateBlock();
+    const functionId = reservedContext !== undefined
+      ? reservedContext.functionId : this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+    if (nameIncarnation !== null) {
+      let closureIdentity = this.functionIdentity.get(nameIncarnation);
+      if (closureIdentity === undefined) {
+        closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+        this.functionIdentity.set(nameIncarnation, closureIdentity);
+      }
+      const signature = this.functionSignatureOf(functionDecl);
+      this.registerDeclaredBody(new FunctionAllocationIdentity(closureIdentity.id),
+        functionId, bodyBlock);
+      const bodyOps: SemanticOp[] = [];
+      const captured: CapturedCell[] = [];
+      this.emitTargets.push(bodyOps);
+      this.captureBorders.push(this.bindingScopes.length);
+      this.captureCollectors.push(captured);
+      try {
+        this.checkerScopeNodes.push(functionDecl);
+        this.pushBindingFrame();
+        this.pushAssignedNameScope(functionDecl.body.statements);
+        this.blockStack.push(bodyBlock);
+        this.lowerParameterBindings(bodyBlock, functionDecl.params);
+        this.checkerScopeNodes.push(functionDecl.body);
+        if (reservedContext !== undefined) {
+          this.functionStack.push(reservedContext);
+        }
+        let bodyComplete = false;
+        try {
+          this.lowerStatements(functionDecl.body.statements);
+          bodyComplete = true;
+        } finally {
+          if (reservedContext !== undefined) {
+            if (bodyComplete && this.exitStateOf(bodyBlock) === BlockExitState.OPEN) {
+              if (!(reservedContext.signature.returnType instanceof DescVoid)) {
+                throw new Error("function '" + functionDecl.name
+                  + "' body is not terminated and its return type is not null");
+              }
+              this.lowerImplicitReturn(reservedContext, functionDecl.body.span);
+            }
+            this.functionStack.pop();
+          }
+          this.checkerScopeNodes.pop();
+          this.blockStack.pop();
+          this.popBindingFrame();
+          this.popAssignedNameScope();
+          this.checkerScopeNodes.pop();
+        }
+      } finally {
+        this.captureCollectors.pop();
+        this.captureBorders.pop();
+        this.emitTargets.pop();
+      }
+      const captureIds = ModuleLowerer.captureGenerations(captured);
+      this.emitClosureNew(functionId, closureIdentity, signature, captureIds, bodyBlock,
+        functionDecl.span, captured, functionDecl.name);
+      this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+        new BindingInitPayload(nameBinding as BindingId, 0, closureIdentity),
+        functionDecl.span, FailurePolicyId.NO_DEAL_FAILURE);
+      for (let i = 0; i < bodyOps.length; i++) {
+        this.emitTarget().push(bodyOps[i]);
+      }
+    }
+  }
+
+  private groupMembership(statements: StatementNode[]): Map<FunctionDeclaration, FunctionDeclaration[]> {
+    const declarations: FunctionDeclaration[] = [];
+    for (let i = 0; i < statements.length; i++) {
+      if (statements[i] instanceof FunctionDeclaration) {
+        declarations.push(statements[i] as FunctionDeclaration);
+      }
+    }
+    const memberGroups = new Map<FunctionDeclaration, FunctionDeclaration[]>();
+    const sccs = ModuleLowerer.partitionFunctionDeclarations(declarations);
+    for (let i = 0; i < sccs.length; i++) {
+      if (sccs[i].length >= 2) {
+        for (let j = 0; j < sccs[i].length; j++) {
+          memberGroups.set(sccs[i][j], sccs[i]);
+        }
+      }
+    }
+    return memberGroups;
+  }
+
+  private skipGroupedFunctionDecl(functionDecl: FunctionDeclaration,
+                                  memberGroups: Map<FunctionDeclaration, FunctionDeclaration[]>,
+                                  moduleLevel: boolean): boolean {
+    const group = memberGroups.get(functionDecl);
+    if (group === undefined) {
+      return false;
+    }
+    if (!moduleLevel && group[0] === functionDecl) {
+      this.lowerGroup(group, false);
+    }
+    return true;
+  }
+
+  private lowerGroup(members: FunctionDeclaration[], moduleLevel: boolean): void {
+    const memberBindings: BindingId[] = [];
+    const memberFunctions: FunctionId[] = [];
+    const memberIdentities: ValueId[] = [];
+    const memberEntries: FrameEntry[] = [];
+    for (let i = 0; i < members.length; i++) {
+      const member = members[i];
+      let entry: FrameEntry;
+      let identity: ValueId;
+      if (moduleLevel) {
+        const resolved = this.frameEntryOf(member.name);
+        if (resolved === null) {
+          throw new Error("hoisted module-level member registration missing for '"
+            + member.name + "' (producer defect)");
+        }
+        entry = resolved;
+        const tracked = this.functionIdentity.get(entry.incarnation);
+        if (tracked === undefined) {
+          throw new Error("pre-assigned member identity missing for '" + member.name
+            + "' (producer defect)");
+        }
+        identity = tracked;
+      } else {
+        const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+        const incarnation = new BindingCoreIncarnation(0, this.currentBlock(),
+          BindingCellKind.SHARED_CELL, true, BindingProducer.FOR_EACH, true);
+        this.registerBinding(member.name, binding, incarnation);
+        identity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+        this.functionIdentity.set(incarnation, identity);
+        const resolved = this.frameEntryOf(member.name);
+        if (resolved === null) {
+          throw new Error('group member frame missing (producer defect)');
+        }
+        entry = resolved;
+      }
+      memberBindings.push(entry.cell.id);
+      memberIdentities.push(identity);
+      memberEntries.push(entry);
+    }
+    const memberContexts: (FunctionContext | null)[] = [];
+    for (let i = 0; i < members.length; i++) {
+      const member = members[i];
+      let context: FunctionContext | null = null;
+      if (moduleLevel) {
+        const tracked = this.functionContexts.get(memberEntries[i].incarnation);
+        context = tracked === undefined ? null : tracked;
+      } else {
+        const memberFunctionId = this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+        const memberBodyBlock = this.allocateBlock();
+        context = new FunctionContext(memberFunctionId, memberBodyBlock,
+          this.functionSignatureOf(member),
+          this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+          this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+          ModuleLowerer.parameterTypeSpans(member.params));
+      }
+      if (context !== null) {
+        this.registerDeclaredBody(new FunctionAllocationIdentity(memberIdentities[i].id),
+          context.functionId, context.bodyBlock);
+      }
+      memberContexts.push(context);
+    }
+    const bodyOpLists: SemanticOp[][] = [];
+    const captureIdLists: BindingGeneration[][] = [];
+    const bodyBlocks: BlockId[] = [];
+    const signatures: DescFunc[] = [];
+    const capturedLists: CapturedCell[][] = [];
+    for (let memberIndex = 0; memberIndex < members.length; memberIndex++) {
+      const member = members[memberIndex];
+      const reservedContext = memberContexts[memberIndex];
+      const bodyBlock = reservedContext !== null
+        ? reservedContext.bodyBlock : this.allocateBlock();
+      const functionId = reservedContext !== null
+        ? reservedContext.functionId : this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+      const signature = this.functionSignatureOf(member);
+      const bodyOps: SemanticOp[] = [];
+      const captured: CapturedCell[] = [];
+      this.emitTargets.push(bodyOps);
+      this.captureBorders.push(this.bindingScopes.length);
+      this.captureCollectors.push(captured);
+      try {
+        this.checkerScopeNodes.push(member);
+        this.pushBindingFrame();
+        this.pushAssignedNameScope(member.body.statements);
+        this.blockStack.push(bodyBlock);
+        if (reservedContext !== null) {
+          this.functionStack.push(reservedContext);
+        }
+        this.lowerParameterBindings(bodyBlock, member.params);
+        this.checkerScopeNodes.push(member.body);
+        let bodyComplete = false;
+        try {
+          this.lowerStatements(member.body.statements);
+          bodyComplete = true;
+        } finally {
+          if (reservedContext !== null) {
+            if (bodyComplete && this.exitStateOf(bodyBlock) === BlockExitState.OPEN) {
+              if (!(reservedContext.signature.returnType instanceof DescVoid)) {
+                throw new Error("group member '" + member.name
+                  + "' body is not terminated and its return type is not null");
+              }
+              this.lowerImplicitReturn(reservedContext, member.body.span);
+            }
+            this.functionStack.pop();
+          }
+          this.checkerScopeNodes.pop();
+          this.blockStack.pop();
+          this.popBindingFrame();
+          this.popAssignedNameScope();
+          this.checkerScopeNodes.pop();
+        }
+      } finally {
+        this.captureCollectors.pop();
+        this.captureBorders.pop();
+        this.emitTargets.pop();
+      }
+      const captureIds = ModuleLowerer.captureGenerations(captured);
+      memberFunctions.push(functionId);
+      bodyOpLists.push(bodyOps);
+      captureIdLists.push(captureIds);
+      bodyBlocks.push(bodyBlock);
+      signatures.push(signature);
+      capturedLists.push(captured);
+      if (reservedContext !== null) {
+        this.functions.set(functionId, new LoweredFunction(functionId, signature, captureIds,
+          bodyBlock, member.name));
+      }
+    }
+    const groupSpan = members[0].span;
+    const groupAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const groupOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const groupOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(groupSpan),
+      SourceOriginKind.USER, groupAnchor, this.currentParent());
+    this.emit(this.buildOpWith(groupOpId, SemanticOpKind.RECURSIVE_GROUP_INIT,
+      new RecursiveGroupInitPayload(memberBindings, memberFunctions),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, groupOrigin));
+    for (let i = 0; i < members.length; i++) {
+      const member = members[i];
+      const functionId = memberFunctions[i];
+      const captureIds = captureIdLists[i];
+      const bodyBlock = bodyBlocks[i];
+      const signature = signatures[i];
+      const identity = memberIdentities[i];
+      if (memberContexts[i] === null) {
+        this.functions.set(functionId, new LoweredFunction(functionId, signature, captureIds,
+          bodyBlock, member.name));
+        this.registry.registerGroupMember(new FunctionAllocationIdentity(identity.id),
+          functionId, bodyBlock);
+      }
+    }
+    for (let i = 0; i < bodyOpLists.length; i++) {
+      const bodyOps = bodyOpLists[i];
+      for (let j = 0; j < bodyOps.length; j++) {
+        this.emitTarget().push(bodyOps[j]);
+      }
+    }
+  }
+
+  private static partitionFunctionDeclarations(
+      declarations: FunctionDeclaration[]): FunctionDeclaration[][] {
+    const sccs: FunctionDeclaration[][] = [];
+    if (declarations.length === 0) {
+      return sccs;
+    }
+    const position = new Map<FunctionDeclaration, number>();
+    for (let i = 0; i < declarations.length; i++) {
+      position.set(declarations[i], i);
+    }
+    const names = new Set<string>();
+    for (let i = 0; i < declarations.length; i++) {
+      names.add(declarations[i].name);
+    }
+    const edges = new Map<FunctionDeclaration, Set<FunctionDeclaration>>();
+    for (let i = 0; i < declarations.length; i++) {
+      const declaration = declarations[i];
+      const targets = new Set<FunctionDeclaration>();
+      const referenced = ModuleLowerer.freeNameReferences(declaration);
+      referenced.forEach((name: string) => {
+        if (!names.has(name) || name === declaration.name) {
+          return;
+        }
+        for (let j = 0; j < declarations.length; j++) {
+          if (declarations[j].name === name) {
+            targets.add(declarations[j]);
+          }
+        }
+      });
+      edges.set(declaration, targets);
+    }
+    const index = new Map<FunctionDeclaration, number>();
+    const lowlink = new Map<FunctionDeclaration, number>();
+    const stack: FunctionDeclaration[] = [];
+    const onStack = new Set<FunctionDeclaration>();
+    const nextIndex: number[] = [0];
+    for (let i = 0; i < declarations.length; i++) {
+      if (!index.has(declarations[i])) {
+        ModuleLowerer.strongConnect(declarations[i], edges, index, lowlink, stack, onStack,
+          nextIndex, sccs);
+      }
+    }
+    for (let i = 0; i < sccs.length; i++) {
+      sccs[i].sort((a: FunctionDeclaration, b: FunctionDeclaration): number =>
+        (position.get(a) as number) - (position.get(b) as number));
+    }
+    sccs.sort((a: FunctionDeclaration[], b: FunctionDeclaration[]): number =>
+      (position.get(a[0]) as number) - (position.get(b[0]) as number));
+    return sccs;
+  }
+
+  private static strongConnect(node: FunctionDeclaration,
+                               edges: Map<FunctionDeclaration, Set<FunctionDeclaration>>,
+                               index: Map<FunctionDeclaration, number>,
+                               lowlink: Map<FunctionDeclaration, number>,
+                               stack: FunctionDeclaration[],
+                               onStack: Set<FunctionDeclaration>, nextIndex: number[],
+                               sccs: FunctionDeclaration[][]): void {
+    index.set(node, nextIndex[0]);
+    lowlink.set(node, nextIndex[0]);
+    nextIndex[0]++;
+    stack.push(node);
+    onStack.add(node);
+    const targets = edges.get(node);
+    if (targets !== undefined) {
+      targets.forEach((target: FunctionDeclaration) => {
+        if (!index.has(target)) {
+          ModuleLowerer.strongConnect(target, edges, index, lowlink, stack, onStack,
+            nextIndex, sccs);
+          lowlink.set(node, Math.min(lowlink.get(node) as number, lowlink.get(target) as number));
+        } else if (onStack.has(target)) {
+          lowlink.set(node, Math.min(lowlink.get(node) as number, index.get(target) as number));
+        }
+      });
+    }
+    if (lowlink.get(node) === index.get(node)) {
+      const scc: FunctionDeclaration[] = [];
+      let member: FunctionDeclaration;
+      do {
+        member = stack.pop() as FunctionDeclaration;
+        onStack.delete(member);
+        scc.push(member);
+      } while (member !== node);
+      sccs.push(scc);
+    }
+  }
+
+  private static freeNameReferences(declaration: FunctionDeclaration): Set<string> {
+    const references = new Set<string>();
+    const bound = new Set<string>();
+    for (let i = 0; i < declaration.params.length; i++) {
+      bound.add(declaration.params[i].name);
+    }
+    ModuleLowerer.walkReferenceBlock(declaration.body, bound, references);
+    return references;
+  }
+
+  private static walkReferenceBlock(block: Block, bound: Set<string>,
+                                    references: Set<string>): void {
+    const local = new Set<string>(bound);
+    for (let i = 0; i < block.statements.length; i++) {
+      const declared = ModuleLowerer.declaredNameOf(block.statements[i]);
+      if (declared !== null) {
+        local.add(declared);
+      }
+    }
+    for (let i = 0; i < block.statements.length; i++) {
+      ModuleLowerer.walkReferenceStatement(block.statements[i], local, references);
+    }
+  }
+
+  private static declaredNameOf(statement: StatementNode): string | null {
+    if (statement instanceof VariableDeclaration) {
+      return (statement as VariableDeclaration).name;
+    }
+    if (statement instanceof FunctionDeclaration) {
+      return (statement as FunctionDeclaration).name;
+    }
+    return null;
+  }
+
+  private static walkReferenceStatement(statement: StatementNode, bound: Set<string>,
+                                        references: Set<string>): void {
+    if (statement instanceof VariableDeclaration) {
+      ModuleLowerer.walkReferenceExpr((statement as VariableDeclaration).initializer, bound, references);
+    } else if (statement instanceof FunctionDeclaration) {
+      const fn = statement as FunctionDeclaration;
+      const inner = new Set<string>(bound);
+      for (let i = 0; i < fn.params.length; i++) {
+        inner.add(fn.params[i].name);
+      }
+      ModuleLowerer.walkReferenceBlock(fn.body, inner, references);
+    } else if (statement instanceof Block) {
+      ModuleLowerer.walkReferenceBlock(statement as Block, bound, references);
+    } else if (statement instanceof IfStatement) {
+      const ifStmt = statement as IfStatement;
+      ModuleLowerer.walkReferenceExpr(ifStmt.condition, bound, references);
+      ModuleLowerer.walkReferenceBlock(ifStmt.thenBlock, bound, references);
+      if (ifStmt.elseBranch !== null) {
+        if (ifStmt.elseBranch instanceof ElseIfBranch) {
+          ModuleLowerer.walkReferenceStatement((ifStmt.elseBranch as ElseIfBranch).value, bound, references);
+        } else {
+          ModuleLowerer.walkReferenceBlock((ifStmt.elseBranch as ElseBlockBranch).value, bound, references);
+        }
+      }
+    } else if (statement instanceof WhileStatement) {
+      const whileStmt = statement as WhileStatement;
+      ModuleLowerer.walkReferenceExpr(whileStmt.condition, bound, references);
+      ModuleLowerer.walkReferenceBlock(whileStmt.body, bound, references);
+    } else if (statement instanceof ForOfStatement) {
+      const forOf = statement as ForOfStatement;
+      ModuleLowerer.walkReferenceExpr(forOf.iterable, bound, references);
+      const loopBound = new Set<string>(bound);
+      loopBound.add(forOf.varName);
+      ModuleLowerer.walkReferenceBlock(forOf.body, loopBound, references);
+    } else if (statement instanceof TryStatement) {
+      const tryStmt = statement as TryStatement;
+      ModuleLowerer.walkReferenceBlock(tryStmt.tryBlock, bound, references);
+      const catchBound = new Set<string>(bound);
+      catchBound.add(tryStmt.catchVar);
+      ModuleLowerer.walkReferenceBlock(tryStmt.catchBlock, catchBound, references);
+    } else if (statement instanceof ExpressionStatement) {
+      ModuleLowerer.walkReferenceExpr((statement as ExpressionStatement).expr, bound, references);
+    } else if (statement instanceof ReturnStatement) {
+      const ret = statement as ReturnStatement;
+      if (ret.expr !== null) {
+        ModuleLowerer.walkReferenceExpr(ret.expr, bound, references);
+      }
+    } else if (statement instanceof ThrowStatement) {
+      ModuleLowerer.walkReferenceExpr((statement as ThrowStatement).expr, bound, references);
+    } else if (statement instanceof DeleteStatement) {
+      ModuleLowerer.walkReferenceExpr((statement as DeleteStatement).target, bound, references);
+    }
+  }
+
+  private static walkReferenceExpr(expr: ExpressionNode, bound: Set<string>,
+                                   references: Set<string>): void {
+    if (expr instanceof LiteralExpr) {
+      return;
+    }
+    if (expr instanceof IdentifierExpr) {
+      if (!bound.has((expr as IdentifierExpr).name)) {
+        references.add((expr as IdentifierExpr).name);
+      }
+    } else if (expr instanceof BinaryExpr) {
+      const b = expr as BinaryExpr;
+      ModuleLowerer.walkReferenceExpr(b.left, bound, references);
+      ModuleLowerer.walkReferenceExpr(b.right, bound, references);
+    } else if (expr instanceof UnaryExpr) {
+      ModuleLowerer.walkReferenceExpr((expr as UnaryExpr).expr, bound, references);
+    } else if (expr instanceof CallExpr) {
+      const c = expr as CallExpr;
+      ModuleLowerer.walkReferenceExpr(c.callee, bound, references);
+      for (let i = 0; i < c.args.length; i++) {
+        ModuleLowerer.walkReferenceExpr(c.args[i], bound, references);
+      }
+    } else if (expr instanceof MemberAccessExpr) {
+      ModuleLowerer.walkReferenceExpr((expr as MemberAccessExpr).obj, bound, references);
+    } else if (expr instanceof IndexExpr) {
+      const idx = expr as IndexExpr;
+      ModuleLowerer.walkReferenceExpr(idx.array, bound, references);
+      ModuleLowerer.walkReferenceExpr(idx.index, bound, references);
+    } else if (expr instanceof ArrayLiteralExpr) {
+      const arr = expr as ArrayLiteralExpr;
+      for (let i = 0; i < arr.elements.length; i++) {
+        ModuleLowerer.walkReferenceExpr(arr.elements[i], bound, references);
+      }
+    } else if (expr instanceof ObjectLiteralExpr) {
+      const objLit = expr as ObjectLiteralExpr;
+      for (let i = 0; i < objLit.properties.length; i++) {
+        ModuleLowerer.walkReferenceExpr(objLit.properties[i].value, bound, references);
+      }
+    } else if (expr instanceof AssignmentExpr) {
+      const assign = expr as AssignmentExpr;
+      ModuleLowerer.walkReferenceExpr(assign.target, bound, references);
+      ModuleLowerer.walkReferenceExpr(assign.value, bound, references);
+    } else if (expr instanceof TemplateLiteralExpr) {
+      const tmpl = expr as TemplateLiteralExpr;
+      for (let i = 0; i < tmpl.parts.length; i++) {
+        ModuleLowerer.walkReferenceExpr(tmpl.parts[i], bound, references);
+      }
+    }
+  }
+
+  private hoistModuleLevelAllocs(statements: StatementNode[]): void {
+    if (this.assignedNameScopes.length === 0) {
+      this.pushAssignedNameScope(statements);
+    }
+    for (let i = 0; i < statements.length; i++) {
+      let statement = statements[i];
+      if (statement instanceof ExportDeclaration
+          && (statement as ExportDeclaration).declaration instanceof FunctionDeclaration) {
+        statement = (statement as ExportDeclaration).declaration;
+      }
+      if (statement instanceof FunctionDeclaration) {
+        const functionDecl = statement as FunctionDeclaration;
+        const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+        const incarnation = new BindingCoreIncarnation(0, this.moduleInitBlock,
+          BindingCellKind.DIRECT, true, BindingProducer.FOR_EACH, false);
+        this.registerBinding(functionDecl.name, binding, incarnation);
+        const functionId = this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+        const bodyBlock = this.allocateBlock();
+        const signature = this.functionSignatureOf(functionDecl);
+        const returnBoundaryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        const callSiteOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        const context = new FunctionContext(functionId, bodyBlock, signature,
+          returnBoundaryOpId, callSiteOpId, ModuleLowerer.parameterTypeSpans(functionDecl.params));
+        this.functionContexts.set(incarnation, context);
+        this.moduleFunctionContexts.set(functionDecl.name, context);
+        const closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+        this.functionIdentity.set(incarnation, closureIdentity);
+        this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+          new BindingAllocPayload(binding, this.moduleInitBlock, true,
+            this.cellKinds.cellKindOf(incarnation), 0),
+          functionDecl.span, FailurePolicyId.NO_DEAL_FAILURE);
+      } else if (statement instanceof ImportDeclaration) {
+        const importDecl = statement as ImportDeclaration;
+        const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+        const incarnation = new BindingCoreIncarnation(0, this.moduleInitBlock,
+          BindingCellKind.DIRECT, false, BindingProducer.FOR_EACH, false);
+        this.registerBinding(importDecl.alias, binding, incarnation);
+        this.importAliasBindings.add(binding);
+        this.importAliasCells.set(importDecl.alias, binding);
+        this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+          new BindingAllocPayload(binding, this.moduleInitBlock, false,
+            this.cellKinds.cellKindOf(incarnation), 0),
+          importDecl.span, FailurePolicyId.NO_DEAL_FAILURE);
+      }
+    }
+    this.functionContexts.forEach((context: FunctionContext, incarnation: BindingCoreIncarnation) => {
+      const identity = this.functionIdentity.get(incarnation);
+      if (identity === undefined) {
+        throw new Error('hoisted module-level allocation identity missing (producer defect)');
+      }
+      this.registerDeclaredBody(new FunctionAllocationIdentity(identity.id),
+        context.functionId, context.bodyBlock);
+    });
+  }
+
+  private isExported(name: string): boolean {
+    for (let i = 0; i < this.moduleExports.length; i++) {
+      if (this.moduleExports[i].name === name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private entryMainForDelegation(delegatedFrom: string): FunctionContext | null {
+    const main = this.moduleFunctionContexts.get('main');
+    if (main === undefined) {
+      return null;
+    }
+    if (main.signature.paramTypes.length > 0
+        || !(main.signature.returnType instanceof DescNull)
+        || main.signature.isAsync) {
+      throw new Error("entry main must have the pinned non-async signature '(): null'");
+    }
+    if (main.callSiteUsed) {
+      throw new Error('entry main is called from source and delegated from ' + delegatedFrom);
+    }
+    main.callSiteUsed = true;
+    return main;
+  }
+
+  private emitEntryMainCall(): void {
+    const main = this.entryMainForDelegation('module init');
+    if (main === null) {
+      return;
+    }
+    const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(this.programSpan),
+      SourceOriginKind.SYNTHETIC, anchor, this.currentParent());
+    this.emit(this.buildOpWith(main.callSiteOpId, SemanticOpKind.CALL,
+      new CallPayload(CallMode.DIRECT,
+        new CallCalleeStatic(new LoweredBodyBinding(main.functionId, main.bodyBlock)),
+        main.signature, [], main.returnBoundaryOpId, null, main.bodyBlock, null),
+      result, ContainerPayloadDescriptors.resultDescriptorOf(TypeNull.INSTANCE), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.emitNullOp(SemanticOpKind.DISCARD, new DiscardPayload(result),
+      this.programSpan, FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC, null);
+  }
+
+  setModuleImports(imports: ResolvedImport[]): void {
+    this.moduleImports = imports.slice();
+  }
+
+  setModuleExports(exports: ExportInterface[]): void {
+    this.moduleExports = exports.slice();
+  }
+
+  private importByAlias(alias: string): ResolvedImport | null {
+    for (let i = 0; i < this.moduleImports.length; i++) {
+      if (this.moduleImports[i].alias === alias) {
+        return this.moduleImports[i];
+      }
+    }
+    return null;
+  }
+
+  private static moduleImportKindOf(importFact: ResolvedImport): ModuleImportKind {
+    if (importFact.kind === ExternalModuleKind.STDLIB) {
+      return ModuleImportKind.STDLIB;
+    }
+    if (importFact.kind === ExternalModuleKind.HOST) {
+      return ModuleImportKind.HOST;
+    }
+    return ModuleImportKind.COMPILED;
+  }
+
+  private lowerFullStatements(statements: StatementNode[], moduleLevel: boolean): void {
+    for (let i = 0; i < statements.length; i++) {
+      const statement = statements[i];
+      if (statement instanceof VariableDeclaration) {
+        this.lowerBindingVarDecl(statement as VariableDeclaration);
+        continue;
+      }
+      if (statement instanceof FunctionDeclaration) {
+        this.lowerBindingFunctionDecl(statement as FunctionDeclaration, moduleLevel);
+        continue;
+      }
+      if (statement instanceof ReturnStatement) {
+        this.lowerReturn(statement as ReturnStatement);
+        continue;
+      }
+      if (statement instanceof ForOfStatement) {
+        throw new Error('for-of statement walker not ported yet (array/string arms)');
+      }
+      if (statement instanceof DeleteStatement) {
+        throw new Error('delete statement walker not ported yet (class core)');
+      }
+      if (statement instanceof Block) {
+        this.checkerScopeNodes.push(statement);
+        this.pushBindingFrame();
+        try {
+          this.lowerFullStatements((statement as Block).statements, false);
+        } finally {
+          this.popBindingFrame();
+          this.checkerScopeNodes.pop();
+        }
+        continue;
+      }
+      if (statement instanceof IfStatement) {
+        this.lowerIfStatement(statement as IfStatement);
+        continue;
+      }
+      if (statement instanceof WhileStatement) {
+        this.lowerWhileStatement(statement as WhileStatement);
+        continue;
+      }
+      if (statement instanceof TryStatement) {
+        this.lowerTryCatch(statement as TryStatement);
+        continue;
+      }
+      if (statement instanceof ThrowStatement) {
+        this.lowerThrow(statement as ThrowStatement);
+        continue;
+      }
+      if (statement instanceof BreakStatement) {
+        this.lowerBreak(statement as BreakStatement);
+        continue;
+      }
+      if (statement instanceof ContinueStatement) {
+        this.lowerContinue(statement as ContinueStatement);
+        continue;
+      }
+      if (statement instanceof ExpressionStatement) {
+        this.lowerDiscard(statement as ExpressionStatement);
+        continue;
+      }
+      throw new Error('statement construct outside the ported walker window: '
+        + (statement.constructor !== undefined && statement.constructor.name !== undefined
+          ? statement.constructor.name : '?') + ' statement');
+    }
+  }
+
+  lowerModuleBody(statements: StatementNode[]): void {
+    this.hoistModuleLevelAllocs(statements);
+    this.lowerFullStatements(statements, true);
+    this.emitEntryMainCall();
+    this.finalizeCellKinds();
+  }
+
+  buildUnit(imports: ModuleId[], profile: SemanticProfile, interfaceHash: string,
+            capabilityRegistryHash: string): LoweredModuleUnit {
+    if (imports === null) {
+      throw new Error('imports must not be null');
+    }
+    if (profile === null) {
+      throw new Error('profile must not be null');
+    }
+    if (interfaceHash === null) {
+      throw new Error('interfaceHash must not be null');
+    }
+    if (capabilityRegistryHash === null) {
+      throw new Error('capabilityRegistryHash must not be null');
+    }
+    const moduleInitAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const moduleInitOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const moduleInitOrigin = new SourceOrigin(this.sourceId,
+      this.toSourceSpan(this.programSpan), SourceOriginKind.SYNTHETIC, moduleInitAnchor, null);
+    this.emitTarget().push(this.buildOpWith(moduleInitOpId, SemanticOpKind.MODULE_INIT,
+      new ModuleInitPayload(this.module, imports, this.moduleInitBlock),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, moduleInitOrigin));
+    const produced = this.ops.slice();
+    const claims = new Set<SemanticCapability>([
+      SemanticCapability.FOUNDATION_VALUES, SemanticCapability.DESCRIPTORS,
+      SemanticCapability.BOUNDARIES, SemanticCapability.CONTAINERS_AND_STRINGS,
+      SemanticCapability.EVALUATION_ORDER, SemanticCapability.BINDINGS,
+      SemanticCapability.CALLS, SemanticCapability.STDLIB_SEMANTICS,
+      SemanticCapability.CLASSES, SemanticCapability.MODULES
+    ]);
+    const coverage = new Map<ConstructKind, SemanticOpKind[]>();
+    coverage.set(ConstructKind.SCALAR_LITERAL, ConstructKind.SCALAR_LITERAL.mappedOpKinds);
+    coverage.set(ConstructKind.IDENTIFIER, ConstructKind.IDENTIFIER.mappedOpKinds);
+    coverage.set(ConstructKind.UNARY_ARITHMETIC_COMPARISON, ConstructKind.UNARY_ARITHMETIC_COMPARISON.mappedOpKinds);
+    coverage.set(ConstructKind.CHECKED_ASSERTION, ConstructKind.CHECKED_ASSERTION.mappedOpKinds);
+    coverage.set(ConstructKind.STRING_CONCAT_TEMPLATE, ConstructKind.STRING_CONCAT_TEMPLATE.mappedOpKinds);
+    coverage.set(ConstructKind.CALL, ConstructKind.CALL.mappedOpKinds);
+    coverage.set(ConstructKind.CROSS_MODULE_CALL, ConstructKind.CROSS_MODULE_CALL.mappedOpKinds);
+    coverage.set(ConstructKind.MEMBER_ACCESS, ConstructKind.MEMBER_ACCESS.mappedOpKinds);
+    coverage.set(ConstructKind.INDEX_ACCESS, ConstructKind.INDEX_ACCESS.mappedOpKinds);
+    coverage.set(ConstructKind.ARRAY_OBJECT_LITERAL, ConstructKind.ARRAY_OBJECT_LITERAL.mappedOpKinds);
+    coverage.set(ConstructKind.CLASS_OBJECT_LITERAL, ConstructKind.CLASS_OBJECT_LITERAL.mappedOpKinds);
+    coverage.set(ConstructKind.FUNCTION_DECLARATION_EXPRESSION, ConstructKind.FUNCTION_DECLARATION_EXPRESSION.mappedOpKinds);
+    coverage.set(ConstructKind.ASSIGNMENT, ConstructKind.ASSIGNMENT.mappedOpKinds);
+    coverage.set(ConstructKind.DELETE, ConstructKind.DELETE.mappedOpKinds);
+    coverage.set(ConstructKind.HAS, ConstructKind.HAS.mappedOpKinds);
+    coverage.set(ConstructKind.AWAIT_ASYNC_CALL, ConstructKind.AWAIT_ASYNC_CALL.mappedOpKinds);
+    coverage.set(ConstructKind.VARIABLE_DECLARATION, ConstructKind.VARIABLE_DECLARATION.mappedOpKinds);
+    coverage.set(ConstructKind.RETURN_EXPRESSION_STATEMENT, ConstructKind.RETURN_EXPRESSION_STATEMENT.mappedOpKinds);
+    coverage.set(ConstructKind.IF_WHILE_FOR_FOR_OF, ConstructKind.IF_WHILE_FOR_FOR_OF.mappedOpKinds);
+    coverage.set(ConstructKind.BREAK_CONTINUE, ConstructKind.BREAK_CONTINUE.mappedOpKinds);
+    coverage.set(ConstructKind.TRY_CATCH_THROW, ConstructKind.TRY_CATCH_THROW.mappedOpKinds);
+    coverage.set(ConstructKind.CLASS_DECLARATION, ConstructKind.CLASS_DECLARATION.mappedOpKinds);
+    coverage.set(ConstructKind.IMPORT_EXPORT_ENTRY, ConstructKind.IMPORT_EXPORT_ENTRY.mappedOpKinds);
+    coverage.set(ConstructKind.STDLIB_TIME_NOW_MILLIS, ConstructKind.STDLIB_TIME_NOW_MILLIS.mappedOpKinds);
+    const classLayoutsMap = new Map<string, ClassLayout>();
+    this.classLayouts.forEach((layout: ClassLayout, classId: ClassId) => {
+      classLayoutsMap.set(classId.text(), layout);
+    });
+    const functionsMap = new Map<FunctionId, LoweredFunction>(this.functions);
+    const registryBindings = this.registry.bindings();
+    const bodyTable = new StructuredBodyTable(this.blockOps, this.opBlocks);
+    const factoryMap = new Map<ClassFactoryId, OpId>();
+    this.factoryRegistry.forEach((value: OpId, key: number) => {
+      factoryMap.set(new ClassFactoryId(key), value);
+    });
+    const factoryRegistry = new ClassFactoryRegistry(factoryMap);
+    const bindingFacts = new ClassBindingFacts(this.parameterBindings, this.importAliasBindings);
+    return new LoweredModuleUnit(
+      LoweredModuleUnit.FORMAT_VERSION, profile, this.module, interfaceHash,
+      LoweringContextHash.of(profile, capabilityRegistryHash), claims, coverage,
+      classLayoutsMap, functionsMap,
+      new ModuleInitPlan(imports, this.moduleInitBlock),
+      ExportPlan.empty(), registryBindings, this.ops.slice(), bodyTable,
+      factoryRegistry, bindingFacts);
+  }
+
+  opsList(): SemanticOp[] {
+    return this.ops.slice();
+  }
+
+  bodyTableOf(): StructuredBodyTable {
+    return new StructuredBodyTable(this.blockOps, this.opBlocks);
   }
 }
