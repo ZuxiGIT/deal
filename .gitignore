@@ -9,3 +9,5 @@ arkts/test-harness/out/
 arkts/test-harness/entry/build/
 arkts/test-harness/.hvigor/
 arkts/test-harness/**/oh_modules/
+arkts/test-harness/entry/.preview/
+arkts/test-harness/entry/src/main/ets/compiler/
