@@ -23,10 +23,10 @@ import { SemanticOpKind } from './ir/semantic-op-kind';
 import { SemanticOp, OperationContractSnapshot, InternalResultType } from './ir/semantic-op';
 import {
   KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
-  StdlibCallPayload, UnaryPayload, BinaryPayload
+  StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
-import { SemanticIdAllocator } from './ir/id-allocator';
+import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
 import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
 import { ProgramNode, StatementNode, Block, ExpressionNode } from '../ast/nodes';
@@ -34,7 +34,9 @@ import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import { ClosedSelector } from './ir/selectors';
 import { DealType } from '../types/types';
+import { DescFunc } from './ir/runtime-descriptor';
 import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
+import { FunctionBindingRegistry } from './function-binding-registry';
 
 export class BlockExitState {
   readonly name: string;
@@ -68,6 +70,209 @@ export class BlockExit {
       return BlockExitState.OPEN;
     }
     return this.transfers ? BlockExitState.TRANSFER : BlockExitState.RETURN_OR_THROW;
+  }
+}
+
+export class BindingProducer {
+  readonly name: string;
+
+  private constructor(name: string) {
+    this.name = name;
+  }
+
+  static readonly FOR_EACH: BindingProducer = new BindingProducer('FOR_EACH');
+
+  toString(): string {
+    return this.name;
+  }
+}
+
+export class BindingCoreIncarnation {
+  readonly generation: number;
+  readonly scope: BlockId;
+  readonly cellKind: BindingCellKind;
+  readonly mutable: boolean;
+  readonly producer: BindingProducer;
+  readonly pinnedSharedCell: boolean;
+
+  constructor(generation: number, scope: BlockId, cellKind: BindingCellKind, mutable: boolean,
+              producer: BindingProducer, pinnedSharedCell: boolean) {
+    if (scope === null) {
+      throw new Error('scope must not be null');
+    }
+    if (cellKind === null) {
+      throw new Error('cellKind must not be null');
+    }
+    if (producer === null) {
+      throw new Error('producer must not be null');
+    }
+    if (generation < 0) {
+      throw new Error('generation must be >= 0, got ' + generation);
+    }
+    this.generation = generation;
+    this.scope = scope;
+    this.cellKind = cellKind;
+    this.mutable = mutable;
+    this.producer = producer;
+    this.pinnedSharedCell = pinnedSharedCell;
+  }
+}
+
+export class BindingCoreBinding {
+  readonly name: string;
+  readonly binding: BindingId;
+  readonly incarnations: BindingCoreIncarnation[];
+
+  constructor(name: string, binding: BindingId, incarnations: BindingCoreIncarnation[]) {
+    if (name === null) {
+      throw new Error('name must not be null');
+    }
+    if (binding === null) {
+      throw new Error('binding must not be null');
+    }
+    if (incarnations === null) {
+      throw new Error('incarnations must not be null');
+    }
+    this.name = name;
+    this.binding = binding;
+    this.incarnations = incarnations.slice();
+  }
+}
+
+export class BindingCoreFacts {
+  readonly bindings: BindingCoreBinding[];
+
+  constructor(bindings: BindingCoreBinding[]) {
+    if (bindings === null) {
+      throw new Error('bindings must not be null');
+    }
+    this.bindings = bindings.slice();
+  }
+
+  static empty(): BindingCoreFacts {
+    return new BindingCoreFacts([]);
+  }
+}
+
+export class CellKindDerivation {
+  private readonly captureReferences: Set<BindingCoreIncarnation> =
+    new Set<BindingCoreIncarnation>();
+
+  registerCaptureReference(incarnation: BindingCoreIncarnation): void {
+    if (incarnation === null) {
+      throw new Error('incarnation must not be null');
+    }
+    this.captureReferences.add(incarnation);
+  }
+
+  isCaptured(incarnation: BindingCoreIncarnation): boolean {
+    return this.captureReferences.has(incarnation);
+  }
+
+  captureReferenceCount(): number {
+    return this.captureReferences.size;
+  }
+
+  cellKindOf(incarnation: BindingCoreIncarnation): BindingCellKind {
+    if (incarnation === null) {
+      throw new Error('incarnation must not be null');
+    }
+    if (incarnation.pinnedSharedCell || this.isCaptured(incarnation)) {
+      return BindingCellKind.SHARED_CELL;
+    }
+    return BindingCellKind.DIRECT;
+  }
+}
+
+export class ForEachFrame {
+  readonly name: string;
+  readonly binding: BindingId;
+  readonly generation: number;
+
+  constructor(name: string, binding: BindingId, generation: number) {
+    if (name === null) {
+      throw new Error('name must not be null');
+    }
+    if (binding === null) {
+      throw new Error('binding must not be null');
+    }
+    if (generation < 0) {
+      throw new Error('generation must be >= 0, got ' + generation);
+    }
+    this.name = name;
+    this.binding = binding;
+    this.generation = generation;
+  }
+}
+
+export class CatchFrame {
+  readonly name: string;
+  readonly binding: BindingId;
+  readonly outerFrameCount: number;
+
+  constructor(name: string, binding: BindingId, outerFrameCount: number) {
+    if (name === null) {
+      throw new Error('name must not be null');
+    }
+    if (binding === null) {
+      throw new Error('binding must not be null');
+    }
+    this.name = name;
+    this.binding = binding;
+    this.outerFrameCount = outerFrameCount;
+  }
+}
+
+export class BindingCell {
+  readonly name: string;
+  readonly id: BindingId;
+  readonly incarnations: BindingCoreIncarnation[] = [];
+
+  constructor(name: string, id: BindingId) {
+    if (name === null) {
+      throw new Error('name must not be null');
+    }
+    if (id === null) {
+      throw new Error('id must not be null');
+    }
+    this.name = name;
+    this.id = id;
+  }
+}
+
+export class FrameEntry {
+  readonly cell: BindingCell;
+  readonly incarnation: BindingCoreIncarnation;
+
+  constructor(cell: BindingCell, incarnation: BindingCoreIncarnation) {
+    this.cell = cell;
+    this.incarnation = incarnation;
+  }
+}
+
+export class FrameResolution {
+  readonly entry: FrameEntry;
+  readonly frameIndex: number;
+
+  constructor(entry: FrameEntry, frameIndex: number) {
+    if (entry === null) {
+      throw new Error('entry must not be null');
+    }
+    if (frameIndex < 0) {
+      throw new Error('frameIndex must be >= 0, got ' + frameIndex);
+    }
+    this.entry = entry;
+    this.frameIndex = frameIndex;
+  }
+}
+
+export class CapturedCell {
+  readonly cell: BindingCell;
+  readonly incarnation: BindingCoreIncarnation;
+
+  constructor(cell: BindingCell, incarnation: BindingCoreIncarnation) {
+    this.cell = cell;
+    this.incarnation = incarnation;
   }
 }
 
@@ -105,6 +310,19 @@ export class ModuleLowerer {
   private readonly blockStack: BlockId[] = [];
   private readonly emitTargets: SemanticOp[][] = [];
   private readonly programSpan: Span;
+  private readonly frames: ForEachFrame[] = [];
+  private readonly catchFrames: CatchFrame[] = [];
+  private readonly cellKinds: CellKindDerivation = new CellKindDerivation();
+  private readonly bindingScopes: Map<string, FrameEntry>[] = [];
+  private readonly bindingCells: BindingCell[] = [];
+  private readonly cellsById: Map<BindingId, BindingCell> = new Map<BindingId, BindingCell>();
+  private readonly captureBorders: number[] = [];
+  private readonly captureCollectors: CapturedCell[][] = [];
+  private readonly assignedNameScopes: Set<string>[] = [];
+  private readonly assignedNamesOfBinding: Map<BindingId, Set<string>> =
+    new Map<BindingId, Set<string>>();
+  private readonly checkerScopeNodes: StatementNode[] = [];
+  private readonly registry: FunctionBindingRegistry = new FunctionBindingRegistry();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -395,5 +613,116 @@ export class ModuleLowerer {
       }
     }
     throw new Error('no produced op publishes value ' + value + ' (producer defect)');
+  }
+
+  private pushBindingFrame(): void {
+    this.bindingScopes.splice(0, 0, new Map<string, FrameEntry>());
+  }
+
+  private popBindingFrame(): void {
+    if (this.bindingScopes.length === 0) {
+      throw new Error('popBindingFrame without an open binding frame (producer defect)');
+    }
+    this.bindingScopes.splice(0, 1);
+  }
+
+  private registerBinding(name: string, binding: BindingId,
+                          incarnation: BindingCoreIncarnation): void {
+    let cell = this.cellsById.get(binding);
+    if (cell === undefined) {
+      cell = new BindingCell(name, binding);
+      this.cellsById.set(binding, cell);
+      this.bindingCells.push(cell);
+    }
+    const declaringAssignedNames = this.assignedNameScopes[this.assignedNameScopes.length - 1];
+    if (declaringAssignedNames !== undefined && !this.assignedNamesOfBinding.has(binding)) {
+      this.assignedNamesOfBinding.set(binding, declaringAssignedNames);
+    }
+    const frame = this.bindingScopes[0];
+    frame.set(name, new FrameEntry(cell, incarnation));
+    cell.incarnations.push(incarnation);
+  }
+
+  private frameEntryOf(name: string): FrameEntry | null {
+    const resolution = this.resolveFrame(name);
+    return resolution === null ? null : resolution.entry;
+  }
+
+  private resolveFrame(name: string): FrameResolution | null {
+    for (let i = 0; i < this.bindingScopes.length; i++) {
+      const entry = this.bindingScopes[i].get(name);
+      if (entry !== undefined) {
+        return new FrameResolution(entry, i);
+      }
+    }
+    return null;
+  }
+
+  private maybeRegisterCapture(name: string, resolution: FrameResolution): void {
+    if (!this.closureCore || this.captureBorders.length === 0) {
+      return;
+    }
+    const frameCount = this.bindingScopes.length;
+    if (resolution.frameIndex < frameCount
+        - this.captureBorders[this.captureBorders.length - 1]) {
+      return;
+    }
+    for (let i = 0; i < this.captureBorders.length && i < this.captureCollectors.length; i++) {
+      const border = this.captureBorders[i];
+      const collector = this.captureCollectors[i];
+      if (resolution.frameIndex < frameCount - border) {
+        continue;
+      }
+      this.registerCaptureReference(resolution.entry, collector);
+    }
+  }
+
+  private registerCaptureReference(entry: FrameEntry, collector: CapturedCell[] | null): void {
+    this.cellKinds.registerCaptureReference(entry.incarnation);
+    if (collector === null) {
+      return;
+    }
+    for (let i = 0; i < collector.length; i++) {
+      if (collector[i].cell === entry.cell) {
+        return;
+      }
+    }
+    collector.push(new CapturedCell(entry.cell, entry.incarnation));
+  }
+
+  private emitDynamicAwareLoad(payload: BindingLoadPayload, span: Span,
+                               descriptor: RuntimeDescriptor, slot: ValueId | null): ValueId {
+    const result = this.emitOperandOp(SemanticOpKind.BINDING_LOAD, payload, [], [], span,
+      descriptor, FailurePolicyId.NO_DEAL_FAILURE, slot);
+    if (descriptor instanceof DescFunc) {
+      this.registerDynamicMaterialization(result, this.producerOpId(result), descriptor);
+    }
+    return result;
+  }
+
+  private registerDynamicMaterialization(result: ValueId, materializingOpId: OpId,
+                                         descriptor: RuntimeDescriptor): void {
+    if (!(descriptor instanceof DescFunc)) {
+      return;
+    }
+    this.registry.registerDynamicFunctionValue(new FunctionAllocationIdentity(result.id),
+      materializingOpId, descriptor as DescFunc);
+  }
+
+  private openForEachScope(name: string): ForEachFrame {
+    if (name === null) {
+      throw new Error('name must not be null');
+    }
+    const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    const frame = new ForEachFrame(name, binding, 0);
+    this.frames.splice(0, 0, frame);
+    return frame;
+  }
+
+  private closeForEachScope(): void {
+    if (this.frames.length === 0) {
+      throw new Error('closeForEachScope without an open loop-binding frame (producer defect)');
+    }
+    this.frames.splice(0, 1);
   }
 }
