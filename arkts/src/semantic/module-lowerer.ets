@@ -22,15 +22,19 @@ import { ConstructKind } from './ir/construct-kind';
 import { SemanticOpKind } from './ir/semantic-op-kind';
 import { SemanticOp, OperationContractSnapshot, InternalResultType } from './ir/semantic-op';
 import {
-  KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload
+  KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
+  StdlibCallPayload, UnaryPayload, BinaryPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
 import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
-import { ProgramNode, StatementNode, Block } from '../ast/nodes';
+import { ProgramNode, StatementNode, Block, ExpressionNode } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
+import { ClosedSelector } from './ir/selectors';
+import { DealType } from '../types/types';
+import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
 
 export class BlockExitState {
   readonly name: string;
@@ -292,5 +296,104 @@ export class ModuleLowerer {
     }
     this.blockExits.set(block, new BlockExit(canCompleteNormally,
       current.transfers || transfers));
+  }
+
+  private buildOp(opId: OpId, kind: SemanticOpKind, payload: KindPayload,
+                  result: ValueId | null,
+                  resultType: RuntimeDescriptor | InternalResultType | null,
+                  failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
+    return this.buildOpWith(opId, kind, payload, result, resultType, [], [], failurePolicy, origin);
+  }
+
+  private buildOpWith(opId: OpId, kind: SemanticOpKind, payload: KindPayload,
+                      result: ValueId | null,
+                      resultType: RuntimeDescriptor | InternalResultType | null,
+                      operands: ValueId[], operandTypes: RuntimeDescriptor[],
+                      failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
+    const placeholder = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
+      'placeholder');
+    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
+    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
+      digest);
+    return new SemanticOp(opId, kind, origin, result, resultType, operands,
+      operandTypes, payload, failurePolicy, contract);
+  }
+
+  private contractOf(kind: SemanticOpKind, payload: KindPayload,
+                     resultType: RuntimeDescriptor | InternalResultType | null,
+                     operandTypes: RuntimeDescriptor[], failurePolicy: FailurePolicyId,
+                     digest: string): OperationContractSnapshot {
+    let selector: ClosedSelector | null = null;
+    if (payload instanceof StdlibCallPayload) {
+      selector = payload.selector();
+    } else if (payload instanceof UnaryPayload) {
+      selector = payload.selector;
+    } else if (payload instanceof BinaryPayload) {
+      selector = payload.selector;
+    }
+    return new OperationContractSnapshot(OperationContractSnapshot.VERSION, kind, resultType,
+      operandTypes, selector, payload, failurePolicy, [], digest);
+  }
+
+  private toSourceSpan(span: Span): SourceSpan {
+    return new SourceSpan(span.file, span.startLine, span.startColumn,
+      span.endLine, span.endColumn, span.startScalarOffset, span.endScalarOffset);
+  }
+
+  private checkedType(expr: Object): DealType {
+    const type = this.checks.typeMap.get(expr as ExpressionNode);
+    if (type === undefined || type === null) {
+      throw new Error('checked type missing (a missing checker fact is a producer '
+        + 'defect — never an invented op)');
+    }
+    return type;
+  }
+
+  private emitValueOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                      resultType: RuntimeDescriptor, failurePolicy: FailurePolicyId): ValueId {
+    return this.emitOperandOp(kind, payload, [], [], span, resultType, failurePolicy, null);
+  }
+
+  private emitValueOpSlot(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                          resultType: RuntimeDescriptor, failurePolicy: FailurePolicyId,
+                          slot: ValueId | null): ValueId {
+    return this.emitOperandOp(kind, payload, [], [], span, resultType, failurePolicy, slot);
+  }
+
+  private emitOperandOp(kind: SemanticOpKind, payload: KindPayload, operands: ValueId[],
+                        operandTypes: RuntimeDescriptor[], span: Span,
+                        resultType: RuntimeDescriptor, failurePolicy: FailurePolicyId,
+                        slot: ValueId | null): ValueId {
+    const value = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, kind, payload, value, resultType, operands, operandTypes,
+      failurePolicy, origin));
+    return value;
+  }
+
+  private emitSyntheticValueOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                               resultType: RuntimeDescriptor, failurePolicy: FailurePolicyId): ValueId {
+    const value = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, null);
+    this.emit(this.buildOpWith(opId, kind, payload, value, resultType, [], [], failurePolicy,
+      origin));
+    return value;
+  }
+
+  private producerOpId(value: ValueId): OpId {
+    const target = this.emitTarget();
+    for (let i = target.length - 1; i >= 0; i--) {
+      const op = target[i];
+      if (op.result !== null && (op.result as ValueId).id === value.id) {
+        return op.opId;
+      }
+    }
+    throw new Error('no produced op publishes value ' + value + ' (producer defect)');
   }
 }
