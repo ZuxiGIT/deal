@@ -8,7 +8,7 @@ import {
 import {
   BindingGeneration, BindingCellKind
 } from './ir/selectors';
-import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding } from './ir/execution-binding';
+import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -27,7 +27,7 @@ import {
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
   OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
-  ModuleInitPayload
+  ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -40,17 +40,18 @@ import {
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
   IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
-  ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField
+  ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField, TypeNode,
+  NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
-  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode
+  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
-  TypeUndefined, TypeNull
+  TypeUndefined, TypeNull, TypeUnknown, TypeVoid, TypeFunc, TypeClass, Types
 } from '../types/types';
 import {
   DescFunc, DescUndefined, DescVoid, DescNull, RuntimeDescriptor
@@ -63,7 +64,8 @@ import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
-import { SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol } from '../checker/symbols';
+import { SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol, ClassSymbol } from '../checker/symbols';
+import { NameResolver } from '../checker/name-resolver';
 import { StdlibCallRecognition, StdlibCatalogEntry } from './stdlib-function-catalog';
 import { ExternalModuleKind, ResolvedImport } from './ir/module-tail';
 import { LoweringContextHash } from './ir/lowering-context-hash';
@@ -442,6 +444,19 @@ export class GroupFacts {
   }
 }
 
+export class ClassLayoutPlan {
+  readonly layout: ClassLayout;
+  readonly declaration: ClassDeclaration;
+  readonly descriptors: Map<string, RuntimeDescriptor>;
+
+  constructor(layout: ClassLayout, declaration: ClassDeclaration,
+              descriptors: Map<string, RuntimeDescriptor>) {
+    this.layout = layout;
+    this.declaration = declaration;
+    this.descriptors = descriptors;
+  }
+}
+
 export class ModuleLowerer {
   private readonly module: ModuleId;
   private readonly sourceId: string;
@@ -499,6 +514,10 @@ export class ModuleLowerer {
     new Map<BindingCoreIncarnation, FunctionContext>();
   private readonly moduleFunctionContexts: Map<string, FunctionContext> =
     new Map<string, FunctionContext>();
+  private readonly classLayoutPlans: Map<ClassId, ClassLayoutPlan> =
+    new Map<ClassId, ClassLayoutPlan>();
+  private readonly hoistedClassDeclarations: Set<ClassDeclaration> =
+    new Set<ClassDeclaration>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1697,7 +1716,10 @@ export class ModuleLowerer {
       return this.lowerTableRead(this.lowerOperand(access.obj, null), access.field,
         access.span, this.checkedType(access), slot);
     }
-    throw new Error('class/module member access not ported yet (E9/E10 arms)');
+    if (objectType instanceof TypeClass) {
+      return this.lowerFieldRead(access, objectType as TypeClass, slot);
+    }
+    throw new Error('module member access not ported yet (E10 arm)');
   }
 
   private ensureReturnBoundary(context: FunctionContext, value: ValueId, span: Span,
@@ -2807,6 +2829,7 @@ export class ModuleLowerer {
     if (this.assignedNameScopes.length === 0) {
       this.pushAssignedNameScope(statements);
     }
+    this.hoistModuleLevelClassLayouts(statements);
     for (let i = 0; i < statements.length; i++) {
       let statement = statements[i];
       if (statement instanceof ExportDeclaration
@@ -2939,6 +2962,37 @@ export class ModuleLowerer {
       }
       if (statement instanceof FunctionDeclaration) {
         this.lowerBindingFunctionDecl(statement as FunctionDeclaration, moduleLevel);
+        continue;
+      }
+      if (statement instanceof ClassDeclaration) {
+        this.lowerClassDeclaration(statement as ClassDeclaration, false);
+        continue;
+      }
+      if (statement instanceof ExportDeclaration) {
+        const declared = (statement as ExportDeclaration).declaration;
+        if (declared instanceof FunctionDeclaration) {
+          this.lowerBindingFunctionDecl(declared as FunctionDeclaration, moduleLevel);
+        } else if (declared instanceof ClassDeclaration) {
+          this.lowerClassDeclaration(declared as ClassDeclaration, true);
+        }
+        continue;
+      }
+      if (statement instanceof ImportDeclaration) {
+        const importFact = this.importByAlias((statement as ImportDeclaration).alias);
+        if (importFact === null) {
+          throw new Error("import '" + (statement as ImportDeclaration).alias
+            + "' without a resolved import fact (a missing checker fact is a producer defect)");
+        }
+        const aliasCell = this.importAliasCells.get((statement as ImportDeclaration).alias);
+        if (aliasCell === undefined) {
+          throw new Error("import '" + (statement as ImportDeclaration).alias
+            + "' without a hoisted alias cell (a missing hoist fact is a producer defect)");
+        }
+        this.emitNullOp(SemanticOpKind.MODULE_IMPORT,
+          new ModuleImportPayload(importFact.modulePath, importFact.resolvedModuleId,
+            ModuleLowerer.moduleImportKindOf(importFact), [aliasCell]),
+          (statement as ImportDeclaration).span, FailurePolicyId.NO_DEAL_FAILURE,
+          SourceOriginKind.USER, this.currentParent());
         continue;
       }
       if (statement instanceof ReturnStatement) {
@@ -3085,5 +3139,196 @@ export class ModuleLowerer {
 
   bodyTableOf(): StructuredBodyTable {
     return new StructuredBodyTable(this.blockOps, this.opBlocks);
+  }
+
+  private classIdOf(declaration: ClassDeclaration): ClassId {
+    const scope = this.currentCheckerScope();
+    const symbol = scope === null ? null : scope.resolve(declaration.name);
+    if (!(symbol instanceof ClassSymbol)) {
+      throw new Error("class declaration '" + declaration.name
+        + "' has no checked ClassSymbol (a missing checker fact is a producer defect)");
+    }
+    return new ClassId(DescriptorService.semanticModulePath(symbol.identity), symbol.symbolName);
+  }
+
+  private classDescriptorOf(name: string): RuntimeDescriptor {
+    const scope = this.currentCheckerScope();
+    const symbol = scope === null ? null : scope.resolve(name);
+    if (!(symbol instanceof ClassSymbol)) {
+      throw new Error("class declaration '" + name
+        + "' has no checked ClassSymbol (a missing checker fact is a producer defect)");
+    }
+    return DescriptorService.describe(Types.classType(symbol.symbolName, symbol.identity,
+      Types.providerModuleOf(symbol.modulePath)));
+  }
+
+  private fieldTypeOf(node: TypeNode): DealType {
+    if (node instanceof NamedType) {
+      return this.resolveNamedFieldType(node as NamedType);
+    }
+    if (node instanceof QualifiedType) {
+      return this.resolveQualifiedFieldType(node as QualifiedType);
+    }
+    if (node instanceof ArrayTypeNode) {
+      return Types.array(this.fieldTypeOf((node as ArrayTypeNode).elementType));
+    }
+    if (node instanceof NullableType) {
+      const nullable = node as NullableType;
+      return Types.withNullish(this.fieldTypeOf(nullable.innerType), nullable.undefinedMember, true);
+    }
+    if (node instanceof FunctionTypeNode) {
+      const fn = node as FunctionTypeNode;
+      const paramTypes: DealType[] = [];
+      for (let i = 0; i < fn.params.length; i++) {
+        paramTypes.push(this.fieldTypeOf(fn.params[i].type));
+      }
+      return new TypeFunc(paramTypes, this.fieldTypeOf(fn.returnType), fn.isAsync);
+    }
+    throw new Error('unexpected type annotation node shape');
+  }
+
+  private resolveNamedFieldType(named: NamedType): DealType {
+    const name = named.name;
+    if (name === 'null') {
+      return TypeNull.INSTANCE;
+    }
+    if (name === 'boolean') {
+      return TypeBoolean.INSTANCE;
+    }
+    if (name === 'number') {
+      return TypeNumber.INSTANCE;
+    }
+    if (name === 'string') {
+      return TypeString.INSTANCE;
+    }
+    if (name === 'Record<string, unknown>') {
+      return TypeTable.INSTANCE;
+    }
+    if (name === 'undefined') {
+      return TypeUndefined.INSTANCE;
+    }
+    if (name === 'unknown') {
+      return TypeUnknown.INSTANCE;
+    }
+    if (name === 'void') {
+      return TypeVoid.INSTANCE;
+    }
+    if (name === 'Error') {
+      return Types.classType('Error', NameResolver.intrinsicErrorIdentity(), null);
+    }
+    const symbol = this.resolveScopeName(name);
+    if (symbol instanceof ClassSymbol) {
+      return Types.classType(symbol.symbolName, symbol.identity,
+        Types.providerModuleOf(symbol.modulePath));
+    }
+    throw new Error("class-field type annotation names unknown type '" + name + "'");
+  }
+
+  private resolveQualifiedFieldType(qualified: QualifiedType): DealType {
+    const symbol = this.resolveScopeName(qualified.typeName);
+    if (symbol instanceof ClassSymbol) {
+      return Types.classType(symbol.symbolName, symbol.identity,
+        Types.providerModuleOf(symbol.modulePath));
+    }
+    throw new Error("qualified class-field type annotation names unknown type '"
+      + qualified.moduleName + '.' + qualified.typeName + "'");
+  }
+
+  private resolveScopeName(name: string): Object | null {
+    const scope = this.currentCheckerScope();
+    return scope === null ? null : scope.resolve(name);
+  }
+
+  private hoistModuleLevelClassLayouts(statements: StatementNode[]): void {
+    for (let i = 0; i < statements.length; i++) {
+      let statement = statements[i];
+      if (statement instanceof ExportDeclaration) {
+        statement = (statement as ExportDeclaration).declaration;
+      }
+      if (!(statement instanceof ClassDeclaration)) {
+        continue;
+      }
+      const declaration = statement as ClassDeclaration;
+      const classId = this.classIdOf(declaration);
+      if (this.classLayoutPlans.has(classId)) {
+        throw new Error("duplicate class declaration '" + declaration.name
+          + "' (a fact defect)");
+      }
+      const plan = this.computeClassLayout(classId, declaration);
+      this.classLayoutPlans.set(classId, plan);
+      this.classLayouts.set(classId, plan.layout);
+    }
+  }
+
+  private computeClassLayout(classId: ClassId, declaration: ClassDeclaration): ClassLayoutPlan {
+    const fields: ClassFieldLayout[] = [];
+    const descriptors = new Map<string, RuntimeDescriptor>();
+    for (let i = 0; i < declaration.fields.length; i++) {
+      const field = declaration.fields[i];
+      const fieldType = this.fieldTypeOf(field.type);
+      const descriptor = DescriptorService.describe(fieldType);
+      fields.push(new ClassFieldLayout(field.name, descriptor, !field.optional,
+        ConstructionProvider.LOCAL));
+      descriptors.set(field.name, descriptor);
+    }
+    return new ClassLayoutPlan(new ClassLayout(classId, fields), declaration, descriptors);
+  }
+
+  private lowerClassDeclaration(declaration: ClassDeclaration, exported: boolean): void {
+    if (this.hoistedClassDeclarations.has(declaration)) {
+      return;
+    }
+    const classId = this.classIdOf(declaration);
+    let plan = this.classLayoutPlans.get(classId);
+    if (plan === undefined) {
+      plan = this.computeClassLayout(classId, declaration);
+      this.classLayoutPlans.set(classId, plan);
+      this.classLayouts.set(classId, plan.layout);
+    }
+    if (!exported) {
+      return;
+    }
+    const callerOpRef = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(declaration.span),
+      SourceOriginKind.SYNTHETIC, anchor, null);
+    this.emitTarget().push(this.buildOpWith(opId, SemanticOpKind.CLASS_FACTORY,
+      new ClassFactoryPayload(classId, callerOpRef),
+      result, this.classDescriptorOf(declaration.name), [], [],
+      FailurePolicyId.CLASS_CONSTRUCTION, origin));
+    this.factoryRegistry.set(opId.id, opId);
+  }
+
+  private lowerFieldRead(access: MemberAccessExpr, classType: TypeClass,
+                         slot: ValueId | null): ValueId {
+    const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
+      classType.name);
+    const classDescriptor = DescriptorService.describe(classType);
+    const resultDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(access));
+    const receiver = this.lowerOperand(access.obj, null);
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const receiverBoundary = this.buildNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.UNTYPED_CLASS_INPUT, classDescriptor, receiver,
+        new RuntimeValidation('runtime-validation')),
+      access.span, ModuleLowerer.descriptorKindPolicy(classDescriptor),
+      SourceOriginKind.SYNTHETIC, opId);
+    const fieldBoundary = this.buildNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.OPTIONAL_FIELD_READ, resultDescriptor, result,
+        new RuntimeValidation('runtime-validation')),
+      access.span, ModuleLowerer.descriptorKindPolicy(resultDescriptor),
+      SourceOriginKind.SYNTHETIC, opId);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(access.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.FIELD_READ,
+      new FieldReadPayload(receiver, classId, access.field),
+      result, resultDescriptor, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.emit(receiverBoundary);
+    this.emit(fieldBoundary);
+    this.registerDynamicMaterialization(result, opId, resultDescriptor);
+    return result;
   }
 }
