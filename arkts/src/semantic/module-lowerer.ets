@@ -24,7 +24,8 @@ import { SemanticOp, OperationContractSnapshot, InternalResultType } from './ir/
 import {
   KindPayload, BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload,
   StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload,
-  StringConcatPayload
+  StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
+  ContinuePayload, DiscardPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -33,12 +34,14 @@ import { FailurePolicyId, BoundaryKind } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
   UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
-  NumberLiteral, StringLiteral
+  NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
+  TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
+  ForOfStatement, DeleteStatement
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
-  ClosedSelector, UnarySelector, BinarySelector, ControlSelector
+  ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString
@@ -1043,5 +1046,275 @@ export class ModuleLowerer {
     throw new Error('expression construct outside the ported walker window: '
       + (expr.constructor !== undefined && expr.constructor.name !== undefined
         ? expr.constructor.name : '?') + ' expression');
+  }
+
+  private emitNullOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                     policy: FailurePolicyId, originKind: SourceOriginKind,
+                     parent: OpId | null): OpId {
+    const op = this.buildNullOp(kind, payload, span, policy, originKind, parent);
+    this.emit(op);
+    return op.opId;
+  }
+
+  private buildNullOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                      policy: FailurePolicyId, originKind: SourceOriginKind,
+                      parent: OpId | null): SemanticOp {
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span), originKind,
+      anchor, parent);
+    return this.buildOpWith(opId, kind, payload, null, null, [], [], policy, origin);
+  }
+
+  private static descriptorKindPolicy(descriptor: RuntimeDescriptor): FailurePolicyId {
+    return descriptor instanceof DescFunc
+      ? FailurePolicyId.FUNCTION_SIGNATURE : FailurePolicyId.TYPE_DESCRIPTOR;
+  }
+
+  private emitNarrowedConditionCheck(expr: ExpressionNode, value: ValueId): ValueId {
+    if (!this.checks.narrowedReads.has(expr)) {
+      return value;
+    }
+    const descriptor = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(expr));
+    this.emit(this.buildNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.NARROWED_READ, descriptor, value,
+        new RuntimeValidation('runtime-validation')),
+      expr.span, ModuleLowerer.descriptorKindPolicy(descriptor),
+      SourceOriginKind.USER, this.currentParent()));
+    return value;
+  }
+
+  private walkScopedBody(body: Block): void {
+    this.checkerScopeNodes.push(body);
+    this.pushBindingFrame();
+    try {
+      this.lowerStatements(body.statements);
+    } finally {
+      this.popBindingFrame();
+      this.checkerScopeNodes.pop();
+    }
+  }
+
+  private static isLiteralTrue(expression: ExpressionNode): boolean {
+    return expression instanceof LiteralExpr
+      && (expression as LiteralExpr).value instanceof BooleanLiteral
+      && ((expression as LiteralExpr).value as BooleanLiteral).value;
+  }
+
+  private lowerIfStatement(statement: IfStatement): void {
+    const condition = this.emitNarrowedConditionCheck(statement.condition,
+      this.lowerExpressionCore(statement.condition, null));
+    const selectedBlock = this.allocateBlock();
+    const hasElse = statement.elseBranch !== null;
+    const alternateBlock = hasElse ? this.allocateBlock() : null;
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.BRANCH,
+      new BranchPayload(ControlSelector.IF, condition, selectedBlock, alternateBlock),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.pushBlockParent(opId);
+    this.pushBlock(selectedBlock);
+    try {
+      this.walkScopedBody(statement.thenBlock);
+    } finally {
+      this.popBlock();
+    }
+    if (hasElse && alternateBlock !== null) {
+      this.pushBlock(alternateBlock);
+      try {
+        if (statement.elseBranch instanceof ElseIfBranch) {
+          this.lowerIfStatement((statement.elseBranch as ElseIfBranch).value);
+        } else {
+          this.walkScopedBody((statement.elseBranch as ElseBlockBranch).value);
+        }
+      } finally {
+        this.popBlock();
+      }
+      this.markCompositeExit(this.blockStack[this.blockStack.length - 1],
+        selectedBlock, alternateBlock);
+    } else {
+      this.markStatementExit(this.blockStack[this.blockStack.length - 1], true,
+        this.exitOf(selectedBlock).transfers);
+    }
+    this.popBlockParent();
+  }
+
+  private lowerWhileStatement(statement: WhileStatement): void {
+    const initBlock = this.allocateBlock();
+    const bodyBlock = this.allocateBlock();
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const mark = this.emitTarget().length;
+    this.pushBlockParent(opId);
+    this.pushBlock(initBlock);
+    let condition: ValueId;
+    try {
+      condition = this.emitNarrowedConditionCheck(statement.condition,
+        this.lowerExpressionCore(statement.condition, null));
+    } finally {
+      this.popBlock();
+    }
+    this.pushBlock(bodyBlock);
+    this.pushLoopTarget(opId);
+    try {
+      this.walkScopedBody(statement.body);
+    } finally {
+      this.popLoopTarget();
+      this.popBlock();
+    }
+    if (ModuleLowerer.isLiteralTrue(statement.condition)
+        && this.exitStateOf(bodyBlock) === BlockExitState.RETURN_OR_THROW) {
+      this.markExit(this.blockStack[this.blockStack.length - 1],
+        BlockExitState.RETURN_OR_THROW);
+    }
+    this.popBlockParent();
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emitAt(mark, this.buildOpWith(opId, SemanticOpKind.LOOP,
+      new LoopPayload(ControlSelector.WHILE, initBlock, condition, bodyBlock, null),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private lowerTryCatch(statement: TryStatement): void {
+    const tryBlock = this.allocateBlock();
+    const catchBlock = this.allocateBlock();
+    const catchBinding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const mark = this.emitTarget().length;
+    this.pushBlockParent(opId);
+    this.pushBlock(tryBlock);
+    try {
+      this.walkScopedBody(statement.tryBlock);
+    } finally {
+      this.popBlock();
+    }
+    this.catchFrames.splice(0, 0, new CatchFrame(statement.catchVar, catchBinding,
+      this.bindingScopes.length));
+    const catchIncarnation = new BindingCoreIncarnation(0, catchBlock, BindingCellKind.DIRECT,
+      true, BindingProducer.FOR_EACH, false);
+    if (this.bindingCore) {
+      this.pushBindingFrame();
+      this.registerBinding(statement.catchVar, catchBinding, catchIncarnation);
+    }
+    this.pushBlock(catchBlock);
+    try {
+      this.emitNullOp(SemanticOpKind.BINDING_ALLOC,
+        new BindingAllocPayload(catchBinding, catchBlock, true,
+          this.cellKinds.cellKindOf(catchIncarnation), 0),
+        statement.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, this.currentParent());
+      this.walkScopedBody(statement.catchBlock);
+    } finally {
+      this.popBlock();
+      if (this.bindingCore) {
+        this.popBindingFrame();
+      }
+      this.catchFrames.splice(0, 1);
+    }
+    this.markCompositeExit(this.blockStack[this.blockStack.length - 1], tryBlock, catchBlock);
+    this.popBlockParent();
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emitAt(mark, this.buildOpWith(opId, SemanticOpKind.TRY_CATCH,
+      new TryCatchPayload(tryBlock, catchBinding, catchBlock),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private lowerThrow(statement: ThrowStatement): void {
+    const errorValue = this.lowerOperand(statement.expr, null);
+    this.emitNullOp(SemanticOpKind.THROW,
+      new ThrowPayload(errorValue), statement.span,
+      FailurePolicyId.THROW_TRANSFER, SourceOriginKind.USER, this.currentParent());
+    this.terminateBlock();
+  }
+
+  private lowerBreak(statement: BreakStatement): void {
+    const target = this.loopTargets[this.loopTargets.length - 1];
+    if (target === undefined) {
+      throw new Error('break without an enclosing loop target (producer defect)');
+    }
+    this.emitNullOp(SemanticOpKind.BREAK,
+      new BreakPayload(target), statement.span,
+      FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.USER, this.currentParent());
+    this.transferBlock();
+  }
+
+  private lowerContinue(statement: ContinueStatement): void {
+    const target = this.loopTargets[this.loopTargets.length - 1];
+    if (target === undefined) {
+      throw new Error('continue without an enclosing loop target (producer defect)');
+    }
+    this.emitNullOp(SemanticOpKind.CONTINUE,
+      new ContinuePayload(target), statement.span,
+      FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.USER, this.currentParent());
+    this.transferBlock();
+  }
+
+  private lowerDiscard(statement: ExpressionStatement): void {
+    const value = this.lowerExpressionCore(statement.expr, null);
+    this.emitNullOp(SemanticOpKind.DISCARD,
+      new DiscardPayload(value), statement.span,
+      FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC,
+      this.currentParent());
+  }
+
+  private markCompositeExit(block: BlockId, first: BlockId, second: BlockId): void {
+    const left = this.exitOf(first);
+    const right = this.exitOf(second);
+    this.markStatementExit(block,
+      left.canCompleteNormally || right.canCompleteNormally,
+      left.transfers || right.transfers);
+  }
+
+  private lowerStatements(statements: StatementNode[]): void {
+    for (let i = 0; i < statements.length; i++) {
+      const statement = statements[i];
+      if (statement instanceof ForOfStatement) {
+        throw new Error('for-of statement walker not ported yet (array/string arms)');
+      }
+      if (statement instanceof DeleteStatement) {
+        throw new Error('delete statement walker not ported yet (class core)');
+      }
+      if (statement instanceof Block) {
+        this.checkerScopeNodes.push(statement);
+        this.lowerStatements((statement as Block).statements);
+        this.checkerScopeNodes.pop();
+        continue;
+      }
+      if (statement instanceof IfStatement) {
+        this.lowerIfStatement(statement as IfStatement);
+        continue;
+      }
+      if (statement instanceof WhileStatement) {
+        this.lowerWhileStatement(statement as WhileStatement);
+        continue;
+      }
+      if (statement instanceof TryStatement) {
+        this.lowerTryCatch(statement as TryStatement);
+        continue;
+      }
+      if (statement instanceof ThrowStatement) {
+        this.lowerThrow(statement as ThrowStatement);
+        continue;
+      }
+      if (statement instanceof BreakStatement) {
+        this.lowerBreak(statement as BreakStatement);
+        continue;
+      }
+      if (statement instanceof ContinueStatement) {
+        this.lowerContinue(statement as ContinueStatement);
+        continue;
+      }
+      if (statement instanceof ExpressionStatement) {
+        this.lowerDiscard(statement as ExpressionStatement);
+        continue;
+      }
+      throw new Error('statement construct outside the ported walker window: '
+        + (statement.constructor !== undefined && statement.constructor.name !== undefined
+          ? statement.constructor.name : '?') + ' statement');
+    }
   }
 }
