@@ -230,9 +230,13 @@ export class ReturnAnalysis {
   }
 
   private static isLiteralTrue(expression: ExpressionNode): boolean {
-    return expression instanceof LiteralExpr
-      && expression.value instanceof BooleanLiteral
-      && expression.value.value;
+    if (expression instanceof LiteralExpr) {
+      const literal = expression as LiteralExpr;
+      if (literal.value instanceof BooleanLiteral) {
+        return (literal.value as BooleanLiteral).value;
+      }
+    }
+    return false;
   }
 
   private static containsBreak(stmt: StatementNode): boolean {

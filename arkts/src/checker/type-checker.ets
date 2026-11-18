@@ -86,7 +86,7 @@ export class TypeChecker {
   private currentReturnType: DealType | null = null;
   private currentReturnContext: ClassSymbol | null = null;
   private currentScope: SymbolTable;
-  private loopDepth: Int = 0;
+  private loopDepth: number = 0;
   private loopAssignments: Symbol[][] = [];
   private loopSavedNarrowing: NullNarrowing[] = [];
   private pendingScopes: PendingScope[] = [];
@@ -114,10 +114,13 @@ export class TypeChecker {
     checker.walkStatements(program.statements);
     checker.detectJsonableCycles();
     return new CheckResult(
-      new Map(checker.typeMap), checker.rootTable, new Map(scopeMap),
-      checker.diagnostics.slice(), new Map(checker.classDeclarationScopes),
-      new Map(checker.constructedDeclNodes), new Map(checker.exactClassDecls),
-      new Set(checker.narrowedReads), new Map(checker.instanceofTargets));
+      new Map<ExpressionNode, DealType>(checker.typeMap), checker.rootTable,
+      new Map<StatementNode, SymbolTable>(scopeMap),
+      checker.diagnostics.slice(), new Map<ClassDeclaration, SymbolTable>(checker.classDeclarationScopes),
+      new Map<ExpressionNode, ClassDeclaration>(checker.constructedDeclNodes),
+      new Map<ExpressionNode, ClassSymbol>(checker.exactClassDecls),
+      new Set<ExpressionNode>(checker.narrowedReads),
+      new Map<InstanceofExpr, TypeClass>(checker.instanceofTargets));
   }
 
   // =======================================================================
@@ -400,11 +403,11 @@ export class TypeChecker {
     this.recordExactClassDecl(expr, type, this.resolveProviderClassSymbol(element));
   }
 
-  private providerClassDeclsOf(paramTypes: DealType[] | null): ClassSymbol[] | null {
+  private providerClassDeclsOf(paramTypes: DealType[] | null): (ClassSymbol | null)[] | null {
     if (paramTypes === null) {
       return null;
     }
-    const decls: ClassSymbol[] = [];
+    const decls: (ClassSymbol | null)[] = [];
     for (let i = 0; i < paramTypes.length; i++) {
       const element = paramTypes[i] === null ? null : TypeChecker.innermostElementType(paramTypes[i]);
       decls.push(element instanceof TypeClass ? this.resolveProviderClassSymbol(element) : null);
@@ -486,13 +489,13 @@ export class TypeChecker {
     if (this.jsonableClassDeps.isEmpty()) {
       return;
     }
-    const color: StructMap<CanonicalClassIdentity, Int> =
-      new StructMap<CanonicalClassIdentity, Int>((a, b) => a.equals(b));
+    const color: StructMap<CanonicalClassIdentity, number> =
+      new StructMap<CanonicalClassIdentity, number>((a, b) => a.equals(b));
     const parent: StructMap<CanonicalClassIdentity, CanonicalClassIdentity> =
       new StructMap<CanonicalClassIdentity, CanonicalClassIdentity>((a, b) => a.equals(b));
     const keys = this.jsonableClassDeps.keySet();
     for (let i = 0; i < keys.length; i++) {
-      color.put(keys[i], 0 as Int);
+      color.put(keys[i], 0 as number);
     }
     for (let i = 0; i < keys.length; i++) {
       if (color.get(keys[i]) === 0) {
@@ -502,11 +505,11 @@ export class TypeChecker {
   }
 
   private dfsDetectCycle(node: CanonicalClassIdentity,
-                         color: StructMap<CanonicalClassIdentity, Int>,
+                         color: StructMap<CanonicalClassIdentity, number>,
                          parent: StructMap<CanonicalClassIdentity, CanonicalClassIdentity>): void {
-    color.put(node, 1 as Int);
+    color.put(node, 1 as number);
     const deps = this.jsonableClassDeps.get(node);
-    const depList = deps === undefined ? [] : deps;
+    const depList: CanonicalClassIdentity[] = deps === undefined ? [] : deps;
     for (let i = 0; i < depList.length; i++) {
       const neighbor = depList[i];
       const neighborColor = color.get(neighbor);
@@ -544,7 +547,7 @@ export class TypeChecker {
         this.dfsDetectCycle(neighbor, color, parent);
       }
     }
-    color.put(node, 2 as Int);
+    color.put(node, 2 as number);
   }
 
   // =======================================================================
@@ -573,8 +576,10 @@ export class TypeChecker {
       }
     }
     const exprType = this.checkContextualReadPosition(vd.initializer);
+    let voidInitError = false;
     if (exprType instanceof TypeVoid) {
       this.error(DiagnosticCode.E3001, 'Void results cannot initialize bindings', vd.initializer.span);
+      voidInitError = true;
     }
     this.expectedType = savedExpected;
     this.contextualClassDecl = savedContextualClass;
@@ -607,7 +612,7 @@ export class TypeChecker {
           }
         }
       }
-      if (targetType !== null) {
+      if (targetType !== null && !voidInitError) {
         this.checkAssignment(targetType, exprType, vd.initializer.span);
         const targetSym = this.currentScope.resolveLocal(vd.name);
         const targetDecl = targetSym instanceof VariableSymbol ? targetSym.declaredClass : null;
@@ -722,13 +727,14 @@ export class TypeChecker {
   private checkReturnStatement(rs: ReturnStatement): void {
     const retExpr = rs.expr;
     if (retExpr !== null) {
-      if (this.currentReturnType === null) {
+      const returnType = this.currentReturnType;
+      if (returnType === null) {
         this.checkExpression(retExpr);
         return;
       }
       const savedExpected = this.expectedType;
       const savedContextual = this.contextualClassDecl;
-      this.expectedType = this.currentReturnType;
+      this.expectedType = returnType;
       if (this.currentReturnContext !== null && this.contextualClassDecl === null) {
         this.contextualClassDecl = this.currentReturnContext;
       }
@@ -740,10 +746,10 @@ export class TypeChecker {
         return;
       }
 
-      if (this.currentReturnType instanceof TypeVoid || !this.isAssignable(this.currentReturnType, exprType)) {
-        if (!this.reportClassProviderCrossing(this.currentReturnType, exprType, retExpr.span)) {
+      if (returnType instanceof TypeVoid || !this.isAssignable(returnType, exprType)) {
+        if (!this.reportClassProviderCrossing(returnType, exprType, retExpr.span)) {
           this.error(DiagnosticCode.E5003,
-            'Return type mismatch: expected ' + TypeChecker.typeName(this.currentReturnType)
+            'Return type mismatch: expected ' + TypeChecker.typeName(returnType)
             + ', got ' + TypeChecker.typeName(exprType), retExpr.span);
         }
       }
@@ -842,7 +848,8 @@ export class TypeChecker {
     const assigned = this.loopAssignments.pop();
     this.loopDepth--;
     this.loopSavedNarrowing.pop();
-    this.closeLoopAssignments(assigned === undefined ? [] : assigned, savedNarrowing);
+    const assignedList: Symbol[] = assigned === undefined ? [] : assigned;
+    this.closeLoopAssignments(assignedList, savedNarrowing);
     this.narrowing = savedNarrowing;
   }
 
@@ -902,7 +909,8 @@ export class TypeChecker {
     const assigned = this.loopAssignments.pop();
     this.loopDepth--;
     this.loopSavedNarrowing.pop();
-    this.closeLoopAssignments(assigned === undefined ? [] : assigned, savedNarrowing);
+    const assignedList: Symbol[] = assigned === undefined ? [] : assigned;
+    this.closeLoopAssignments(assignedList, savedNarrowing);
     this.narrowing = savedNarrowing;
   }
 
@@ -975,8 +983,9 @@ export class TypeChecker {
   private checkDeleteStatement(ds: DeleteStatement): void {
     const savedMode = this.assignmentTargetMode;
     this.assignmentTargetMode = true;
-    const targetType = this.checkExpression(ds.target);
-    if (ds.target instanceof IndexExpr && this.typeOf((ds.target as IndexExpr).array) instanceof TypeArray) {
+    const target = ds.target;
+    const targetType = this.checkExpression(target);
+    if (target instanceof IndexExpr && this.typeOf(target.array) instanceof TypeArray) {
       this.error(DiagnosticCode.E3017, 'Array elements cannot be deleted', ds.span);
     }
     this.assignmentTargetMode = savedMode;
@@ -985,22 +994,22 @@ export class TypeChecker {
       return;
     }
 
-    if (ds.target instanceof MemberAccessExpr) {
-      const objType = this.typeOf(ds.target.obj);
-      if (objType instanceof TypeArray && ds.target.field === 'length') {
-        this.error(DiagnosticCode.E3017, 'Array length is read-only', ds.target.span);
+    if (target instanceof MemberAccessExpr) {
+      const objType = this.typeOf(target.obj);
+      if (objType instanceof TypeArray && target.field === 'length') {
+        this.error(DiagnosticCode.E3017, 'Array length is read-only', target.span);
         return;
       }
       if (objType instanceof TypeClass) {
-        let sym = this.exactReceiverClassSymbol(ds.target.obj, objType);
+        let sym = this.exactReceiverClassSymbol(target.obj, objType);
         if (sym === null) {
           sym = this.resolveClassSymbol(objType);
         }
         if (sym !== null) {
-          const field = findField(sym.fields, ds.target.field);
+          const field = findField(sym.fields, target.field);
           if (field !== null && !field.optional) {
             this.error(DiagnosticCode.E4004,
-              "Cannot delete required field '" + ds.target.field + "'", ds.span);
+              "Cannot delete required field '" + target.field + "'", ds.span);
           }
         }
       }
@@ -1109,25 +1118,25 @@ export class TypeChecker {
   // Await expression
   // =======================================================================
 
-  private checkAwaitExpression(await: AwaitExpression): DealType {
+  private checkAwaitExpression(awaitExpr: AwaitExpression): DealType {
     if (!this.insideAsyncFunction) {
-      this.error(DiagnosticCode.E3012, "'await' is only allowed inside an async function", await.span);
+      this.error(DiagnosticCode.E3012, "'await' is only allowed inside an async function", awaitExpr.span);
     }
 
     const savedDirectAwaitCallee = this.directAwaitCallee;
-    if (await.callee instanceof CallExpr) {
-      this.directAwaitCallee = await.callee;
+    if (awaitExpr.callee instanceof CallExpr) {
+      this.directAwaitCallee = awaitExpr.callee as CallExpr;
     }
 
-    const resultType = this.checkExpression(await.callee);
+    const resultType = this.checkExpression(awaitExpr.callee);
     this.directAwaitCallee = savedDirectAwaitCallee;
 
-    if (!(await.callee instanceof CallExpr)) {
+    if (!(awaitExpr.callee instanceof CallExpr)) {
       this.invalidateAllNarrowing();
       return TypeErrorType.INSTANCE;
     }
 
-    const call = await.callee as CallExpr;
+    const call = awaitExpr.callee as CallExpr;
     const calleeFuncType = this.typeOf(call.callee);
 
     if (calleeFuncType instanceof TypeFunc && calleeFuncType.isAsync) {
@@ -1331,14 +1340,16 @@ export class TypeChecker {
   // =======================================================================
 
   private checkCall(call: CallExpr): DealType {
-    if (call.callee instanceof IdentifierExpr && this.currentScope.resolve(call.callee.name) === null) {
-      this.error(DiagnosticCode.E2001, "Undeclared identifier '" + call.callee.name + "'", call.callee.span);
+    const calleeExpr = call.callee;
+    if (calleeExpr instanceof IdentifierExpr
+        && this.currentScope.resolve(calleeExpr.name) === null) {
+      this.error(DiagnosticCode.E2001, "Undeclared identifier '" + calleeExpr.name + "'", calleeExpr.span);
       for (let i = 0; i < call.args.length; i++) {
         this.checkExpression(call.args[i]);
       }
       return TypeErrorType.INSTANCE;
     }
-    const calleeType = this.checkExpression(call.callee);
+    const calleeType = this.checkExpression(calleeExpr);
     if (calleeType === TypeErrorType.INSTANCE) {
       for (let i = 0; i < call.args.length; i++) {
         this.checkExpression(call.args[i]);
@@ -1347,7 +1358,7 @@ export class TypeChecker {
     }
 
     const paramTypesForContext = this.getParamTypesForContext(call);
-    let paramClassDeclsForContext = this.getParamClassDeclsForContext(call);
+    let paramClassDeclsForContext: (ClassSymbol | null)[] | null = this.getParamClassDeclsForContext(call);
     if (paramClassDeclsForContext === null && paramTypesForContext !== null) {
       paramClassDeclsForContext = this.providerClassDeclsOf(paramTypesForContext);
     }
@@ -1370,8 +1381,8 @@ export class TypeChecker {
       this.contextualClassDecl = savedContextual;
     }
 
-    if (call.callee instanceof IdentifierExpr) {
-      const sym = this.resolveVisibleBinding(call.callee.name);
+    if (calleeExpr instanceof IdentifierExpr) {
+      const sym = this.resolveVisibleBinding(calleeExpr.name);
       if (sym instanceof IntrinsicSymbol && sym.resolver !== null) {
         // The intrinsic resolver path is a retained fallback; production
         // intrinsics resolve through the stdlib module surface.
@@ -1388,20 +1399,26 @@ export class TypeChecker {
       return this.checkFunctionCall(call, calleeType, argTypes);
     }
 
-    this.error(DiagnosticCode.E3008, TypeChecker.typeName(calleeType) + ' is not callable', call.callee.span);
+    this.error(DiagnosticCode.E3008, TypeChecker.typeName(calleeType) + ' is not callable', calleeExpr.span);
     return TypeErrorType.INSTANCE;
   }
 
-  private getParamClassDeclsForContext(call: CallExpr): ClassSymbol[] | null {
+  private getParamClassDeclsForContext(call: CallExpr): (ClassSymbol | null)[] | null {
     const callee = this.calleeDeclarationOf(call);
-    if (callee === null || callee.paramTypeNodes === null) {
+    if (callee === null) {
       return null;
     }
-    const decls: ClassSymbol[] = [];
-    for (let i = 0; i < callee.paramTypeNodes.length; i++) {
-      const paramNode = callee.paramTypeNodes[i];
+    const paramNodes = callee.paramTypeNodes;
+    if (paramNodes === null) {
+      return null;
+    }
+    const declaringPath = callee.declaringModulePath;
+    const decls: (ClassSymbol | null)[] = [];
+    for (let i = 0; i < paramNodes.length; i++) {
+      const paramNode = paramNodes[i];
       decls.push(paramNode === null ? null
-        : this.nameResolver.resolveTypeNodeClassSymbolInModule(paramNode, callee.declaringModulePath === null ? '' : callee.declaringModulePath));
+        : this.nameResolver.resolveTypeNodeClassSymbolInModule(paramNode,
+          declaringPath === null ? '' : declaringPath));
     }
     return decls;
   }
@@ -1412,31 +1429,36 @@ export class TypeChecker {
       const sym = this.currentScope.resolve(callee.name);
       return sym instanceof FunctionSymbol ? sym : null;
     }
-    if (callee instanceof MemberAccessExpr && callee.obj instanceof IdentifierExpr) {
-      const sym = this.currentScope.resolve(callee.obj.name);
-      if (sym instanceof ModuleSymbol) {
-        const fs = sym.functionSymbols.get(callee.field);
-        return fs === undefined ? null : fs;
+    if (callee instanceof MemberAccessExpr) {
+      const obj = callee.obj;
+      if (obj instanceof IdentifierExpr) {
+        const sym = this.currentScope.resolve(obj.name);
+        if (sym instanceof ModuleSymbol) {
+          const fs = sym.functionSymbols.get(callee.field);
+          return fs === undefined ? null : fs;
+        }
       }
     }
     return null;
   }
 
   private getParamTypesForContext(call: CallExpr): DealType[] | null {
-    if (call.callee instanceof IdentifierExpr) {
-      const sym = this.currentScope.resolve(call.callee.name);
+    const calleeExpr = call.callee;
+    if (calleeExpr instanceof IdentifierExpr) {
+      const sym = this.currentScope.resolve(calleeExpr.name);
       if (sym instanceof FunctionSymbol) {
         return sym.funcType.paramTypes.slice();
       }
       if (sym instanceof IntrinsicSymbol) {
-        if (sym.type instanceof TypeFunc) {
-          return sym.type.paramTypes.slice();
+        const symType = sym.type;
+        if (symType instanceof TypeFunc) {
+          return symType.paramTypes.slice();
         }
       }
     }
-    let calleeType = this.typeMap.get(call.callee);
+    let calleeType = this.typeMap.get(calleeExpr);
     if (calleeType === undefined) {
-      calleeType = this.checkExpression(call.callee);
+      calleeType = this.checkExpression(calleeExpr);
     }
     if (calleeType instanceof TypeFunc) {
       return calleeType.paramTypes.slice();
@@ -1478,16 +1500,17 @@ export class TypeChecker {
   // =======================================================================
 
   private checkMemberAccess(mae: MemberAccessExpr): DealType {
-    if (mae.obj instanceof IdentifierExpr
-        && this.resolveVisibleBinding(mae.obj.name) instanceof ModuleSymbol) {
-      const ms = this.resolveVisibleBinding(mae.obj.name) as ModuleSymbol;
+    const obj = mae.obj;
+    if (obj instanceof IdentifierExpr
+        && this.resolveVisibleBinding(obj.name) instanceof ModuleSymbol) {
+      const ms = this.resolveVisibleBinding(obj.name) as ModuleSymbol;
       const exportType = ms.exports.get(mae.field);
       if (ms.classSymbols.has(mae.field)) {
         this.error(DiagnosticCode.E3001, 'Class metadata is not a data value', mae.span);
         return TypeErrorType.INSTANCE;
       }
       if (exportType !== undefined) {
-        this.typeMap.set(mae.obj, TypeTable.INSTANCE);
+        this.typeMap.set(obj, TypeTable.INSTANCE);
         return exportType;
       }
       const available: string[] = [];
@@ -1495,10 +1518,10 @@ export class TypeChecker {
         available.push(key);
       });
       this.error(DiagnosticCode.E2004, "Export '" + mae.field + "' not found in module '"
-        + mae.obj.name + "'. Available: " + available.join(', '), mae.span);
+        + obj.name + "'. Available: " + available.join(', '), mae.span);
       return TypeErrorType.INSTANCE;
     }
-    const objType = this.checkExpression(mae.obj);
+    const objType = this.checkExpression(obj);
     if (objType === TypeErrorType.INSTANCE) {
       return TypeErrorType.INSTANCE;
     }
@@ -1509,8 +1532,8 @@ export class TypeChecker {
       return TypeNumber.INSTANCE;
     }
 
-    if (mae.obj instanceof IdentifierExpr) {
-      const sym = this.currentScope.resolve(mae.obj.name);
+    if (obj instanceof IdentifierExpr) {
+      const sym = this.currentScope.resolve(obj.name);
       if (sym instanceof ModuleSymbol) {
         const exportType = sym.exports.get(field);
         if (exportType !== undefined) {
@@ -1521,13 +1544,13 @@ export class TypeChecker {
           available.push(key);
         });
         this.error(DiagnosticCode.E2004, "Export '" + field + "' not found in module '"
-          + mae.obj.name + "'. Available: " + available.join(', '), mae.span);
+          + obj.name + "'. Available: " + available.join(', '), mae.span);
         return TypeErrorType.INSTANCE;
       }
     }
 
     if (objType instanceof TypeClass) {
-      let sym = this.exactReceiverClassSymbol(mae.obj, objType);
+      let sym = this.exactReceiverClassSymbol(obj, objType);
       if (sym === null) {
         sym = this.resolveClassSymbol(objType);
       }
@@ -1609,12 +1632,15 @@ export class TypeChecker {
   // =======================================================================
 
   private checkArrayLiteral(arr: ArrayLiteralExpr): DealType {
+    const expected = this.expectedType;
     let elementContext: DealType | null = null;
-    if (this.expectedType instanceof TypeArray) {
-      elementContext = this.expectedType.element;
-    } else if (this.expectedType instanceof TypeNullable
-        && this.expectedType.inner instanceof TypeArray) {
-      elementContext = this.expectedType.inner.element;
+    if (expected instanceof TypeArray) {
+      elementContext = expected.element;
+    } else if (expected instanceof TypeNullable) {
+      const inner = expected.inner;
+      if (inner instanceof TypeArray) {
+        elementContext = inner.element;
+      }
     }
 
     const elements = arr.elements;
@@ -1685,16 +1711,19 @@ export class TypeChecker {
       }
       propertyNames.add(property.name);
     }
-    if (this.expectedType instanceof TypeClass) {
-      return this.checkClassConstruction(obj, this.expectedType);
+    const expected = this.expectedType;
+    if (expected instanceof TypeClass) {
+      return this.checkClassConstruction(obj, expected);
     }
-    if (this.expectedType instanceof TypeNullable
-        && this.expectedType.inner instanceof TypeClass) {
-      const constructed = this.checkClassConstruction(obj, this.expectedType.inner);
-      if (constructed === TypeErrorType.INSTANCE) {
+    if (expected instanceof TypeNullable) {
+      const inner = expected.inner;
+      if (inner instanceof TypeClass) {
+        const constructed = this.checkClassConstruction(obj, inner);
+        if (constructed === TypeErrorType.INSTANCE) {
+          return constructed;
+        }
         return constructed;
       }
-      return constructed;
     }
     const savedExpected = this.expectedType;
     this.expectedType = null;
@@ -1943,42 +1972,46 @@ export class TypeChecker {
   // =======================================================================
 
   private checkAssignmentExpr(assign: AssignmentExpr): DealType {
+    const target = assign.target;
     const savedMode = this.assignmentTargetMode;
     this.assignmentTargetMode = true;
-    const targetType = this.checkExpression(assign.target);
+    const targetType = this.checkExpression(target);
     this.assignmentTargetMode = savedMode;
 
     let declaredTarget = targetType;
-    if (assign.target instanceof IdentifierExpr) {
-      const declared = this.declaredTypeOf(assign.target.name);
+    if (target instanceof IdentifierExpr) {
+      const declared = this.declaredTypeOf(target.name);
       if (declared !== null && declared !== TypeErrorType.INSTANCE) {
         declaredTarget = declared;
-        this.typeMap.set(assign.target, declared);
+        this.typeMap.set(target, declared);
       }
     }
 
     let readOnlyTarget = false;
-    if (assign.target instanceof IdentifierExpr
-        && !(this.resolveVisibleBinding(assign.target.name) instanceof VariableSymbol)) {
-      this.error(DiagnosticCode.E3017, 'Assignment requires a variable binding', assign.target.span);
+    if (target instanceof IdentifierExpr
+        && !(this.resolveVisibleBinding(target.name) instanceof VariableSymbol)) {
+      this.error(DiagnosticCode.E3017, 'Assignment requires a variable binding', target.span);
       readOnlyTarget = true;
     }
     let receiver: ExpressionNode | null = null;
-    if (assign.target instanceof MemberAccessExpr) {
-      receiver = assign.target.obj;
-    } else if (assign.target instanceof IndexExpr) {
-      receiver = assign.target.array;
+    if (target instanceof MemberAccessExpr) {
+      receiver = target.obj;
+    } else if (target instanceof IndexExpr) {
+      receiver = target.array;
     }
     if (receiver instanceof IdentifierExpr
         && this.resolveVisibleBinding(receiver.name) instanceof ModuleSymbol) {
-      this.error(DiagnosticCode.E3017, 'Imported exports are read-only', assign.target.span);
+      this.error(DiagnosticCode.E3017, 'Imported exports are read-only', target.span);
       readOnlyTarget = true;
     }
-    if (assign.target instanceof MemberAccessExpr
-        && assign.target.field === 'length'
-        && this.typeOf(assign.target.obj) instanceof TypeArray) {
-      this.error(DiagnosticCode.E3017, 'Array length is read-only', assign.target.span);
-      readOnlyTarget = true;
+    if (target instanceof MemberAccessExpr) {
+      const targetField = target.field;
+      const targetObj = target.obj;
+      if (targetField === 'length'
+          && this.typeOf(targetObj) instanceof TypeArray) {
+        this.error(DiagnosticCode.E3017, 'Array length is read-only', target.span);
+        readOnlyTarget = true;
+      }
     }
 
     const savedExpected = this.expectedType;
@@ -1988,8 +2021,8 @@ export class TypeChecker {
       this.expectedType = declaredTarget;
     }
     this.contextualClassDecl = null;
-    if (assign.target instanceof IdentifierExpr) {
-      const targetSym = this.resolveVisibleBinding(assign.target.name);
+    if (target instanceof IdentifierExpr) {
+      const targetSym = this.resolveVisibleBinding(target.name);
       if (targetSym instanceof VariableSymbol) {
         this.contextualClassDecl = targetSym.declaredClass !== null
           ? targetSym.declaredClass
@@ -2005,7 +2038,7 @@ export class TypeChecker {
     }
 
     const uncheckedTableFieldWrite = targetType instanceof TypeTable
-      && !(assign.target instanceof IdentifierExpr);
+      && !(target instanceof IdentifierExpr);
     if (!uncheckedTableFieldWrite) {
       if (!this.isAssignable(declaredTarget, valueType)) {
         if (!this.reportClassProviderCrossing(declaredTarget, valueType, assign.span)) {
@@ -2014,11 +2047,11 @@ export class TypeChecker {
       }
     }
 
-    this.checkClassProvenance(this.declaredClassOf(assign.target), declaredTarget,
+    this.checkClassProvenance(this.declaredClassOf(target), declaredTarget,
       this.declaredClassOf(assign.value), valueType, assign.span);
 
-    if (assign.target instanceof IdentifierExpr) {
-      this.recordAssignment(assign.target.name);
+    if (target instanceof IdentifierExpr) {
+      this.recordAssignment(target.name);
     }
 
     if (readOnlyTarget) {
@@ -2183,10 +2216,11 @@ export class TypeChecker {
     let sym = scope.resolve(name);
     for (let i = 0; i < this.pendingScopes.length; i++) {
       const ps = this.pendingScopes[i];
-      if (sym !== null && ps.scope !== undefined
+      const pendingScope = ps.scope;
+      if (sym !== null && pendingScope !== undefined
           && ps.remaining.has(name)
-          && ps.scope.resolveLocal(name) === sym) {
-        const parent = ps.scope.parent();
+          && pendingScope.resolveLocal(name) === sym) {
+        const parent = pendingScope.parent();
         sym = parent !== null ? parent.resolve(name) : null;
       }
     }

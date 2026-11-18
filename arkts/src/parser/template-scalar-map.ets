@@ -6,16 +6,16 @@ import { ScalarSourceCursor } from '../source/scalar-cursor';
 import { Token } from '../lexer/token';
 
 export class TemplateScalarMap {
-  private baseLine: Int;
-  private baseCol: Int;
-  private templateTokenStartScalarOffset: Int;
-  private expressionStartRawScalarIndex: Int;
-  private expressionEndRawScalarIndex: Int;
-  private rawLine: Int[];
-  private rawColumn: Int[];
+  private baseLine: number;
+  private baseCol: number;
+  private templateTokenStartScalarOffset: number;
+  private expressionStartRawScalarIndex: number;
+  private expressionEndRawScalarIndex: number;
+  private rawLine: number[];
+  private rawColumn: number[];
 
-  constructor(raw: string, baseLine: Int, baseCol: Int, templateTokenStartScalarOffset: Int,
-              expressionStartRawScalarIndex: Int, expressionEndRawScalarIndex: Int) {
+  constructor(raw: string, baseLine: number, baseCol: number, templateTokenStartScalarOffset: number,
+              expressionStartRawScalarIndex: number, expressionEndRawScalarIndex: number) {
     this.baseLine = baseLine;
     this.baseCol = baseCol;
     this.templateTokenStartScalarOffset = templateTokenStartScalarOffset;
@@ -28,7 +28,7 @@ export class TemplateScalarMap {
     this.rawLine = [];
     this.rawColumn = [];
     const cursor = new ScalarSourceCursor(content);
-    for (let i: Int = 0; i <= total; i++) {
+    for (let i: number = 0; i <= total; i++) {
       this.rawLine.push(baseLine + cursor.line() - 1);
       this.rawColumn.push(cursor.line() === 1 ? baseCol + cursor.column() : cursor.column());
       if (i < total) {
@@ -37,7 +37,7 @@ export class TemplateScalarMap {
     }
   }
 
-  sourceLine(): Int {
+  sourceLine(): number {
     return this.baseLine;
   }
 
@@ -45,65 +45,65 @@ export class TemplateScalarMap {
     return this.templateTokenStartScalarOffset >= 0;
   }
 
-  expressionStartRawScalarIndexValue(): Int {
+  expressionStartRawScalarIndexValue(): number {
     return this.expressionStartRawScalarIndex;
   }
 
-  decodedScalarCount(): Int {
+  decodedScalarCount(): number {
     return this.expressionEndRawScalarIndex - this.expressionStartRawScalarIndex;
   }
 
-  decodedToRawStart(decodedIndex: Int): Int {
+  decodedToRawStart(decodedIndex: number): number {
     const count = this.decodedScalarCount();
-    let d = decodedIndex < 0 ? 0 as Int : decodedIndex;
+    let d = decodedIndex < 0 ? 0 as number : decodedIndex;
     if (d > count) {
       d = count;
     }
     return this.expressionStartRawScalarIndex + d;
   }
 
-  decodedToRawEnd(decodedIndex: Int): Int {
-    const maxIndex = this.decodedScalarCount() - 1 > 0 ? this.decodedScalarCount() - 1 : 0 as Int;
-    let d = decodedIndex < 0 ? 0 as Int : decodedIndex;
+  decodedToRawEnd(decodedIndex: number): number {
+    const maxIndex = this.decodedScalarCount() - 1 > 0 ? this.decodedScalarCount() - 1 : 0 as number;
+    let d = decodedIndex < 0 ? 0 as number : decodedIndex;
     if (d > maxIndex) {
       d = maxIndex;
     }
     return this.expressionStartRawScalarIndex + d + 1;
   }
 
-  sourceOffsetAtRawScalar(rawScalarIndex: Int): Int {
+  sourceOffsetAtRawScalar(rawScalarIndex: number): number {
     if (!this.hasTemplateScalarOffsets()) {
       return Token.UNKNOWN_OFFSET;
     }
     return this.templateTokenStartScalarOffset + 1 + this.clampRaw(rawScalarIndex);
   }
 
-  sourceLineAtRawScalar(rawScalarIndex: Int): Int {
+  sourceLineAtRawScalar(rawScalarIndex: number): number {
     return this.rawLine[this.clampRaw(rawScalarIndex)];
   }
 
-  sourceColumnAtRawScalar(rawScalarIndex: Int): Int {
+  sourceColumnAtRawScalar(rawScalarIndex: number): number {
     return this.rawColumn[this.clampRaw(rawScalarIndex)];
   }
 
-  private clampRaw(rawScalarIndex: Int): Int {
+  private clampRaw(rawScalarIndex: number): number {
     const maxIndex = this.rawLine.length - 1;
-    let index = rawScalarIndex < 0 ? 0 as Int : rawScalarIndex;
+    let index = rawScalarIndex < 0 ? 0 as number : rawScalarIndex;
     if (index > maxIndex) {
-      index = maxIndex as Int;
+      index = maxIndex as number;
     }
     return index;
   }
 
-  static positionAt(raw: string, baseLine: Int, baseCol: Int, rawScalarIndex: Int): Int[] {
+  static positionAt(raw: string, baseLine: number, baseCol: number, rawScalarIndex: number): number[] {
     const content = raw === null ? '' : raw;
     const total = ScalarSourceCursor.scalarCount(content);
-    let index = rawScalarIndex < 0 ? 0 as Int : rawScalarIndex;
+    let index = rawScalarIndex < 0 ? 0 as number : rawScalarIndex;
     if (index > total) {
       index = total;
     }
     const cursor = new ScalarSourceCursor(content);
-    for (let i: Int = 0; i < index; i++) {
+    for (let i: number = 0; i < index; i++) {
       cursor.advance();
     }
     const line = baseLine + cursor.line() - 1;

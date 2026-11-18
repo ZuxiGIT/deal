@@ -22,18 +22,18 @@ export class DirectiveName {
 }
 
 export class CompilerDirective {
-  readonly eventIndex: Int;
+  readonly eventIndex: number;
   readonly name: DirectiveName | null;
   readonly rawArgument: string;
   readonly trimmedArgument: string;
   readonly sourceRange: DiagnosticRange;
   readonly nameRange: DiagnosticRange;
-  readonly precedingNonCommentTokenCount: Int;
-  readonly declarationAnchorTokenIndex: Int | null;
+  readonly precedingNonCommentTokenCount: number;
+  readonly declarationAnchorTokenIndex: number | null;
 
-  constructor(eventIndex: Int, name: DirectiveName | null, rawArgument: string,
+  constructor(eventIndex: number, name: DirectiveName | null, rawArgument: string,
               trimmedArgument: string, sourceRange: DiagnosticRange, nameRange: DiagnosticRange,
-              precedingNonCommentTokenCount: Int, declarationAnchorTokenIndex: Int | null) {
+              precedingNonCommentTokenCount: number, declarationAnchorTokenIndex: number | null) {
     if (eventIndex < 0) {
       throw new Error('eventIndex must be >= 0, got ' + eventIndex);
     }
@@ -65,7 +65,7 @@ export class CompilerDirective {
     this.declarationAnchorTokenIndex = declarationAnchorTokenIndex;
   }
 
-  withDeclarationAnchor(tokenIndex: Int): CompilerDirective {
+  withDeclarationAnchor(tokenIndex: number): CompilerDirective {
     return new CompilerDirective(this.eventIndex, this.name, this.rawArgument,
       this.trimmedArgument, this.sourceRange, this.nameRange,
       this.precedingNonCommentTokenCount, tokenIndex);

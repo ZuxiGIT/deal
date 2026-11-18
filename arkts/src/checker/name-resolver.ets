@@ -39,7 +39,7 @@ export class NameResolver {
   private scopeMap: Map<StatementNode, SymbolTable> = new Map<StatementNode, SymbolTable>();
   private classDeclarationNodes: Map<ClassSymbol, ClassDeclaration> =
     new Map<ClassSymbol, ClassDeclaration>();
-  private loopDepth: Int = 0;
+  private loopDepth: number = 0;
   private modulesInProgress: Set<string>;
 
   constructor(modulePath: string, moduleResolver: ModuleResolver,

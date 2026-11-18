@@ -256,6 +256,26 @@ export class Types {
     return Types.equals(actual, target);
   }
 
+  static crossesClassDeclarations(expected: DealType, actual: DealType): boolean {
+    const expectedClass = Types.nonNullClassOrNull(expected);
+    const actualClass = Types.nonNullClassOrNull(actual);
+    if (expectedClass === null || actualClass === null) {
+      return false;
+    }
+    return expectedClass.name === actualClass.name
+      && expectedClass.providerModule !== null
+      && actualClass.providerModule !== null
+      && expectedClass.providerModule !== actualClass.providerModule;
+  }
+
+  private static nonNullClassOrNull(type: DealType): TypeClass | null {
+    let current = type;
+    while (current instanceof TypeNullable) {
+      current = current.inner;
+    }
+    return current instanceof TypeClass ? current : null;
+  }
+
   static nullable(inner: DealType): TypeNullable {
     return Types.canonicalize(new TypeNullable(inner, true, false)) as TypeNullable;
   }

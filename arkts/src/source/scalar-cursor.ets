@@ -8,11 +8,11 @@
 // reset with a null mark is a no-op.
 
 export class ScalarPosition {
-  readonly line: Int;
-  readonly column: Int;
-  readonly scalarOffset: Int;
+  readonly line: number;
+  readonly column: number;
+  readonly scalarOffset: number;
 
-  constructor(line: Int, column: Int, scalarOffset: Int) {
+  constructor(line: number, column: number, scalarOffset: number) {
     if (line < 1) {
       throw new Error('line must be >= 1, got ' + line);
     }
@@ -29,15 +29,15 @@ export class ScalarPosition {
 }
 
 export class SourceScalarRange {
-  readonly startLine: Int;
-  readonly startColumn: Int;
-  readonly endLine: Int;
-  readonly endColumn: Int;
-  readonly startScalarOffset: Int;
-  readonly endScalarOffset: Int;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+  readonly startScalarOffset: number;
+  readonly endScalarOffset: number;
 
-  constructor(startLine: Int, startColumn: Int, endLine: Int, endColumn: Int,
-              startScalarOffset: Int, endScalarOffset: Int) {
+  constructor(startLine: number, startColumn: number, endLine: number, endColumn: number,
+              startScalarOffset: number, endScalarOffset: number) {
     this.startLine = startLine;
     this.startColumn = startColumn;
     this.endLine = endLine;
@@ -52,12 +52,12 @@ export class SourceScalarRange {
 }
 
 export class ScalarCursorMark {
-  readonly line: Int;
-  readonly column: Int;
-  readonly scalarOffset: Int;
-  readonly index: Int;
+  readonly line: number;
+  readonly column: number;
+  readonly scalarOffset: number;
+  readonly index: number;
 
-  constructor(line: Int, column: Int, scalarOffset: Int, index: Int) {
+  constructor(line: number, column: number, scalarOffset: number, index: number) {
     this.line = line;
     this.column = column;
     this.scalarOffset = scalarOffset;
@@ -67,10 +67,10 @@ export class ScalarCursorMark {
 
 export class ScalarSourceCursor {
   private source: string;
-  private srcIndex: Int = 0;
-  private srcLine: Int = 1;
-  private srcColumn: Int = 1;
-  private srcScalarOffset: Int = 0;
+  private srcIndex: number = 0;
+  private srcLine: number = 1;
+  private srcColumn: number = 1;
+  private srcScalarOffset: number = 0;
 
   constructor(source: string) {
     this.source = source === null ? '' : source;
@@ -80,19 +80,19 @@ export class ScalarSourceCursor {
     return new ScalarPosition(this.srcLine, this.srcColumn, this.srcScalarOffset);
   }
 
-  line(): Int {
+  line(): number {
     return this.srcLine;
   }
 
-  column(): Int {
+  column(): number {
     return this.srcColumn;
   }
 
-  scalarOffset(): Int {
+  scalarOffset(): number {
     return this.srcScalarOffset;
   }
 
-  index(): Int {
+  index(): number {
     return this.srcIndex;
   }
 
@@ -100,7 +100,7 @@ export class ScalarSourceCursor {
     return this.srcIndex >= this.source.length;
   }
 
-  peekScalar(): Int {
+  peekScalar(): number {
     if (this.atEnd()) {
       return -1;
     }
@@ -114,9 +114,9 @@ export class ScalarSourceCursor {
     return c;
   }
 
-  advance(): Int {
+  advance(): number {
     if (this.atEnd()) {
-      return -1 as Int;
+      return -1 as number;
     }
     const scalar = this.peekScalar();
     if (scalar === 0x0A) {
@@ -132,7 +132,7 @@ export class ScalarSourceCursor {
     } else {
       this.srcColumn++;
     }
-    this.srcIndex = this.srcIndex + (scalar > 0xFFFF ? 2 as Int : 1 as Int);
+    this.srcIndex = this.srcIndex + (scalar > 0xFFFF ? 2 as number : 1 as number);
     this.srcScalarOffset++;
     return scalar;
   }
@@ -151,27 +151,27 @@ export class ScalarSourceCursor {
     this.srcIndex = mark.index;
   }
 
-  static scalarCount(s: string): Int {
+  static scalarCount(s: string): number {
     if (s === null) {
       return 0;
     }
-    return ScalarSourceCursor.scalarCountRange(s, 0 as Int, s.length);
+    return ScalarSourceCursor.scalarCountRange(s, 0 as number, s.length);
   }
 
-  static scalarCountRange(s: string, from: Int, to: Int): Int {
+  static scalarCountRange(s: string, from: number, to: number): number {
     if (s === null) {
       return 0;
     }
     const len = s.length;
-    let f = from < 0 ? 0 as Int : from;
+    let f = from < 0 ? 0 as number : from;
     if (f > len) {
       f = len;
     }
-    let t = to < 0 ? 0 as Int : to;
+    let t = to < 0 ? 0 as number : to;
     if (t > len) {
       t = len;
     }
-    let count: Int = 0;
+    let count: number = 0;
     let i = f;
     while (i < t) {
       const c = s.charCodeAt(i);

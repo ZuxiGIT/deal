@@ -6,7 +6,7 @@
 // caller passes argv in explicitly; nothing here touches Node globals.
 
 import { CompileOptions, emptyCompileOptions } from './options';
-import { compile, lexDump, parseDump } from './compiler';
+import { compile, lexDump, parseDump, checkDump } from './compiler';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -65,6 +65,12 @@ export function runCommand(argv: string[]): string {
     }
     return parseDump(argv[2], argv[1]);
   }
+  if (argv[0] === 'check') {
+    if (argv.length < 3) {
+      throw new Error('usage: check <file> <source>');
+    }
+    return checkDump(argv[2], argv[1]);
+  }
   throw new Error('deal: unsupported command ' + argv[0]);
 }
 
@@ -74,7 +80,7 @@ export function compileMain(argv: string[]): number {
     console.error('       lex <file> <source>');
     return 1;
   }
-  if (argv[0] === 'lex' || argv[0] === 'parse') {
+  if (argv[0] === 'lex' || argv[0] === 'parse' || argv[0] === 'check') {
     try {
       console.log(runCommand(argv));
       return 0;
@@ -104,10 +110,6 @@ export function compileMain(argv: string[]): number {
 
 // Ark runtime CLI entrypoint: the ark VM passes the command-line arguments
 // after '--' as a FixedArray<string>.
-export function main(argv: FixedArray<string>): void {
-  const args: string[] = [];
-  for (let i = 0; i < argv.length; i++) {
-    args.push(argv[i]);
-  }
-  compileMain(args);
+export function main(argv: string[]): void {
+  compileMain(argv);
 }

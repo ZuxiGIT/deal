@@ -5,18 +5,18 @@
 import { DiagnosticRange, RangeOrigin } from '../diagnostics/range';
 
 export class Span {
-  static readonly UNKNOWN_OFFSET: Int = -1 as Int;
+  static readonly UNKNOWN_OFFSET: number = -1 as number;
 
   readonly file: string;
-  readonly startLine: Int;
-  readonly startColumn: Int;
-  readonly endLine: Int;
-  readonly endColumn: Int;
-  readonly startScalarOffset: Int;
-  readonly endScalarOffset: Int;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+  readonly startScalarOffset: number;
+  readonly endScalarOffset: number;
 
-  constructor(file: string, startLine: Int, startColumn: Int, endLine: Int,
-              endColumn: Int, startScalarOffset: Int, endScalarOffset: Int) {
+  constructor(file: string, startLine: number, startColumn: number, endLine: number,
+              endColumn: number, startScalarOffset: number, endScalarOffset: number) {
     if (file === null) {
       throw new Error('file must not be null');
     }
@@ -46,7 +46,7 @@ export class Span {
   }
 
   static synthetic(file: string): Span {
-    return new Span(file, 1 as Int, 1 as Int, 1 as Int, 1 as Int,
+    return new Span(file, 1 as number, 1 as number, 1 as number, 1 as number,
       Span.UNKNOWN_OFFSET, Span.UNKNOWN_OFFSET);
   }
 
@@ -62,7 +62,7 @@ export class Span {
         && this.startScalarOffset === this.endScalarOffset) {
       return new DiagnosticRange(this.file, this.startLine, this.startColumn,
         this.startLine, this.startColumn, this.startScalarOffset,
-        this.startScalarOffset, 0 as Int, RangeOrigin.SOURCE);
+        this.startScalarOffset, 0 as number, RangeOrigin.SOURCE);
     }
     return new DiagnosticRange(this.file, this.startLine, this.startColumn,
       this.endLine, this.endColumn + 1, this.startScalarOffset,

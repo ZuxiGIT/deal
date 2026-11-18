@@ -116,27 +116,27 @@ class FileDirectiveEvaluator {
 }
 
 export class Parser {
-  private static readonly PREC_NONE: Int = 0;
-  private static readonly PREC_OR: Int = 1;
-  private static readonly PREC_AND: Int = 2;
-  private static readonly PREC_EQUALITY: Int = 3;
-  private static readonly PREC_RELATIONAL: Int = 4;
-  private static readonly PREC_ADDITIVE: Int = 5;
-  private static readonly PREC_MULTIPLICATIVE: Int = 6;
+  private static readonly PREC_NONE: number = 0;
+  private static readonly PREC_OR: number = 1;
+  private static readonly PREC_AND: number = 2;
+  private static readonly PREC_EQUALITY: number = 3;
+  private static readonly PREC_RELATIONAL: number = 4;
+  private static readonly PREC_ADDITIVE: number = 5;
+  private static readonly PREC_MULTIPLICATIVE: number = 6;
 
   private tokens: Token[];
-  private originalTokenIndices: Int[] = [];
+  private originalTokenIndices: number[] = [];
   private file: string;
   private diagnostics: CompilerDiagnostic[] = [];
   private inputEofToken: Token | null;
-  private pos: Int = 0;
+  private pos: number = 0;
   private directiveEvents: CompilerDirective[] = [];
   private evaluator: FileDirectiveEvaluator;
   private claimedEvents: CompilerDirective[] = [];
 
   constructor(tokens: Token[], file: string, directiveEvents: CompilerDirective[]) {
     this.tokens = tokens.slice();
-    for (let i: Int = 0; i < tokens.length; i++) {
+    for (let i: number = 0; i < tokens.length; i++) {
       this.originalTokenIndices.push(i);
     }
     this.file = file;
@@ -149,7 +149,7 @@ export class Parser {
   }
 
   static findEofToken(tokens: Token[]): Token | null {
-    for (let i: Int = tokens.length - 1; i >= 0; i--) {
+    for (let i: number = tokens.length - 1; i >= 0; i--) {
       if (tokens[i].type === TokenType.EOF) {
         return tokens[i];
       }
@@ -179,7 +179,7 @@ export class Parser {
 
     let progSpan: Span;
     if (statements.length === 0) {
-      progSpan = new Span(this.file, 1 as Int, 1 as Int, 1 as Int, 1 as Int, 0 as Int, 0 as Int);
+      progSpan = new Span(this.file, 1 as number, 1 as number, 1 as number, 1 as number, 0 as number, 0 as number);
     } else {
       const first = statements[0];
       const last = statements[statements.length - 1];
@@ -198,7 +198,7 @@ export class Parser {
     return this.file !== null && this.file.endsWith('.d.deal');
   }
 
-  private claimAnchoredAt(tokenIndex: Int): CompilerDirective[] {
+  private claimAnchoredAt(tokenIndex: number): CompilerDirective[] {
     const type = this.peek().type;
     if (type !== TokenType.EXPORT && type !== TokenType.CLASS
         && type !== TokenType.FUNCTION && type !== TokenType.ASYNC) {
@@ -1151,7 +1151,7 @@ export class Parser {
     return left;
   }
 
-  private parseBinary(minPrec: Int): ExpressionNode | null {
+  private parseBinary(minPrec: number): ExpressionNode | null {
     const firstLeft = this.parseUnary();
     if (firstLeft === null) {
       return null;
@@ -1427,42 +1427,42 @@ export class Parser {
       lastContent[0], lastContent[1], token.startScalarOffset, endOffset);
   }
 
-  private splitTemplateLiteral(raw: string, baseLine: Int, baseCol: Int,
-                               templateTokenStartScalarOffset: Int,
-                               templatePrecedingCount: Int): ExpressionNode[] {
+  private splitTemplateLiteral(raw: string, baseLine: number, baseCol: number,
+                               templateTokenStartScalarOffset: number,
+                               templatePrecedingCount: number): ExpressionNode[] {
     const parts: ExpressionNode[] = [];
-    const scan = TemplateScanner.scan(raw, 0 as Int);
+    const scan = TemplateScanner.scan(raw, 0 as number);
 
-    let textStart: Int = 0;
+    let textStart: number = 0;
     for (let i = 0; i < scan.segments.length; i++) {
       const seg = scan.segments[i];
       if (!seg.interpolation) {
         continue;
       }
-      let exprUtf16Start: Int = seg.start + 2;
+      let exprUtf16Start: number = seg.start + 2;
       if (exprUtf16Start > raw.length) {
         exprUtf16Start = raw.length;
       }
-      let exprUtf16End: Int = seg.end;
+      let exprUtf16End: number = seg.end;
       if (exprUtf16End > raw.length) {
         exprUtf16End = raw.length;
       }
       parts.push(this.textPart(raw, baseLine, baseCol,
         templateTokenStartScalarOffset, textStart, seg.start));
-      const exprStartRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as Int, exprUtf16Start);
-      const exprEndRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as Int, exprUtf16End);
+      const exprStartRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, exprUtf16Start);
+      const exprEndRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, exprUtf16End);
       if (seg.unterminated) {
         this.error(DiagnosticCode.E1042,
           "Unterminated '${' in template literal",
           this.rawPositionedToken(raw, baseLine, baseCol,
-            templateTokenStartScalarOffset, exprUtf16Start, 2 as Int));
+            templateTokenStartScalarOffset, exprUtf16Start, 2 as number));
       }
       const map = new TemplateScalarMap(raw, baseLine, baseCol,
         templateTokenStartScalarOffset, exprStartRaw, exprEndRaw);
       parts.push(this.parseEmbeddedExpression(
         raw.substring(exprUtf16Start, exprUtf16End), map, exprEndRaw,
         templatePrecedingCount));
-      let nextTextStart: Int = seg.end + 1;
+      let nextTextStart: number = seg.end + 1;
       if (nextTextStart > raw.length) {
         nextTextStart = raw.length;
       }
@@ -1473,12 +1473,12 @@ export class Parser {
     return parts;
   }
 
-  private textPart(raw: string, baseLine: Int, baseCol: Int,
-                   templateTokenStartScalarOffset: Int,
-                   utf16Start: Int, utf16End: Int): LiteralExpr {
+  private textPart(raw: string, baseLine: number, baseCol: number,
+                   templateTokenStartScalarOffset: number,
+                   utf16Start: number, utf16End: number): LiteralExpr {
     const value = raw.substring(utf16Start, utf16End);
-    const startRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as Int, utf16Start);
-    const endRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as Int, utf16End);
+    const startRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16Start);
+    const endRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16End);
     const startPosition = TemplateScalarMap.positionAt(raw, baseLine, baseCol, startRaw);
     const startOffset = templateTokenStartScalarOffset >= 0
       ? templateTokenStartScalarOffset + 1 + startRaw
@@ -1499,10 +1499,10 @@ export class Parser {
     return new LiteralExpr(sp, new StringLiteral(value));
   }
 
-  private rawPositionedToken(raw: string, baseLine: Int, baseCol: Int,
-                             templateTokenStartScalarOffset: Int,
-                             rawUtf16Pos: Int, runUtf16Length: Int): Token {
-    const rawScalarIndex = ScalarSourceCursor.scalarCountRange(raw, 0 as Int, rawUtf16Pos);
+  private rawPositionedToken(raw: string, baseLine: number, baseCol: number,
+                             templateTokenStartScalarOffset: number,
+                             rawUtf16Pos: number, runUtf16Length: number): Token {
+    const rawScalarIndex = ScalarSourceCursor.scalarCountRange(raw, 0 as number, rawUtf16Pos);
     const runScalars = ScalarSourceCursor.scalarCountRange(raw, rawUtf16Pos,
       rawUtf16Pos + runUtf16Length);
     const startOffset = templateTokenStartScalarOffset >= 0
@@ -1514,8 +1514,8 @@ export class Parser {
   }
 
   private parseEmbeddedExpression(source: string, map: TemplateScalarMap,
-                                  eofRawScalarIndex: Int,
-                                  templatePrecedingCount: Int): ExpressionNode {
+                                  eofRawScalarIndex: number,
+                                  templatePrecedingCount: number): ExpressionNode {
     // 1. Sub-lex the expression substring
     const subLexer = new Lexer(source, this.file);
     const subResult = subLexer.tokenize();
@@ -1573,8 +1573,8 @@ export class Parser {
     }
     adjusted.push(new Token(TokenType.EOF, '',
       map.sourceLineAtRawScalar(eofRawScalarIndex),
-      map.sourceColumnAtRawScalar(eofRawScalarIndex), 0 as Int,
-      map.sourceOffsetAtRawScalar(eofRawScalarIndex), 0 as Int));
+      map.sourceColumnAtRawScalar(eofRawScalarIndex), 0 as number,
+      map.sourceOffsetAtRawScalar(eofRawScalarIndex), 0 as number));
 
     // 4. Empty-expression detection.
     let hasExpressionTokens = false;
@@ -1590,8 +1590,8 @@ export class Parser {
         'Empty expression in template literal',
         new Token(TokenType.IDENTIFIER, '',
           map.sourceLineAtRawScalar(rawScalarIndex),
-          map.sourceColumnAtRawScalar(rawScalarIndex), 0 as Int,
-          map.sourceOffsetAtRawScalar(rawScalarIndex), 0 as Int));
+          map.sourceColumnAtRawScalar(rawScalarIndex), 0 as number,
+          map.sourceOffsetAtRawScalar(rawScalarIndex), 0 as number));
       return this.placeholderLiteral(map);
     }
 
@@ -1661,7 +1661,7 @@ export class Parser {
     const rawEnd = decodedEnd > decodedStart
       ? map.decodedToRawEnd(decodedEnd - 1)
       : rawStart;
-    const rawLength = rawEnd - rawStart > 0 ? rawEnd - rawStart : 0 as Int;
+    const rawLength = rawEnd - rawStart > 0 ? rawEnd - rawStart : 0 as number;
     return new Token(t.type, t.lexeme,
       map.sourceLineAtRawScalar(rawStart),
       map.sourceColumnAtRawScalar(rawStart), t.length,
@@ -1823,10 +1823,10 @@ export class Parser {
       const eofToken = this.inputEofToken;
       if (eofToken !== null) {
         return new Token(TokenType.EOF, '',
-          eofToken.line, eofToken.column, 0 as Int,
+          eofToken.line, eofToken.column, 0 as number,
           eofToken.startScalarOffset, eofToken.scalarLength);
       }
-      return new Token(TokenType.EOF, '', 1 as Int, 1 as Int, 0 as Int,
+      return new Token(TokenType.EOF, '', 1 as number, 1 as number, 0 as number,
         Token.UNKNOWN_OFFSET, Token.UNKNOWN_OFFSET);
     }
     return this.tokens[this.pos];
@@ -1848,7 +1848,7 @@ export class Parser {
     if (this.pos === 0) {
       return this.peek();
     }
-    let index: Int = this.pos;
+    let index: number = this.pos;
     if (index > this.tokens.length - 1) {
       index = this.tokens.length - 1;
     }
@@ -1875,11 +1875,11 @@ export class Parser {
   private expect(type: TokenType, code: DiagnosticCode, message: string): Token | null {
     if (type === TokenType.GT && this.peek().type === TokenType.GTE) {
       const t = this.peek();
-      this.tokens.splice(this.pos, 1, new Token(TokenType.GT, '>', t.line, t.column, 1 as Int,
-        t.startScalarOffset, 1 as Int));
+      this.tokens.splice(this.pos, 1, new Token(TokenType.GT, '>', t.line, t.column, 1 as number,
+        t.startScalarOffset, 1 as number));
       this.originalTokenIndices.splice(this.pos + 1, 0, this.originalTokenIndices[this.pos]);
-      this.tokens.splice(this.pos + 1, 0, new Token(TokenType.EQ_SIGN, '=', t.line, t.column + 1, 1 as Int,
-        t.startScalarOffset < 0 ? t.startScalarOffset : t.startScalarOffset + 1, 1 as Int));
+      this.tokens.splice(this.pos + 1, 0, new Token(TokenType.EQ_SIGN, '=', t.line, t.column + 1, 1 as number,
+        t.startScalarOffset < 0 ? t.startScalarOffset : t.startScalarOffset + 1, 1 as number));
     }
     if (this.peek().type === type
         || (type === TokenType.IDENTIFIER && Parser.isIdentifier(this.peek().type))) {
@@ -1933,9 +1933,9 @@ export class Parser {
   // Helper methods — spans
   // =======================================================================
 
-  private tokenEndColumn(token: Token): Int {
+  private tokenEndColumn(token: Token): number {
     const len = token.hasScalarOffsets() ? token.scalarLength : token.length;
-    const adjusted = len - 1 > 0 ? len - 1 : 0 as Int;
+    const adjusted = len - 1 > 0 ? len - 1 : 0 as number;
     return token.column + adjusted;
   }
 
@@ -1959,8 +1959,8 @@ export class Parser {
 
   private tokenSpanStartOfType(type: TypeNode): Token {
     const sp = type.span;
-    return new Token(TokenType.IDENTIFIER, '', sp.startLine, sp.startColumn, 1 as Int,
-      sp.startScalarOffset, 0 as Int);
+    return new Token(TokenType.IDENTIFIER, '', sp.startLine, sp.startColumn, 1 as number,
+      sp.startScalarOffset, 0 as number);
   }
 
   private combineTokenAndSpan(start: Token, end: Span): Span {
@@ -2052,7 +2052,7 @@ export class Parser {
   // Helper methods — precedence
   // =======================================================================
 
-  private getBinaryPrecedence(type: TokenType): Int {
+  private getBinaryPrecedence(type: TokenType): number {
     if (type === TokenType.OR) {
       return Parser.PREC_OR;
     }
@@ -2126,7 +2126,7 @@ export class Parser {
   // =======================================================================
 
   private emptyBlock(): Block {
-    return new Block(new Span(this.file, 1 as Int, 1 as Int, 1 as Int, 1 as Int,
+    return new Block(new Span(this.file, 1 as number, 1 as number, 1 as number, 1 as number,
       Span.UNKNOWN_OFFSET, Span.UNKNOWN_OFFSET), []);
   }
 

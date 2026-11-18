@@ -4,3 +4,6 @@ build/
 dist/
 *.deal-publish.lock
 scratch-review/
+arkts/out/
+arkts/test-harness/out/
+arkts/test-harness/entry/build/

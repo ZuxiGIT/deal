@@ -12,12 +12,12 @@ export abstract class Symbol {
 
 export class VariableSymbol extends Symbol {
   readonly symbolName: string;
-  readonly type: DealType;
+  readonly type: DealType | null;
   readonly isParameter: boolean;
   readonly declaredClass: ClassSymbol | null;
   readonly declaredType: TypeNode | null;
 
-  constructor(symbolName: string, type: DealType, isParameter: boolean,
+  constructor(symbolName: string, type: DealType | null, isParameter: boolean,
               declaredClass: ClassSymbol | null, declaredType: TypeNode | null) {
     super();
     this.symbolName = symbolName;

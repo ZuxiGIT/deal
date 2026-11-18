@@ -23,6 +23,7 @@ import { LexResult } from './lexer/lex-result';
 import { Lexer } from './lexer/lexer';
 import { Token } from './lexer/token';
 import { ParseResult, Parser } from './parser/parser';
+import { checkSource } from './checker/checker-driver';
 
 export function compile(options: CompileOptions): number {
   console.error('DEAL_ARKTS not implemented: the js-backend port has only the frontend phases yet (see arkts/MILESTONE.md)');
@@ -361,6 +362,21 @@ export function parseDump(source: string, file: string): string {
   const result: ParseResult = parser.parse();
   const lines: string[] = [];
   lines.push(dumpStmt(new Block(result.program.span, result.program.statements)));
+  for (let i = 0; i < result.diagnostics.length; i++) {
+    const d = dumpDiagnostic(result.diagnostics[i]);
+    for (let j = 0; j < d.length; j++) {
+      lines.push(d[j]);
+    }
+  }
+  return lines.join('\n');
+}
+
+// Deterministic checker dump: the diagnostics records of the full frontend
+// pipeline (lex → parse → resolve → check). The JVM CheckDumpMain emits the
+// identical shape.
+export function checkDump(source: string, file: string): string {
+  const result = checkSource(source, file);
+  const lines: string[] = [];
   for (let i = 0; i < result.diagnostics.length; i++) {
     const d = dumpDiagnostic(result.diagnostics[i]);
     for (let j = 0; j < d.length; j++) {

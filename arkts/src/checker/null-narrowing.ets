@@ -42,48 +42,59 @@ export class NullNarrowing {
 
   onIfCondition(cond: ExpressionNode, enterTrueBranch: boolean,
                 declaredTypeOf: DeclaredTypeResolver): void {
-    if (cond instanceof UnaryExpr && cond.op === UnaryOp.NOT) {
-      this.onIfCondition(cond.expr, !enterTrueBranch, declaredTypeOf);
-      return;
+    if (cond instanceof UnaryExpr) {
+      const unary = cond as UnaryExpr;
+      if (unary.op === UnaryOp.NOT) {
+        this.onIfCondition(unary.expr, !enterTrueBranch, declaredTypeOf);
+        return;
+      }
     }
-    if (cond instanceof BinaryExpr
-        && (cond.op === BinaryOp.EQ || cond.op === BinaryOp.NEQ)) {
-      const matching = (cond.op === BinaryOp.EQ) === enterTrueBranch;
-      let subject = cond.left;
-      let singleton = cond.right;
-      if (NullNarrowing.isNullish(singleton)) {
-        this.refineNullish(subject, singleton, matching, declaredTypeOf);
-        return;
-      }
-      if (NullNarrowing.isNullish(subject)) {
-        this.refineNullish(singleton, subject, matching, declaredTypeOf);
-        return;
-      }
-      if (singleton instanceof UnaryExpr && singleton.op === UnaryOp.TYPEOF) {
-        const swap = subject;
-        subject = singleton;
-        singleton = swap;
-      }
-      if (matching && subject instanceof UnaryExpr && subject.op === UnaryOp.TYPEOF
-          && subject.expr instanceof IdentifierExpr
-          && singleton instanceof LiteralExpr
-          && singleton.value instanceof StringLiteral
-          && this.currentType((subject.expr as IdentifierExpr).name, declaredTypeOf) instanceof TypeUnknown) {
-        const text = (singleton.value as StringLiteral).value;
-        let type: DealType | null = null;
-        if (text === 'undefined') {
-          type = TypeUndefined.INSTANCE;
-        } else if (text === 'boolean') {
-          type = TypeBoolean.INSTANCE;
-        } else if (text === 'number') {
-          type = TypeNumber.INSTANCE;
-        } else if (text === 'string') {
-          type = TypeString.INSTANCE;
+    if (cond instanceof BinaryExpr) {
+      const bin = cond as BinaryExpr;
+      if (bin.op === BinaryOp.EQ || bin.op === BinaryOp.NEQ) {
+        const matching = (bin.op === BinaryOp.EQ) === enterTrueBranch;
+        let subject = bin.left;
+        let singleton = bin.right;
+        if (NullNarrowing.isNullish(singleton)) {
+          this.refineNullish(subject, singleton, matching, declaredTypeOf);
+          return;
         }
-        if (type !== null) {
-          this.narrowed.set((subject.expr as IdentifierExpr).name, type);
+        if (NullNarrowing.isNullish(subject)) {
+          this.refineNullish(singleton, subject, matching, declaredTypeOf);
+          return;
         }
-        return;
+        if (singleton instanceof UnaryExpr && (singleton as UnaryExpr).op === UnaryOp.TYPEOF) {
+          const swap = subject;
+          subject = singleton;
+          singleton = swap;
+        }
+        if (matching && subject instanceof UnaryExpr) {
+          const subjUnary = subject as UnaryExpr;
+          if (subjUnary.op === UnaryOp.TYPEOF
+              && subjUnary.expr instanceof IdentifierExpr
+              && singleton instanceof LiteralExpr
+              && (singleton as LiteralExpr).value instanceof StringLiteral) {
+            const id = subjUnary.expr as IdentifierExpr;
+            const literal = (singleton as LiteralExpr).value as StringLiteral;
+            if (this.currentType(id.name, declaredTypeOf) instanceof TypeUnknown) {
+              const text = literal.value;
+              let type: DealType | null = null;
+              if (text === 'undefined') {
+                type = TypeUndefined.INSTANCE;
+              } else if (text === 'boolean') {
+                type = TypeBoolean.INSTANCE;
+              } else if (text === 'number') {
+                type = TypeNumber.INSTANCE;
+              } else if (text === 'string') {
+                type = TypeString.INSTANCE;
+              }
+              if (type !== null) {
+                this.narrowed.set(id.name, type);
+              }
+            }
+            return;
+          }
+        }
       }
     }
   }
@@ -98,8 +109,10 @@ export class NullNarrowing {
   }
 
   private static isNullish(expression: ExpressionNode): boolean {
-    return NullNarrowing.isNullLiteral(expression)
-      || (expression instanceof IdentifierExpr && expression.name === 'undefined');
+    if (NullNarrowing.isNullLiteral(expression)) {
+      return true;
+    }
+    return expression instanceof IdentifierExpr && (expression as IdentifierExpr).name === 'undefined';
   }
 
   private refineNullish(subject: ExpressionNode, singleton: ExpressionNode, matching: boolean,
@@ -107,18 +120,19 @@ export class NullNarrowing {
     if (!(subject instanceof IdentifierExpr)) {
       return;
     }
-    const undefined = singleton instanceof IdentifierExpr;
-    const current = this.currentType(subject.name, declaredTypeOf);
+    const id = subject as IdentifierExpr;
+    const isUndefinedSingleton = singleton instanceof IdentifierExpr;
+    const current = this.currentType(id.name, declaredTypeOf);
     if (matching) {
-      this.narrowed.set(subject.name, undefined ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
+      this.narrowed.set(id.name, isUndefinedSingleton ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
     } else if (current instanceof TypeNullable) {
-      if (undefined && current.inner instanceof TypeUndefined && current.admitsNull) {
-        this.narrowed.set(subject.name, TypeNull.INSTANCE);
+      if (isUndefinedSingleton && current.inner instanceof TypeUndefined && current.admitsNull) {
+        this.narrowed.set(id.name, TypeNull.INSTANCE);
         return;
       }
-      const nullFlag = current.admitsNull && undefined;
-      const undefinedFlag = current.admitsUndefined && !undefined;
-      this.narrowed.set(subject.name, !nullFlag && !undefinedFlag ? current.inner
+      const nullFlag = current.admitsNull && isUndefinedSingleton;
+      const undefinedFlag = current.admitsUndefined && !isUndefinedSingleton;
+      this.narrowed.set(id.name, !nullFlag && !undefinedFlag ? current.inner
         : new TypeNullable(current.inner, nullFlag, undefinedFlag));
     }
   }
