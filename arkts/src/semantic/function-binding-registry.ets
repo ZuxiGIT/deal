@@ -2,16 +2,18 @@
 // Keyed by the numeric allocation id (record equality in the JVM is id
 // equality).
 
-import { BlockId, FunctionId, ModuleId, OpId } from './ir/ids';
+import { BlockId, FunctionId, ModuleId, OpId, BindingId } from './ir/ids';
 import {
   CaptureMode, ExternalAsyncLink
 } from './ir/selectors';
 import { DescFunc, RuntimeDescriptor } from './ir/runtime-descriptor';
 import {
   FunctionExecutionBinding, LoweredBodyBinding, AdapterBinding,
-  DynamicFunctionValueBinding, AdaptSourceRef
+  DynamicFunctionValueBinding, HostFunctionBinding, AdaptSourceRef
 } from './ir/execution-binding';
 import { FunctionAllocationIdentity } from './ir/id-allocator';
+import { KindPayload } from './ir/kind-payload';
+import { ModuleId as ModuleIdType } from './ir/ids';
 
 export class FunctionBindingRegistry {
   private readonly registrations: Map<number, FunctionExecutionBinding> =
@@ -70,6 +72,26 @@ export class FunctionBindingRegistry {
       throw new Error('descriptor must not be null');
     }
     this.register(identity, new DynamicFunctionValueBinding(materializingOpId, descriptor));
+  }
+
+  registerHostOrExternalImport(identity: FunctionAllocationIdentity,
+                               producerPayload: KindPayload, hostModuleId: ModuleId,
+                               exportName: string, descriptor: DescFunc,
+                               importCell: BindingId | null): void {
+    if (identity === null) {
+      throw new Error('identity must not be null');
+    }
+    if (hostModuleId === null) {
+      throw new Error('hostModuleId must not be null');
+    }
+    if (exportName === null) {
+      throw new Error('exportName must not be null');
+    }
+    if (descriptor === null) {
+      throw new Error('descriptor must not be null');
+    }
+    this.register(identity,
+      new HostFunctionBinding(hostModuleId, exportName, descriptor, importCell));
   }
 
   private register(identity: FunctionAllocationIdentity,

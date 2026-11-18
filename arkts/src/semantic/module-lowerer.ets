@@ -6,7 +6,7 @@ import {
   BindingId, BlockId, FunctionId, ModuleId, OpId, ValueId
 } from './ir/ids';
 import {
-  BindingGeneration, BindingCellKind, SemanticCapability
+  BindingGeneration, BindingCellKind
 } from './ir/selectors';
 import { ClassLayout, FunctionExecutionBinding } from './ir/execution-binding';
 import {
@@ -14,8 +14,7 @@ import {
 } from './ir/lowered-module-unit';
 import {
   ClassBindingFacts, ExportPlan, ModuleInitPlan, StructuredBodyTable,
-  SemanticProfile, ExternalModuleKind, InitializationMode, ResolvedImport,
-  ExportInterface
+  SemanticProfile, InitializationMode, ExportInterface
 } from './ir/module-tail';
 import { ConstructKind } from './ir/construct-kind';
 import { SemanticOpKind } from './ir/semantic-op-kind';
@@ -26,7 +25,7 @@ import {
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
-  OptionalReadPayload, ReturnPayload
+  OptionalReadPayload, ReturnPayload, ExportReadPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -38,12 +37,13 @@ import {
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  IndexExpr, MemberAccessExpr, ReturnStatement
+  IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
-  ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation
+  ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
+  StdlibFunctionId, SemanticCapability
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
@@ -60,7 +60,9 @@ import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
-import { SymbolTable, VariableSymbol } from '../checker/symbols';
+import { SymbolTable, VariableSymbol, ModuleSymbol } from '../checker/symbols';
+import { StdlibCallRecognition, StdlibCatalogEntry } from './stdlib-function-catalog';
+import { ExternalModuleKind, ResolvedImport } from './ir/module-tail';
 
 export class BlockExitState {
   readonly name: string;
@@ -422,6 +424,8 @@ export class ModuleLowerer {
     new Map<BindingCoreIncarnation, ValueId>();
   private readonly callArgumentReads: Set<MemberAccessExpr> = new Set<MemberAccessExpr>();
   private readonly functionStack: FunctionContext[] = [];
+  private moduleImports: ResolvedImport[] = [];
+  private moduleExports: ExportInterface[] = [];
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1642,6 +1646,102 @@ export class ModuleLowerer {
     return BoundaryKind.FUNCTION_RETURN;
   }
 
+  private buildChildBoundary(kind: BoundaryKind, descriptor: RuntimeDescriptor,
+                             input: ValueId, span: Span, parent: OpId): SemanticOp {
+    const policy = ModuleLowerer.descriptorKindPolicy(descriptor);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, parent);
+    return this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(kind, descriptor, input,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], policy, origin);
+  }
+
+  private emitChildBoundary(kind: BoundaryKind, descriptor: RuntimeDescriptor,
+                            input: ValueId, span: Span, parent: OpId): void {
+    this.emit(this.buildChildBoundary(kind, descriptor, input, span, parent));
+  }
+
+  private lowerParameterArgument(call: CallExpr, index: number): ValueId {
+    return this.lowerExpressionCore(call.args[index], null);
+  }
+
+  private lowerCallSite(call: CallExpr, slot: ValueId | null): ValueId {
+    const stdlibEntry = StdlibCallRecognition.recognize(call.callee,
+      this.currentCheckerScope(), this.moduleImports);
+    if (stdlibEntry !== null) {
+      return this.lowerStdlibCall(call, slot, stdlibEntry);
+    }
+    throw new Error('user calls not ported yet (DIRECT/INDIRECT arms)');
+  }
+
+  private lowerStdlibCall(call: CallExpr, slot: ValueId | null,
+                          entry: StdlibCatalogEntry): ValueId {
+    const functionId = entry.function;
+    const field = entry.exportName;
+    const stdlibModule = new ModuleId(entry.modulePath);
+    const exportDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(
+      this.checkedType(call.callee)) as DescFunc;
+    const exportValue = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const exportAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const exportOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const exportOrigin = new SourceOrigin(this.sourceId,
+      this.toSourceSpan(call.callee.span), SourceOriginKind.USER, exportAnchor,
+      this.currentParent());
+    this.emit(this.buildOpWith(exportOpId, SemanticOpKind.EXPORT_READ,
+      new ExportReadPayload(stdlibModule, field, exportDescriptor, exportValue),
+      exportValue, exportDescriptor, [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, exportOrigin));
+    this.registry.registerHostOrExternalImport(
+      new FunctionAllocationIdentity(exportValue.id),
+      new ExportReadPayload(stdlibModule, field, exportDescriptor, exportValue),
+      stdlibModule, field, exportDescriptor, null);
+    const args: ValueId[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+    }
+    const parameterDescriptors = entry.parameterDescriptors;
+    if (args.length !== parameterDescriptors.length) {
+      throw new Error('stdlib call ' + functionId + ' (' + entry.modulePath + '.' + field
+        + ') with ' + args.length + ' arguments for ' + parameterDescriptors.length
+        + ' declared parameters');
+    }
+    const resultType = entry.returnDescriptor;
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.STDLIB_CALL,
+      new StdlibCallPayload(functionId, args, SemanticCapability.STDLIB_SEMANTICS),
+      result, resultType, args, parameterDescriptors,
+      ModuleLowerer.stdlibPolicy(functionId), origin));
+    for (let i = 0; i < args.length; i++) {
+      this.emitChildBoundary(BoundaryKind.STDLIB_PARAMETER, parameterDescriptors[i],
+        args[i], call.span, opId);
+    }
+    this.emitChildBoundary(BoundaryKind.STDLIB_RETURN, resultType, result, call.span, opId);
+    return result;
+  }
+
+  private static stdlibPolicy(functionId: StdlibFunctionId): FailurePolicyId {
+    if (functionId === StdlibFunctionId.CONSOLE_LOG || functionId === StdlibFunctionId.CONSOLE_ERROR) {
+      return FailurePolicyId.INFRASTRUCTURE_ONLY;
+    }
+    if (functionId === StdlibFunctionId.STRING_SUBSTRING) {
+      return FailurePolicyId.SUBSTRING_BOUNDS;
+    }
+    if (functionId === StdlibFunctionId.JSON_PARSE) {
+      return FailurePolicyId.JSON_PARSE_SYNTAX;
+    }
+    if (functionId === StdlibFunctionId.JSON_STRINGIFY) {
+      return FailurePolicyId.JSON_TO_ERROR;
+    }
+    return FailurePolicyId.NO_DEAL_FAILURE;
+  }
+
   private lowerReturn(statement: ReturnStatement): void {
     const context = this.functionStack[this.functionStack.length - 1];
     if (context === undefined) {
@@ -1675,6 +1775,14 @@ export class ModuleLowerer {
   private lowerStatements(statements: StatementNode[]): void {
     for (let i = 0; i < statements.length; i++) {
       const statement = statements[i];
+      if (statement instanceof VariableDeclaration) {
+        this.lowerBindingVarDecl(statement as VariableDeclaration);
+        continue;
+      }
+      if (statement instanceof ReturnStatement) {
+        this.lowerReturn(statement as ReturnStatement);
+        continue;
+      }
       if (statement instanceof ForOfStatement) {
         throw new Error('for-of statement walker not ported yet (array/string arms)');
       }
