@@ -25,7 +25,7 @@ import {
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
-  OptionalReadPayload, ReturnPayload, ExportReadPayload
+  OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -37,13 +37,13 @@ import {
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr
+  IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
-  StdlibFunctionId, SemanticCapability
+  StdlibFunctionId, SemanticCapability, AssignTargetKind
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
@@ -1126,6 +1126,22 @@ export class ModuleLowerer {
     if (expr instanceof TemplateLiteralExpr) {
       return this.lowerTemplate(expr, slot);
     }
+    if (expr instanceof CallExpr) {
+      return this.lowerCallSite(expr, slot);
+    }
+    if (expr instanceof IndexExpr) {
+      const objectType = this.checkedType((expr as IndexExpr).array);
+      if (objectType instanceof TypeTable) {
+        return this.lowerTableIndexRead(expr as IndexExpr, slot);
+      }
+      return this.lowerIndexRead(expr as IndexExpr, slot);
+    }
+    if (expr instanceof MemberAccessExpr) {
+      return this.lowerMemberAccess(expr as MemberAccessExpr, slot);
+    }
+    if (expr instanceof AssignmentExpr) {
+      return this.lowerAssignment(expr as AssignmentExpr, slot);
+    }
     throw new Error('expression construct outside the ported walker window: '
       + (expr.constructor !== undefined && expr.constructor.name !== undefined
         ? expr.constructor.name : '?') + ' expression');
@@ -1740,6 +1756,103 @@ export class ModuleLowerer {
       return FailurePolicyId.JSON_TO_ERROR;
     }
     return FailurePolicyId.NO_DEAL_FAILURE;
+  }
+
+  private chainChildOp(value: ValueId): OpId {
+    let opId = this.producerOpId(value);
+    const enclosing = this.blockStack[this.blockStack.length - 1];
+    for (let steps = 0; steps < this.opBlocks.size; steps++) {
+      const block = this.opBlocks.get(opId);
+      if (block === undefined || block === enclosing) {
+        return opId;
+      }
+      const owner = this.blockOwners.get(block);
+      if (owner === undefined) {
+        return opId;
+      }
+      opId = owner;
+    }
+    throw new Error('the chain child value ' + value
+      + ' has no enclosing structure op inside the emitting block (producer defect)');
+  }
+
+  private lowerVariableAssign(assignment: AssignmentExpr, target: IdentifierExpr,
+                              slot: ValueId | null): ValueId {
+    let frame: ForEachFrame | null = null;
+    for (let i = 0; i < this.frames.length; i++) {
+      if (this.frames[i].name === target.name) {
+        frame = this.frames[i];
+        break;
+      }
+    }
+    let binding: BindingId;
+    let generation: number;
+    if (frame !== null) {
+      binding = frame.binding;
+      generation = frame.generation;
+    } else {
+      const symbol = this.checks.symbolTable.resolve(target.name);
+      if (symbol instanceof VariableSymbol) {
+        let existing = this.variableBindings.get(symbol);
+        if (existing === undefined) {
+          existing = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+          this.variableBindings.set(symbol, existing);
+        }
+        binding = existing;
+        generation = 0;
+      } else {
+        throw new Error("assignment target '" + target.name
+          + "' is not a variable binding in this stage's window");
+      }
+    }
+    return this.emitVariableAssignChain(assignment, target, binding, generation, slot);
+  }
+
+  private emitVariableAssignChain(assignment: AssignmentExpr, target: IdentifierExpr,
+                                  binding: BindingId, generation: number,
+                                  slot: ValueId | null): ValueId {
+    const targetType = this.checkedType(target);
+    const targetDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(targetType);
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let value: ValueId;
+    let valueOp: OpId;
+    let boundaryOp: OpId;
+    let commitOp: OpId;
+    try {
+      value = this.lowerExpressionCore(assignment.value, slot);
+      valueOp = this.chainChildOp(value);
+      const boundaryPolicy = targetDescriptor instanceof DescFunc
+        ? FailurePolicyId.FUNCTION_SIGNATURE : FailurePolicyId.TYPE_DESCRIPTOR;
+      boundaryOp = this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.VARIABLE_ASSIGNMENT, targetDescriptor, value,
+          new RuntimeValidation('runtime-validation')),
+        target.span, boundaryPolicy, SourceOriginKind.SYNTHETIC, chainOpId);
+      commitOp = this.emitNullOp(SemanticOpKind.BINDING_STORE,
+        new BindingStorePayload(binding, generation, value),
+        target.span, FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.VARIABLE, [valueOp, boundaryOp, commitOp]),
+      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return value;
+  }
+
+  private lowerAssignment(assignment: AssignmentExpr, slot: ValueId | null): ValueId {
+    if (assignment === null) {
+      throw new Error('assignment must not be null');
+    }
+    const target = assignment.target;
+    if (target instanceof IdentifierExpr) {
+      return this.lowerVariableAssign(assignment, target as IdentifierExpr, slot);
+    }
+    throw new Error('assignment target chain outside the ported window (table/index/class arms)');
   }
 
   private lowerReturn(statement: ReturnStatement): void {
