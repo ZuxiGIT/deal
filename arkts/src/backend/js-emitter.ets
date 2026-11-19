@@ -1895,7 +1895,87 @@ export class JsEmitterSession {
   }
 
   private emitClassNew(op: SemanticOp): void {
-    throw new SharedEmissionFailure('CLASS_NEW machinery not ported yet');
+    const payload = op.payload as ClassNewPayload;
+    if (payload.constructionProvider.name === 'LOCAL') {
+      this.emitClassNewLocal(op, payload);
+      return;
+    }
+    if (payload.constructionProvider.name === 'BUILTIN_ERROR') {
+      this.emitBuiltinErrorConstruction(op, payload);
+      return;
+    }
+    throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+      + ' construction provider ' + payload.constructionProvider.name
+      + ' is not ported yet (SHARED_FACTORY/HOST_DECLARATION arms)');
+  }
+
+  private emitClassNewLocal(op: SemanticOp, payload: ClassNewPayload): void {
+    const layout = payload.layout;
+    const providedNames = new Set<string>();
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      providedNames.add(payload.providedFields[i].name);
+    }
+    const fieldValues = new Map<string, string>();
+    for (let i = 0; i < payload.fieldBoundaries.length; i++) {
+      const entry = payload.fieldBoundaries[i];
+      const boundary = this.opsById.get(entry.boundaryOpId);
+      if (boundary === undefined) {
+        throw new Error('the CLASS_NEW ' + op.opId + ' names the unknown boundary '
+          + entry.boundaryOpId);
+      }
+      const boundaryPayload = boundary.payload as BoundaryPayload;
+      const input = JsEmitterSession.slot(boundaryPayload.input);
+      this.emitBoundaryCheck(boundary, input, boundaryPayload.descriptor);
+      fieldValues.set(entry.field, input);
+    }
+    this.emitInstance(op, payload, layout, providedNames, fieldValues);
+  }
+
+  private emitInstance(op: SemanticOp, payload: ClassNewPayload, layout: ClassLayout,
+                       providedNames: Set<string>, fieldValues: Map<string, string>): void {
+    const target = this.slotOf(op);
+    this.emitLine(target + ' = {};');
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      const field = payload.providedFields[i];
+      const value = fieldValues.get(field.name);
+      if (value === undefined) {
+        throw new Error('the CLASS_NEW ' + op.opId + ' carries no boundary for the provided'
+          + ' field \'' + field.name + '\' (producer defect)');
+      }
+      this.emitLine('$rt.setProp(' + target + ', ' + JsEmitterSession.jsString(field.name)
+        + ', ' + value + ');');
+    }
+    for (let i = 0; i < layout.fields.length; i++) {
+      const field = layout.fields[i];
+      if (providedNames.has(field.name)) {
+        continue;
+      }
+      const value = fieldValues.get(field.name);
+      if (value !== undefined) {
+        this.emitLine('$rt.setProp(' + target + ', ' + JsEmitterSession.jsString(field.name)
+          + ', ' + value + ');');
+      } else if (!field.required) {
+        this.emitLine('$rt.setProp(' + target + ', ' + JsEmitterSession.jsString(field.name)
+          + ', $rt.MISSING);');
+      }
+    }
+    this.emitLine('$rt.setProp(' + target + ', "$kind", "class");');
+    this.emitLine('$rt.setProp(' + target + ', "$classname", '
+      + JsEmitterSession.jsString(payload.classId.text()) + ');');
+    let names = '';
+    for (let i = 0; i < layout.fields.length; i++) {
+      if (i > 0) {
+        names += ', ';
+      }
+      names += JsEmitterSession.jsString(layout.fields[i].name);
+    }
+    this.emitLine('$rt.registerClassFields(' + target + ', [' + names + ']);');
+    this.emitLine('$rt.registerInstancePlan(' + target + ', ' + this.boundaryPlanText(layout)
+      + ');');
+  }
+
+  private emitBuiltinErrorConstruction(op: SemanticOp, payload: ClassNewPayload): void {
+    throw new SharedEmissionFailure('builtin Error construction not ported yet');
   }
 
   private emitFieldRead(op: SemanticOp): void {

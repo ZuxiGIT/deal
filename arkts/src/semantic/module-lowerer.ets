@@ -31,7 +31,8 @@ import {
   AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
-  ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload
+  ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
+  FieldBoundary, ClassNewPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -1634,6 +1635,9 @@ export class ModuleLowerer {
 
   private lowerTableNew(literal: ObjectLiteralExpr, slot: ValueId | null): ValueId {
     const type = this.checkedType(literal);
+    if (type instanceof TypeClass) {
+      return this.lowerClassLiteral(literal, slot, type as TypeClass);
+    }
     if (!(type instanceof TypeTable)) {
       throw new Error('object literal of non-table checked type (producer defect)');
     }
@@ -1647,6 +1651,75 @@ export class ModuleLowerer {
       new TableNewPayload(entries), [], [],
       literal.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeTable.INSTANCE),
       FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private layoutOfClassText(classIdText: string): ClassLayout | null {
+    let found: ClassLayout | null = null;
+    this.classLayouts.forEach((layout: ClassLayout, classId: ClassId) => {
+      if (found === null && classId.text() === classIdText) {
+        found = layout;
+      }
+    });
+    return found;
+  }
+
+  private lowerClassLiteral(literal: ObjectLiteralExpr, slot: ValueId | null,
+                            classType: TypeClass): ValueId {
+    const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
+      classType.name);
+    const layout = this.layoutOfClassText(classId.text());
+    if (layout === null) {
+      throw new Error('class literal of ' + classId
+        + ' is attributed to this module\'s own declared class, but the unit carries'
+        + ' no lowered layout for it (a producer defect)');
+    }
+    const providedFields: ProvidedField[] = [];
+    const providedValues = new Map<string, ValueId>();
+    for (let i = 0; i < literal.properties.length; i++) {
+      const property = literal.properties[i];
+      const value = this.lowerExpressionCore(property.value, null);
+      providedFields.push(new ProvidedField(property.name, value));
+      providedValues.set(property.name, value);
+    }
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaries: FieldBoundary[] = [];
+    const children: SemanticOp[] = [];
+    for (let i = 0; i < layout.fields.length; i++) {
+      const field = layout.fields[i];
+      const provided = providedValues.get(field.name);
+      if (provided !== undefined) {
+        const child = this.buildFieldBoundary(BoundaryKind.CLASS_LITERAL_FIELD,
+          field.descriptor, provided, literal.span, opId);
+        boundaries.push(new FieldBoundary(field.name, BoundaryKind.CLASS_LITERAL_FIELD,
+          child.opId));
+        children.push(child);
+      } else if (field.required) {
+        throw new Error("omitted required-present field '" + field.name + "' of class "
+          + classId + ' (producer defect)');
+      }
+    }
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(literal.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.CLASS_NEW,
+      new ClassNewPayload(classId, layout, providedFields,
+        ConstructionProvider.LOCAL, null, boundaries),
+      result, ContainerPayloadDescriptors.resultDescriptorOf(classType), [], [],
+      FailurePolicyId.CLASS_CONSTRUCTION, origin));
+    for (let i = 0; i < children.length; i++) {
+      this.emit(children[i]);
+    }
+    return result;
+  }
+
+  private buildFieldBoundary(kind: BoundaryKind, descriptor: RuntimeDescriptor,
+                             input: ValueId, span: Span, classNewOpId: OpId): SemanticOp {
+    return this.buildNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(kind, descriptor, input,
+        new RuntimeValidation('runtime-validation')),
+      span, ModuleLowerer.descriptorKindPolicy(descriptor), SourceOriginKind.SYNTHETIC,
+      classNewOpId);
   }
 
   private lowerIndexRead(index: IndexExpr, slot: ValueId | null): ValueId {

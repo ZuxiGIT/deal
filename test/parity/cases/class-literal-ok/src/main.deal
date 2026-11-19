@@ -1,0 +1,21 @@
+// @spec: Parity — Class literal construction
+// @description: Class-typed object literals construct instances
+// @expected: compile-ok
+// @features: classes, literals
+
+export class Point {
+  x: number;
+  y: number;
+}
+
+export function origin(): Point {
+  return { x: 0, y: 0 };
+}
+
+export function sumOf(point: Point): number {
+  return point.x + point.y;
+}
+
+export function main(): null {
+  return null;
+}
