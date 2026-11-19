@@ -25,7 +25,8 @@ import {
   StdlibCallPayload, UnaryPayload, BinaryPayload, BindingLoadPayload, ConstPayload,
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
-  ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
+  ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, IndexWritePayload, TableEntry,
+  MemberReadPayload,
   MemberWritePayload, OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload,
   AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
@@ -35,7 +36,7 @@ import {
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
 import { ClassId } from './ir/ids';
-import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind } from './ir/ir-enums';
+import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind, IterationMode } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
   UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
@@ -2132,6 +2133,13 @@ export class ModuleLowerer {
       throw new Error('assignment target \'' + (target as MemberAccessExpr).field
         + '\' on a non-table receiver shape (no closed chain shape)');
     }
+    if (target instanceof IndexExpr) {
+      const containerType = this.checkedType((target as IndexExpr).array);
+      if (containerType instanceof TypeTable) {
+        return this.lowerTableIndexAssign(assignment, target as IndexExpr, slot);
+      }
+      throw new Error('assignment target index on a non-table container (no closed chain shape)');
+    }
     throw new Error('assignment target chain outside the ported window (table/index/class arms)');
   }
 
@@ -2195,6 +2203,121 @@ export class ModuleLowerer {
     this.terminateBlock();
   }
 
+  private lowerBindingForOf(statement: ForOfStatement): void {
+    const iterableType = this.checkedType(statement.iterable);
+    if (iterableType instanceof TypeArray) {
+      throw new Error('array for-of (FOR_EACH(ARRAY_VALUES) is E5\'s)');
+    }
+    if (!(iterableType instanceof TypeString)) {
+      throw new Error('for-of over a non-string, non-array iterable '
+        + '(this stage lowers string and array iterables only)');
+    }
+    const bodyBlock = this.allocateBlock();
+    const iterable = this.lowerOperand(statement.iterable, null);
+    const frame = this.openForEachScope(statement.varName);
+    this.openForEachBindingFrame(statement.varName, frame, bodyBlock);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.FOR_EACH,
+      new ForEachPayload(IterationMode.STRING_SCALARS, iterable,
+        frame.binding, frame.generation, bodyBlock),
+      null, null, [], [], FailurePolicyId.TYPE_DESCRIPTOR, origin));
+    this.pushBlockParent(opId);
+    this.pushBlock(bodyBlock);
+    this.pushLoopTarget(opId);
+    this.checkerScopeNodes.push(statement.body);
+    try {
+      this.lowerStatements(statement.body.statements);
+    } finally {
+      this.checkerScopeNodes.pop();
+      this.popLoopTarget();
+      this.popBlock();
+      this.popBlockParent();
+      this.closeForEachBindingFrame();
+      this.closeForEachScope();
+    }
+  }
+
+  private openForEachBindingFrame(name: string, frame: ForEachFrame,
+                                  bodyBlock: BlockId): void {
+    if (!this.closureCore) {
+      return;
+    }
+    this.pushBindingFrame();
+    const iteration = new BindingCoreIncarnation(frame.generation, bodyBlock,
+      BindingCellKind.SHARED_CELL, false, BindingProducer.FOR_EACH, true);
+    this.registerBinding(name, frame.binding, iteration);
+  }
+
+  private closeForEachBindingFrame(): void {
+    if (!this.closureCore) {
+      return;
+    }
+    this.popBindingFrame();
+  }
+
+  private emitChainChildOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
+                           resultType: RuntimeDescriptor, policy: FailurePolicyId): ValueId {
+    const parent = this.chainParents.length > 0
+      ? this.chainParents[this.chainParents.length - 1] : null;
+    if (parent === null) {
+      throw new Error('chain child emission outside an address chain (producer defect)');
+    }
+    const value = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, parent);
+    this.emit(this.buildOpWith(opId, kind, payload, value, resultType, [], [],
+      policy, origin));
+    return value;
+  }
+
+  private lowerTableIndexAssign(assignment: AssignmentExpr, index: IndexExpr,
+                                slot: ValueId | null): ValueId {
+    if (!(this.checkedType(index.index) instanceof TypeString)) {
+      throw new Error('table index assignment key of non-string checked type (producer defect)');
+    }
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let value: ValueId;
+    let containerOp: OpId;
+    let keyOp: OpId;
+    let valueOp: OpId;
+    let normalizeOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(index.array, null);
+      containerOp = this.chainChildOp(container);
+      const key = this.lowerOperand(index.index, null);
+      keyOp = this.chainChildOp(key);
+      value = this.lowerExpressionCore(assignment.value, slot);
+      valueOp = this.chainChildOp(value);
+      const normalizedSlot = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+        new IndexNormalizePayload(IndexMode.TABLE_WRITE, key, key),
+        index.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      normalizeOp = this.producerOpId(normalizedSlot);
+      commitOp = this.emitNullOp(SemanticOpKind.INDEX_WRITE,
+        new IndexWritePayload(container, normalizedSlot, value),
+        index.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.TABLE_SLOT,
+        [containerOp, keyOp, valueOp, normalizeOp, commitOp]),
+      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return value;
+  }
+
   private lowerStatements(statements: StatementNode[]): void {
     for (let i = 0; i < statements.length; i++) {
       const statement = statements[i];
@@ -2207,7 +2330,8 @@ export class ModuleLowerer {
         continue;
       }
       if (statement instanceof ForOfStatement) {
-        throw new Error('for-of statement walker not ported yet (array/string arms)');
+        this.lowerBindingForOf(statement as ForOfStatement);
+        continue;
       }
       if (statement instanceof DeleteStatement) {
         throw new Error('delete statement walker not ported yet (class core)');
@@ -3224,7 +3348,8 @@ export class ModuleLowerer {
         continue;
       }
       if (statement instanceof ForOfStatement) {
-        throw new Error('for-of statement walker not ported yet (array/string arms)');
+        this.lowerBindingForOf(statement as ForOfStatement);
+        continue;
       }
       if (statement instanceof DeleteStatement) {
         throw new Error('delete statement walker not ported yet (class core)');
