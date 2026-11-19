@@ -75,9 +75,10 @@ export function runCommand(argv: string[]): string {
   }
   if (argv[0] === 'check-json') {
     if (argv.length < 3) {
-      throw new Error('usage: check-json <file> <source>');
+      throw new Error('usage: check-json <file> <source> [hostDeclsJson]');
     }
-    return checkSourceJson(argv[2], argv[1]);
+    return checkSourceJson(argv[2], argv[1],
+      argv.length > 4 ? argv[4] : undefined);
   }
   if (argv[0] === 'compile-js') {
     if (argv.length < 3) {

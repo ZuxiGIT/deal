@@ -23,7 +23,8 @@ import { LexResult } from './lexer/lex-result';
 import { Lexer } from './lexer/lexer';
 import { Token } from './lexer/token';
 import { ParseResult, Parser } from './parser/parser';
-import { checkSource } from './checker/checker-driver';
+import { checkSource, checkSourceWithHostDecls } from './checker/checker-driver';
+import { CheckResult } from './checker/check-result';
 // Lowering surface — imported so the whole semantic layer participates in the
 // compile graph (the walker is the next milestone phase).
 import { ModuleLowerer } from './semantic/module-lowerer';
@@ -407,8 +408,15 @@ export function checkDump(source: string, file: string): string {
 // carry code/severity/message/range/notes; the adapter-only fields
 // (expected/actual/repairArtifact) are null until the JVM diagnostics port
 // carries them.
-export function checkSourceJson(source: string, file: string): string {
-  const result = checkSource(source, file);
+export function checkSourceJson(source: string, file: string,
+                                 hostDeclsJson?: string): string {
+  let result: CheckResult;
+  if (hostDeclsJson === undefined || hostDeclsJson === null
+      || hostDeclsJson.length === 0) {
+    result = checkSource(source, file);
+  } else {
+    result = checkSourceWithHostDecls(source, file, hostDeclsJson);
+  }
   const diags: string[] = [];
   for (let i = 0; i < result.diagnostics.length; i++) {
     diags.push(diagnosticJson(result.diagnostics[i]));
