@@ -8,7 +8,8 @@ import {
 import {
   BindingGeneration, BindingCellKind
 } from './ir/selectors';
-import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout } from './ir/execution-binding';
+import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout,
+  ExternalFunctionBinding, ExternalExecutionOwner } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -532,6 +533,12 @@ export class ModuleLowerer {
   private readonly moduleFunctionIdentities: Map<string, ValueId> =
     new Map<string, ValueId>();
   private readonly exportedClassIds: Set<ClassId> = new Set<ClassId>();
+  private readonly contextsByBindingId: Map<BindingId, FunctionContext> =
+    new Map<BindingId, FunctionContext>();
+  private readonly moduleEntryExportNames: Map<FunctionId, string> =
+    new Map<FunctionId, string>();
+  private readonly nestedGroupMemberBindings: Set<BindingId> = new Set<BindingId>();
+  private readonly bodiesPendingCaptures: Set<FunctionId> = new Set<FunctionId>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -1807,7 +1814,132 @@ export class ModuleLowerer {
     if (stdlibEntry !== null) {
       return this.lowerStdlibCall(call, slot, stdlibEntry);
     }
-    throw new Error('user calls not ported yet (DIRECT/INDIRECT arms)');
+    if (call.callee instanceof IdentifierExpr) {
+      return this.lowerUserCall(call, slot, call.callee as IdentifierExpr);
+    }
+    throw new Error('call callee shape ' + call.callee.constructor.name
+      + ' (the carrier slice lowers direct calls of declared function bindings; '
+      + 'indirect/host/external/async calls are E7\'s)');
+  }
+
+  private lowerUserCall(call: CallExpr, slot: ValueId | null,
+                        identifier: IdentifierExpr): ValueId {
+    const site = this.bindingSiteOf(identifier.name);
+    if (site === null) {
+      throw new Error("callee '" + identifier.name
+        + "' is not a declared function binding of the carrier slice "
+        + "(function-typed parameters/loads and imported functions are E7's registry resolution)");
+    }
+    const context = this.contextsByBindingId.get(site.binding);
+    if (context === undefined) {
+      throw new Error("callee '" + identifier.name
+        + "' is not a declared function binding of the carrier slice "
+        + "(function-typed parameters/loads and imported functions are E7's registry resolution)");
+    }
+    if (this.captureCarriedInvocation(site.binding, context)) {
+      throw new Error('capture-carrying invocation of \'' + identifier.name
+        + '\' not ported yet (value-carried arm)');
+    }
+    return this.lowerDirectCall(call, slot, identifier, context);
+  }
+
+  private lowerDirectCall(call: CallExpr, slot: ValueId | null,
+                          identifier: IdentifierExpr, context: FunctionContext): ValueId {
+    const entryInvocation = !context.generatedHelper
+      && context.shape === InvocationShape.EXTERNAL_ENTRY_SHAPE;
+    if (!entryInvocation) {
+      this.assignSourceCallShape(context);
+    }
+    this.lowerExpressionCore(identifier, null);
+    return this.emitDeclaredBodyInvocation(call, slot, context, identifier.name,
+      entryInvocation);
+  }
+
+  private assignSourceCallShape(context: FunctionContext): void {
+    if (!context.generatedHelper) {
+      context.assignShape(InvocationShape.SOURCE_CALL, context.callSiteOpId);
+    }
+  }
+
+  private captureCarriedInvocation(binding: BindingId, context: FunctionContext): boolean {
+    if (!context.generatedHelper && context.shape === InvocationShape.EXTERNAL_ENTRY_SHAPE) {
+      return false;
+    }
+    if (this.nestedGroupMemberBindings.has(binding)) {
+      return true;
+    }
+    if (context.generatedHelper) {
+      return false;
+    }
+    if (this.bodiesPendingCaptures.has(context.functionId)) {
+      return true;
+    }
+    const loweredFn = this.functions.get(context.functionId);
+    return loweredFn !== undefined && loweredFn.captures.length > 0;
+  }
+
+  private emitDeclaredBodyInvocation(call: CallExpr, slot: ValueId | null,
+                                     context: FunctionContext, calleeName: string,
+                                     entryInvocation: boolean): ValueId {
+    let entryExportName: string;
+    if (entryInvocation) {
+      const recorded = this.moduleEntryExportNames.get(context.functionId);
+      if (recorded === undefined) {
+        throw new Error("the exported entry invocation of '" + calleeName
+          + "' has no recorded module export name (producer defect)");
+      }
+      entryExportName = recorded;
+    } else {
+      entryExportName = '';
+    }
+    const callOpId = context.callSiteUsed
+      ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0)
+      : context.callSiteOpId;
+    context.callSiteUsed = true;
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
+        this.checkedType(call.args[i])));
+    }
+    if (args.length !== context.signature.paramTypes.length) {
+      throw new Error('call of \'' + calleeName + '\' with ' + args.length
+        + ' arguments for ' + context.signature.paramTypes.length
+        + ' parameters (the checker admits exact arity only)');
+    }
+    const resultType = context.signature.returnType;
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const boundary = this.buildChildBoundary(
+        entryInvocation ? BoundaryKind.EXTERNAL_PARAMETER : BoundaryKind.FUNCTION_PARAMETER,
+        context.signature.paramTypes[i], args[i], context.parameterSpan(i), callOpId);
+      parameterBoundaryOps.push(boundary);
+      parameterBoundaryIds.push(boundary.opId);
+    }
+    this.emit(this.buildOpWith(callOpId, SemanticOpKind.CALL,
+      entryInvocation
+        ? new CallPayload(CallMode.EXTERNAL,
+            new CallCalleeStatic(new ExternalFunctionBinding(this.module,
+              entryExportName, context.signature, ExternalExecutionOwner.SHARED_BODY)),
+            context.signature, parameterBoundaryIds, null, null, null,
+            context.shapeOpId)
+        : new CallPayload(CallMode.DIRECT,
+            new CallCalleeStatic(new LoweredBodyBinding(context.functionId,
+              context.bodyBlock)),
+            context.signature, parameterBoundaryIds, context.returnBoundaryOpId, null,
+            context.bodyBlock, null),
+      result, resultType, args, argTypes, FailurePolicyId.NO_DEAL_FAILURE, origin));
+    for (let i = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    this.registerDynamicMaterialization(result, callOpId, resultType);
+    return result;
   }
 
   private lowerStdlibCall(call: CallExpr, slot: ValueId | null,
@@ -2385,6 +2517,7 @@ export class ModuleLowerer {
       const signature = this.functionSignatureOf(functionDecl);
       this.registerDeclaredBody(new FunctionAllocationIdentity(closureIdentity.id),
         functionId, bodyBlock);
+      this.bodiesPendingCaptures.add(functionId);
       const bodyOps: SemanticOp[] = [];
       const captured: CapturedCell[] = [];
       this.emitTargets.push(bodyOps);
@@ -2429,6 +2562,7 @@ export class ModuleLowerer {
       const captureIds = ModuleLowerer.captureGenerations(captured);
       this.emitClosureNew(functionId, closureIdentity, signature, captureIds, bodyBlock,
         functionDecl.span, captured, functionDecl.name);
+      this.bodiesPendingCaptures.delete(functionId);
       this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
         new BindingInitPayload(nameBinding as BindingId, 0, closureIdentity),
         functionDecl.span, FailurePolicyId.NO_DEAL_FAILURE);
@@ -2877,9 +3011,11 @@ export class ModuleLowerer {
           returnBoundaryOpId, callSiteOpId, ModuleLowerer.parameterTypeSpans(functionDecl.params));
         this.functionContexts.set(incarnation, context);
         this.moduleFunctionContexts.set(functionDecl.name, context);
+        this.contextsByBindingId.set(binding, context);
         if (this.isExported(functionDecl.name) && functionDecl.name !== 'main') {
           const shapeOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
           context.assignShape(InvocationShape.EXTERNAL_ENTRY_SHAPE, shapeOpId);
+          this.moduleEntryExportNames.set(functionId, functionDecl.name);
         }
         const closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
         this.functionIdentity.set(incarnation, closureIdentity);
