@@ -2240,8 +2240,17 @@ export class JsEmitterSession {
 
   private emitFieldDelete(op: SemanticOp): void {
     const payload = op.payload as FieldDeletePayload;
-    this.emitLine('$rt.fieldDelete(' + JsEmitterSession.slot(payload.classValue) + ', '
-      + JsEmitterSession.jsString(payload.field) + ');');
+    const receiver = this.boundaryChildOfKind(op, BoundaryKind.UNTYPED_CLASS_INPUT);
+    if (receiver === null) {
+      throw new Error('FIELD_DELETE ' + op.opId + ' lacks its receiver boundary child');
+    }
+    const instance = '$x' + op.opId.id;
+    this.emitLine('const ' + instance + ' = $rt.checkType('
+      + JsEmitterSession.jsString(this.descriptorOf(receiver).canonicalSpecText()) + ', '
+      + JsEmitterSession.slot(payload.classValue) + ', '
+      + JsEmitterSession.spanArgs(receiver) + ');');
+    this.emitLine('$rt.setProp(' + instance + ', ' + JsEmitterSession.jsString(payload.field)
+      + ', $rt.MISSING);');
   }
 
   private emitJsonFromClass(op: SemanticOp): void {

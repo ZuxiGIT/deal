@@ -37,7 +37,8 @@ import {
   FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
   FieldBoundary, ClassNewPayload, JsonFromClassPayload, JsonToClassPayload,
-  AsyncStartPayload, AwaitPayload
+  AsyncStartPayload, AwaitPayload, HasFieldPayload, MemberDeletePayload, IndexDeletePayload,
+  FieldDeletePayload, DeletePayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -53,12 +54,14 @@ import {
   AssertionExpr, AwaitExpression,
   IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
   ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField, TypeNode,
-  NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode
+  NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode, InstanceofExpr,
+  HasExpr
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
+  DeleteTargetKind,
   StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider,
   AsyncStartSource
 } from './ir/selectors';
@@ -68,7 +71,7 @@ import {
   TypeUndefined, TypeNull, TypeUnknown, TypeVoid, TypeFunc, TypeClass, Types
 } from '../types/types';
 import {
-  DescFunc, DescUndefined, DescVoid, DescNull, DescClass, RuntimeDescriptor
+  DescFunc, DescUndefined, DescVoid, DescNull, DescBoolean, DescClass, RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
@@ -1292,6 +1295,27 @@ export class ModuleLowerer {
   }
 
   private lowerExpressionCore(expr: ExpressionNode, slot: ValueId | null): ValueId {
+    if (expr instanceof InstanceofExpr) {
+      const test = expr as InstanceofExpr;
+      const target = this.checks.instanceofTargets.get(test);
+      if (target === undefined || target === null) {
+        throw new Error('Missing instanceof class fact (producer defect)');
+      }
+      const value = this.lowerExpressionCore(test.value, null);
+      return this.emitOperandOp(SemanticOpKind.UNARY,
+        new UnaryPayload(UnarySelector.INSTANCEOF, this.valueDescriptorOf(target)),
+        [value], [this.valueDescriptorOf(this.checkedType(test.value))],
+        test.span, DescBoolean.INSTANCE, FailurePolicyId.NO_DEAL_FAILURE, slot);
+    }
+    if (expr instanceof HasExpr) {
+      const has = expr as HasExpr;
+      const receiver = this.lowerOperand(has.obj, null);
+      const key = has.field === '' ? this.lowerExpressionCore(has.key, null) : null;
+      return this.emitValueOpSlot(SemanticOpKind.HAS_FIELD,
+        new HasFieldPayload(receiver, has.field === '' ? null : has.field, key),
+        has.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeBoolean.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE, slot);
+    }
     if (expr instanceof LiteralExpr) {
       return this.lowerConst(expr, slot);
     }
@@ -3062,6 +3086,178 @@ export class ModuleLowerer {
     return value;
   }
 
+  private lowerDelete(statement: DeleteStatement): void {
+    const target = statement.target;
+    if (target instanceof MemberAccessExpr) {
+      const objectType = this.checkedType((target as MemberAccessExpr).obj);
+      if (objectType instanceof TypeTable) {
+        this.lowerTableMemberDelete(statement, target as MemberAccessExpr);
+        return;
+      }
+      if (objectType instanceof TypeClass) {
+        this.lowerClassFieldDelete(statement, target as MemberAccessExpr,
+          objectType as TypeClass);
+        return;
+      }
+      throw new Error('delete target \'' + (target as MemberAccessExpr).field + '\' on '
+        + 'an unsupported receiver (no closed delete shape)');
+    }
+    if (target instanceof IndexExpr) {
+      const containerType = this.checkedType((target as IndexExpr).array);
+      if (containerType instanceof TypeTable) {
+        this.lowerTableIndexDelete(statement, target as IndexExpr);
+        return;
+      }
+      if (containerType instanceof TypeArray) {
+        this.lowerArrayIndexDelete(statement, target as IndexExpr,
+          containerType as TypeArray);
+        return;
+      }
+      throw new Error('delete target index on an unsupported container (no closed delete '
+        + 'shape)');
+    }
+    throw new Error('delete target outside the closed delete shapes (no closed delete '
+      + 'shape)');
+  }
+
+  private lowerTableMemberDelete(statement: DeleteStatement, access: MemberAccessExpr): void {
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let containerOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(access.obj, null);
+      containerOp = this.chainChildOp(container);
+      commitOp = this.emitNullOp(SemanticOpKind.MEMBER_DELETE,
+        new MemberDeletePayload(container, access.field),
+        access.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.DELETE,
+      new DeletePayload(DeleteTargetKind.TABLE_SLOT, [containerOp, commitOp]),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private lowerTableIndexDelete(statement: DeleteStatement, index: IndexExpr): void {
+    if (!(this.checkedType(index.index) instanceof TypeString)) {
+      throw new Error('table index delete key of non-string checked type (producer defect)');
+    }
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let containerOp: OpId;
+    let keyOp: OpId;
+    let normalizeOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(index.array, null);
+      containerOp = this.chainChildOp(container);
+      const key = this.lowerOperand(index.index, null);
+      keyOp = this.chainChildOp(key);
+      const normalizedSlot = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+        new IndexNormalizePayload(IndexMode.TABLE_WRITE, key, key),
+        index.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      normalizeOp = this.producerOpId(normalizedSlot);
+      commitOp = this.emitNullOp(SemanticOpKind.INDEX_DELETE,
+        new IndexDeletePayload(container, normalizedSlot),
+        index.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.DELETE,
+      new DeletePayload(DeleteTargetKind.TABLE_SLOT,
+        [containerOp, keyOp, normalizeOp, commitOp]),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private lowerArrayIndexDelete(statement: DeleteStatement, index: IndexExpr,
+                                arrayType: TypeArray): void {
+    const elementDescriptor = this.containerElementDescriptor(arrayType.element);
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let containerOp: OpId;
+    let keyOp: OpId;
+    let lengthOp: OpId;
+    let normalizeOp: OpId;
+    let boundaryOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(index.array, null);
+      containerOp = this.chainChildOp(container);
+      const key = this.lowerOperand(index.index, null);
+      keyOp = this.chainChildOp(key);
+      const length = this.emitChainChildOp(SemanticOpKind.ARRAY_LENGTH,
+        new ArrayLengthPayload(container), index.span,
+        ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      lengthOp = this.producerOpId(length);
+      const normalizedSlot = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+        new IndexNormalizePayload(IndexMode.ARRAY_WRITE, key, length),
+        index.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      normalizeOp = this.producerOpId(normalizedSlot);
+      boundaryOp = this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.ARRAY_ELEMENT_DELETE, elementDescriptor,
+          normalizedSlot, new RuntimeValidation('runtime-validation')),
+        index.span, FailurePolicyId.ARRAY_DELETE_BOUNDS,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+      commitOp = this.emitNullOp(SemanticOpKind.INDEX_DELETE,
+        new IndexDeletePayload(container, normalizedSlot),
+        index.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.DELETE,
+      new DeletePayload(DeleteTargetKind.ARRAY_SLOT,
+        [containerOp, keyOp, lengthOp, normalizeOp, boundaryOp, commitOp]),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private lowerClassFieldDelete(statement: DeleteStatement, access: MemberAccessExpr,
+                                classType: TypeClass): void {
+    const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
+      classType.name);
+    const classDescriptor = DescriptorService.describe(classType);
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let containerOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerExpressionCore(access.obj, null);
+      containerOp = this.chainChildOp(container);
+      commitOp = this.emitNullOp(SemanticOpKind.FIELD_DELETE,
+        new FieldDeletePayload(container, classId, access.field, null),
+        access.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+      this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.UNTYPED_CLASS_INPUT, classDescriptor, container,
+          new RuntimeValidation('runtime-validation')),
+        access.span, ModuleLowerer.descriptorKindPolicy(classDescriptor),
+        SourceOriginKind.SYNTHETIC, commitOp);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(statement.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.DELETE,
+      new DeletePayload(DeleteTargetKind.CLASS_FIELD, [containerOp, commitOp]),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
   private lowerReturn(statement: ReturnStatement): void {
     const context = this.functionStack[this.functionStack.length - 1];
     if (context === undefined) {
@@ -3224,7 +3420,8 @@ export class ModuleLowerer {
         continue;
       }
       if (statement instanceof DeleteStatement) {
-        throw new Error('delete statement walker not ported yet (class core)');
+        this.lowerDelete(statement as DeleteStatement);
+        continue;
       }
       if (statement instanceof Block) {
         this.checkerScopeNodes.push(statement);
@@ -4298,7 +4495,8 @@ export class ModuleLowerer {
         continue;
       }
       if (statement instanceof DeleteStatement) {
-        throw new Error('delete statement walker not ported yet (class core)');
+        this.lowerDelete(statement as DeleteStatement);
+        continue;
       }
       if (statement instanceof Block) {
         this.checkerScopeNodes.push(statement);

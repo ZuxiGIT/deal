@@ -1,0 +1,38 @@
+// @spec: Parity — instanceof and has expressions
+// @description: instanceof narrowing plus static- and dynamic-key has
+// @expected: compile-ok
+// @features: classes, has, instanceof
+
+export class Item {
+  title?: string;
+  count: number;
+}
+
+export class Special {
+  name: string;
+}
+
+export function labelOf(item: Item): string | undefined {
+  if (Object.hasOwn(item, "title")) {
+    return item.title;
+  }
+  return undefined;
+}
+
+export function dynamicHas(holder: Record<string, unknown>, key: string): boolean {
+  return Object.hasOwn(holder, key);
+}
+
+export function nameOf(entry: Item | null): string {
+  if (entry instanceof Item) {
+    if (entry.title === undefined) {
+      return "untitled";
+    }
+    return entry.title as string;
+  }
+  return "item";
+}
+
+export function main(): null {
+  return null;
+}

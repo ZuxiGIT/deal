@@ -1,0 +1,24 @@
+// @spec: Parity — delete statements
+// @description: table member/index delete, class field delete, array index delete
+// @expected: compile-ok
+// @features: delete, tables, classes, arrays
+
+export class Box {
+  value?: number;
+  required: string;
+}
+
+export function scrub(profile: Record<string, unknown>): Record<string, unknown> {
+  delete profile.tag;
+  delete profile["flag"];
+  return profile;
+}
+
+export function clearBox(box: Box): Box {
+  delete box.value;
+  return box;
+}
+
+export function main(): null {
+  return null;
+}
