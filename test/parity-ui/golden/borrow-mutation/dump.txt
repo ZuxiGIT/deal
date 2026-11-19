@@ -1,0 +1,5 @@
+==DIAGNOSTIC==
+UI2050
+UI handler parameter 'state' is borrowed immutable: writes through a borrowed value
+/home/huawei/ohos/deal/deal/test/parity-ui/cases/borrow-mutation/app.deal
+187:3 187:3

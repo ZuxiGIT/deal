@@ -1,0 +1,5 @@
+==DIAGNOSTIC==
+UI2051
+UI handler parameter 'state' is borrowed immutable: value is passed to helper 'externalSink' which may mutate it
+/home/huawei/ohos/deal/deal/test/parity-ui/cases/borrow-escape/app.deal
+194:3 194:3

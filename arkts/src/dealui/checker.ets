@@ -10,6 +10,7 @@ import {
   RenderScope, CheckedMetadata, CheckedProgram
 } from './model';
 import { UiDiagnostic } from './diagnostic';
+import { UiBorrowedValueChecker } from './borrow-checker';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
@@ -206,6 +207,8 @@ export class UiChecker {
     const functionInfos = new Map<string, DealFunction>();
     const handlers: Handler[] = [];
     const functions: FunctionDeclaration[] = [];
+    const declaredClasses = new Map<string, ClassDeclaration>();
+    const declaredFunctions = new Map<string, FunctionDeclaration>();
     const exported = new Set<string>();
     for (let i = 0; i < program.statements.length; i++) {
       const statement = program.statements[i];
@@ -222,9 +225,11 @@ export class UiChecker {
             new UiSpan(file, field.span.startLine, field.span.startColumn)));
         }
         classes.set(clazz.name, new DealClass(clazz.name, fields, isExported));
+        declaredClasses.set(clazz.name, clazz);
       } else if (declaration instanceof FunctionDeclaration) {
         const fn = declaration as FunctionDeclaration;
         functions.push(fn);
+        declaredFunctions.set(fn.name, fn);
         if (isExported) {
           exported.add(fn.name);
         }
@@ -278,6 +283,12 @@ export class UiChecker {
         directive === 'ui-effect-policy' && this.policyMayStart(fn.body),
         new UiSpan(file, fn.span.startLine, fn.span.startColumn)));
     }
+    const handlerNames = new Set<string>();
+    for (let i = 0; i < handlers.length; i++) {
+      handlerNames.add(handlers[i].name);
+    }
+    new UiBorrowedValueChecker(file, declaredClasses, declaredFunctions)
+      .check(handlerNames);
     return new DealModule(classes, functionInfos, handlers, file);
   }
 

@@ -1,0 +1,14 @@
+export class Space { value: number = 0; }
+export class TextProps { value: string = ""; focusId?: string; }
+export class IntTextProps { value: number = 0; }
+export class ButtonProps { text: string = ""; actionPayload: number = 0; onClick?: Action; accessibilityLabel?: string; focusId?: string; }
+export class RootProps { spacing?: Space; focusIntent: string = ""; focusRevision: number = 0; }
+export class ColumnProps { spacing?: Space; }
+export class EmptyProps {}
+export component Text(props: TextProps): View { capability "renderer.swing.text"; }
+export component IntText(props: IntTextProps): View { capability "renderer.swing.intText"; }
+export component Button(props: ButtonProps): View { event onClick(payload: number); accessibility accessibilityLabel; capability "renderer.swing.button"; }
+export component Root(props: RootProps): View { children optional; token spacing; capability "renderer.swing.column"; }
+export component Column(props: ColumnProps): View { children optional; token spacing; capability "renderer.swing.column"; }
+export component Card(props: EmptyProps): View { children optional; capability "renderer.swing.card"; }
+export token spaceMd: Space = { value: 14 };
