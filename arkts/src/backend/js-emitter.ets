@@ -8,7 +8,8 @@ import {
   FunctionAllocationIdentity, SemanticIdAllocator
 } from '../semantic/ir/id-allocator';
 import {
-  RuntimeDescriptor, DescFunc, DescNumber, DescNull, DescVoid, DescNullable
+  RuntimeDescriptor, DescFunc, DescNumber, DescNull, DescVoid, DescNullable,
+  DescUndefined, DescBoolean, DescString, DescTable, DescClass
 } from '../semantic/ir/runtime-descriptor';
 import { DescArray } from '../semantic/ir/runtime-descriptor';
 import {
@@ -179,6 +180,7 @@ export class JsEmitterSession {
   private readonly bindingDeclarations = new Map<BlockId, SemanticOp[]>();
   private readonly chainOperands = new Map<ModuleId, ChainIndex>();
   private readonly classPlanExprs = new Map<string, string>();
+  private readonly classFieldsExprs = new Map<string, string>();
   private readonly ownedChildren = new Set<OpId>();
   private readonly skippedOps = new Set<OpId>();
   private out: string[] = [];
@@ -186,6 +188,7 @@ export class JsEmitterSession {
   private line = 1;
   private currentModule: ModuleId | null = null;
   private sourceMapRecorder: SourceMapRecorder | null = null;
+  private currentCallSpan: string | null = null;
 
   constructor(input: JsEmissionInput) {
     this.input = input;
@@ -433,6 +436,9 @@ export class JsEmitterSession {
       }
       this.beginMappedClassGroup(unit, classIdText);
       this.emitClassPlan(classIdText, layout);
+      if (unit.jsonableClasses.indexOf(classIdText) >= 0) {
+        this.emitClassFieldsArray(classIdText, layout);
+      }
     }
     if (exported.length > 0) {
       this.emitLine('// The public class surface: the META value, the full-construction C$new,'
@@ -455,6 +461,14 @@ export class JsEmitterSession {
           + ', (provided, $file, $line, $column) => $rt.classPlan('
           + JsEmitterSession.jsString(classIdText) + ', ' + planExpr
           + ', provided, $file, $line, $column));');
+        if (unit.jsonableClasses.indexOf(classIdText) >= 0) {
+          const fieldsExpr = this.classFieldsExprs.get(classIdText);
+          if (fieldsExpr === undefined) {
+            throw new Error('class fields expression missing for ' + classIdText);
+          }
+          this.emitLine('$rt.publishModule(' + JsEmitterSession.jsString(unit.moduleId.path)
+            + ', ' + JsEmitterSession.jsString(name + '$fields') + ', ' + fieldsExpr + ');');
+        }
       }
     }
     if (emitted) {
@@ -1196,7 +1210,13 @@ export class JsEmitterSession {
         ? '(' + params + ') => {'
         : 'function ' + name + '(' + params + ') {'));
     this.indent++;
-    this.emitFunctionBody(owner, fn.body);
+    const previousSpan = this.currentCallSpan;
+    this.currentCallSpan = callSpan ? '$file, $line, $column' : null;
+    try {
+      this.emitFunctionBody(owner, fn.body);
+    } finally {
+      this.currentCallSpan = previousSpan;
+    }
     this.indent--;
     this.emitLine('}, ' + JsEmitterSession.jsString('DEAL_BODY') + suffix);
   }
@@ -2083,11 +2103,96 @@ export class JsEmitterSession {
   }
 
   private emitJsonFromClass(op: SemanticOp): void {
-    throw new SharedEmissionFailure('JSON_FROM_CLASS machinery not ported yet');
+    const payload = op.payload as JsonFromClassPayload;
+    this.emitLine(this.slotOf(op) + ' = $rt.jsonFromJson('
+      + JsEmitterSession.jsString(payload.layout.classId.text()) + ', '
+      + this.classFieldsExpr(payload.layout.classId) + ', '
+      + JsEmitterSession.slot(payload.jsonString) + ', '
+      + this.callSpanArgs(op) + ');');
   }
 
   private emitJsonToClass(op: SemanticOp): void {
-    throw new SharedEmissionFailure('JSON_TO_CLASS machinery not ported yet');
+    const payload = op.payload as JsonToClassPayload;
+    this.emitLine(this.slotOf(op) + ' = $rt.jsonToJson('
+      + JsEmitterSession.jsString(payload.layout.classId.text()) + ', '
+      + JsEmitterSession.slot(payload.classValue) + ', '
+      + this.classFieldsExpr(payload.layout.classId) + ', '
+      + this.callSpanArgs(op) + ');');
+  }
+
+  private classFieldsExpr(classId: ClassId): string {
+    return '$f' + classId.name;
+  }
+
+  private callSpanArgs(op: SemanticOp): string {
+    return this.currentCallSpan !== null ? this.currentCallSpan : JsEmitterSession.spanArgs(op);
+  }
+
+  private emitClassFieldsArray(classIdText: string, layout: ClassLayout): void {
+    const name = classIdText.substring(classIdText.lastIndexOf('/') + 1);
+    const arrayName = '$f' + name;
+    this.emitLine('const ' + arrayName + ' = ' + this.fieldsArrayText(layout) + ';');
+    this.classFieldsExprs.set(classIdText, arrayName);
+  }
+
+  private fieldsArrayText(layout: ClassLayout): string {
+    let array = '[';
+    for (let i = 0; i < layout.fields.length; i++) {
+      if (i > 0) {
+        array += ', ';
+      }
+      array += this.fieldEntryText(layout.fields[i]);
+    }
+    array += ']';
+    return array;
+  }
+
+  private fieldEntryText(field: ClassFieldLayout): string {
+    const descriptor = field.descriptor;
+    let nullable = false;
+    let base = descriptor;
+    if (descriptor instanceof DescNullable) {
+      const n = descriptor as DescNullable;
+      nullable = n.admitsNull;
+      base = n.inner;
+    }
+    let entry = '{ name: ' + JsEmitterSession.jsString(field.name)
+      + ', jtype: ' + JsEmitterSession.jsString(JsEmitterSession.jsonJType(base));
+    entry += ', optional: ' + (!field.required)
+      + ', nullable: ' + nullable
+      + ', undefinedable: ' + (descriptor instanceof DescUndefined
+        || (descriptor instanceof DescNullable
+          && ((descriptor as DescNullable).admitsUndefined
+            || (descriptor as DescNullable).inner instanceof DescUndefined)));
+    return entry + ' }';
+  }
+
+  private static jsonJType(descriptor: RuntimeDescriptor): string {
+    if (descriptor instanceof DescUndefined) {
+      return 'undefined';
+    }
+    if (descriptor instanceof DescNull) {
+      return 'null';
+    }
+    if (descriptor instanceof DescBoolean) {
+      return 'boolean';
+    }
+    if (descriptor instanceof DescNumber) {
+      return 'number';
+    }
+    if (descriptor instanceof DescString) {
+      return 'string';
+    }
+    if (descriptor instanceof DescTable) {
+      return 'table';
+    }
+    if (descriptor instanceof DescClass) {
+      return 'class';
+    }
+    if (descriptor instanceof DescArray) {
+      return 'array';
+    }
+    return 'unknown';
   }
 
   private needsCallSpan(unit: LoweredModuleUnit, block: BlockId): boolean {

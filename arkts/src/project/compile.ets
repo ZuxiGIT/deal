@@ -91,7 +91,14 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
         exports.push(new ExportInterface((declared as FunctionDeclaration).name,
           typeTextOf((declared as FunctionDeclaration).returnType)));
       } else if (declared instanceof ClassDeclaration) {
-        exports.push(new ExportInterface((declared as ClassDeclaration).name, 'class'));
+        const classDecl = declared as ClassDeclaration;
+        exports.push(new ExportInterface(classDecl.name, 'class'));
+        if (classDecl.isJsonable()) {
+          exports.push(new ExportInterface(classDecl.name + '$fromJson',
+            '(string) => ' + classDecl.name + ' | null'));
+          exports.push(new ExportInterface(classDecl.name + '$toJson',
+            '(' + classDecl.name + ') => string'));
+        }
       }
     }
   }

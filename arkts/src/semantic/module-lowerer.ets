@@ -34,7 +34,7 @@ import {
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
   FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
-  FieldBoundary, ClassNewPayload
+  FieldBoundary, ClassNewPayload, JsonFromClassPayload, JsonToClassPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -539,6 +539,7 @@ export class ModuleLowerer {
   private readonly moduleFunctionIdentities: Map<string, ValueId> =
     new Map<string, ValueId>();
   private readonly exportedClassIds: Set<ClassId> = new Set<ClassId>();
+  private readonly jsonableClassTexts: Set<string> = new Set<string>();
   private readonly contextsByBindingId: Map<BindingId, FunctionContext> =
     new Map<BindingId, FunctionContext>();
   private readonly moduleEntryExportNames: Map<FunctionId, string> =
@@ -3430,6 +3431,59 @@ export class ModuleLowerer {
       this.registerDeclaredBody(new FunctionAllocationIdentity(identity.id),
         context.functionId, context.bodyBlock);
     });
+    this.hoistJsonHelperAllocs(statements);
+  }
+
+  private hoistJsonHelperAllocs(statements: StatementNode[]): void {
+    const scope = this.currentCheckerScope();
+    for (let i = 0; i < statements.length; i++) {
+      let declaration = statements[i];
+      if (declaration instanceof ExportDeclaration) {
+        declaration = (declaration as ExportDeclaration).declaration;
+      }
+      if (!(declaration instanceof ClassDeclaration)
+          || !(declaration as ClassDeclaration).isJsonable()) {
+        continue;
+      }
+      const classDeclaration = declaration as ClassDeclaration;
+      const helpers = [true, false];
+      for (let h = 0; h < helpers.length; h++) {
+        const fromJson = helpers[h];
+        const name = classDeclaration.name + (fromJson ? '$fromJson' : '$toJson');
+        const symbol = scope === null ? null : scope.resolve(name);
+        if (!(symbol instanceof FunctionSymbol)) {
+          throw new Error("the @jsonable class '" + classDeclaration.name
+            + "' has no checked " + name + ' function symbol (a fact defect)');
+        }
+        const signature = ContainerPayloadDescriptors.resultDescriptorOf(
+          (symbol as FunctionSymbol).funcType) as DescFunc;
+        const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+        const incarnation = new BindingCoreIncarnation(0, this.moduleInitBlock,
+          BindingCellKind.DIRECT, true, BindingProducer.FOR_EACH, false);
+        this.registerBinding(name, binding, incarnation);
+        const functionId = this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+        const bodyBlock = this.allocateBlock();
+        const returnBoundaryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        const callSiteOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        const context = new FunctionContext(functionId, bodyBlock, signature,
+          returnBoundaryOpId, callSiteOpId, [classDeclaration.span]);
+        context.generatedHelper = true;
+        if (this.isExported(name)) {
+          const shapeOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+          context.assignShape(InvocationShape.EXTERNAL_ENTRY_SHAPE, shapeOpId);
+        }
+        this.functionContexts.set(incarnation, context);
+        this.moduleFunctionContexts.set(name, context);
+        this.contextsByBindingId.set(binding, context);
+        const closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+        this.functionIdentity.set(incarnation, closureIdentity);
+        this.moduleFunctionIdentities.set(name, closureIdentity);
+        this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+          new BindingAllocPayload(binding, this.moduleInitBlock, true,
+            this.cellKinds.cellKindOf(incarnation), 0),
+          classDeclaration.span, FailurePolicyId.NO_DEAL_FAILURE);
+      }
+    }
   }
 
   private isExported(name: string): boolean {
@@ -3748,13 +3802,17 @@ export class ModuleLowerer {
     this.exportedClassIds.forEach((classId: ClassId) => {
       exportedTexts.push(classId.text());
     });
+    const jsonableTexts: string[] = [];
+    this.jsonableClassTexts.forEach((text: string) => {
+      jsonableTexts.push(text);
+    });
     return new LoweredModuleUnit(
       LoweredModuleUnit.FORMAT_VERSION, profile, this.module, interfaceHash,
       LoweringContextHash.of(profile, capabilityRegistryHash), claims, coverage,
       classLayoutsMap, functionsMap,
       new ModuleInitPlan(imports, this.moduleInitBlock),
       ExportPlan.empty(), registryBindings, this.ops.slice(), bodyTable,
-      factoryRegistry, bindingFacts, exportedTexts);
+      factoryRegistry, bindingFacts, exportedTexts, jsonableTexts);
   }
 
   opsList(): SemanticOp[] {
@@ -3910,6 +3968,10 @@ export class ModuleLowerer {
       this.classLayoutPlans.set(classId, plan);
       this.classLayouts.set(classId, plan.layout);
     }
+    if (declaration.isJsonable()) {
+      this.jsonableClassTexts.add(classId.text());
+      this.lowerJsonFunctions(declaration, plan.layout);
+    }
     if (!exported) {
       return;
     }
@@ -3925,6 +3987,128 @@ export class ModuleLowerer {
       result, this.classDescriptorOf(declaration.name), [], [],
       FailurePolicyId.CLASS_CONSTRUCTION, origin));
     this.factoryRegistry.set(sourceOrdinal, opId);
+  }
+
+  private lowerJsonFunctions(declaration: ClassDeclaration, layout: ClassLayout): void {
+    const scope = this.currentCheckerScope();
+    const fromSymbol = scope === null ? null
+      : scope.resolve(declaration.name + '$fromJson');
+    const toSymbol = scope === null ? null
+      : scope.resolve(declaration.name + '$toJson');
+    if (!(fromSymbol instanceof FunctionSymbol) || !(toSymbol instanceof FunctionSymbol)) {
+      throw new Error("the @jsonable class '" + declaration.name
+        + "' has no checked $fromJson/$toJson function symbols (a fact defect)");
+    }
+    const fromSignature = ContainerPayloadDescriptors.resultDescriptorOf(
+      (fromSymbol as FunctionSymbol).funcType) as DescFunc;
+    const toSignature = ContainerPayloadDescriptors.resultDescriptorOf(
+      (toSymbol as FunctionSymbol).funcType) as DescFunc;
+    this.lowerJsonFunction(declaration, layout, fromSignature,
+      fromSignature.paramTypes[0], fromSignature.returnType,
+      FailurePolicyId.JSON_FROM_NULL, true);
+    this.lowerJsonFunction(declaration, layout, toSignature,
+      toSignature.paramTypes[0], toSignature.returnType,
+      FailurePolicyId.JSON_TO_ERROR, false);
+  }
+
+  private lowerJsonFunction(declaration: ClassDeclaration, layout: ClassLayout,
+                            signature: DescFunc, parameterDescriptor: RuntimeDescriptor,
+                            jsonResultType: RuntimeDescriptor, jsonPolicy: FailurePolicyId,
+                            fromJson: boolean): void {
+    const helperName = declaration.name + (fromJson ? '$fromJson' : '$toJson');
+    const helperContext = this.moduleFunctionContexts.get(helperName);
+    const bodyBlock = helperContext !== undefined ? helperContext.bodyBlock : this.allocateBlock();
+    const functionId = helperContext !== undefined
+      ? helperContext.functionId : this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+    let closureIdentity: ValueId;
+    let helperBinding: BindingId | null = null;
+    if (helperContext !== undefined) {
+      const hoisted = this.frameEntryOf(helperName);
+      if (hoisted === null) {
+        throw new Error('hoisted @jsonable helper registration missing for \'' + helperName
+          + '\' (producer defect)');
+      }
+      helperBinding = hoisted.cell.id;
+      const identity = this.functionIdentity.get(hoisted.incarnation);
+      if (identity === undefined) {
+        throw new Error('pre-assigned @jsonable helper identity missing for \'' + helperName
+          + '\' (producer defect)');
+      }
+      closureIdentity = identity;
+    } else {
+      closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    }
+    const bodyOps: SemanticOp[] = [];
+    this.emitTargets.push(bodyOps);
+    this.blockStack.push(bodyBlock);
+    try {
+      const parameterBinding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+      const incarnation = new BindingCoreIncarnation(0, bodyBlock, BindingCellKind.DIRECT,
+        true, BindingProducer.FOR_EACH, false);
+      this.parameterBindings.add(parameterBinding);
+      const allocAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+      const allocOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      const allocOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(declaration.span),
+        SourceOriginKind.SYNTHETIC, allocAnchor, null);
+      this.emit(this.buildOpWith(allocOpId, SemanticOpKind.BINDING_ALLOC,
+        new BindingAllocPayload(parameterBinding, bodyBlock, true,
+          this.cellKinds.cellKindOf(incarnation), 0),
+        null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, allocOrigin));
+      const loadValue = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+      const loadAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+      const loadOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      const loadOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(declaration.span),
+        SourceOriginKind.SYNTHETIC, loadAnchor, null);
+      this.emit(this.buildOpWith(loadOpId, SemanticOpKind.BINDING_LOAD,
+        new BindingLoadPayload(parameterBinding, 0),
+        loadValue, parameterDescriptor, [], [], FailurePolicyId.NO_DEAL_FAILURE, loadOrigin));
+      const jsonResult = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+      const jsonAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+      const jsonOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      const jsonOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(declaration.span),
+        SourceOriginKind.SYNTHETIC, jsonAnchor, null);
+      const payload = fromJson
+        ? new JsonFromClassPayload(layout, loadValue)
+        : new JsonToClassPayload(loadValue, layout);
+      this.emit(this.buildOpWith(jsonOpId,
+        fromJson ? SemanticOpKind.JSON_FROM_CLASS : SemanticOpKind.JSON_TO_CLASS,
+        payload, jsonResult, jsonResultType, [], [], jsonPolicy, jsonOrigin));
+      if (helperContext !== undefined) {
+        const returnAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+        const returnOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        const returnOrigin = new SourceOrigin(this.sourceId,
+          this.toSourceSpan(declaration.span), SourceOriginKind.SYNTHETIC, returnAnchor, null);
+        this.ensureReturnBoundary(helperContext, jsonResult, declaration.span, returnOpId);
+        this.emit(this.buildOpWith(returnOpId, SemanticOpKind.RETURN,
+          new ReturnPayload(jsonResult, helperContext.functionId,
+            helperContext.invocationOpId(), helperContext.returnBoundaryOpId),
+          null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, returnOrigin));
+        this.terminateBlock();
+      }
+    } finally {
+      this.blockStack.pop();
+      this.emitTargets.pop();
+    }
+    const closureAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const closureOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const binding = new LoweredBodyBinding(functionId, bodyBlock);
+    const closureOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(declaration.span),
+      SourceOriginKind.SYNTHETIC, closureAnchor, this.currentParent());
+    this.emit(this.buildOpWith(closureOpId, SemanticOpKind.CLOSURE_NEW,
+      new ClosureNewPayload(functionId, signature, [], binding),
+      closureIdentity, signature, [], [], FailurePolicyId.NO_DEAL_FAILURE, closureOrigin));
+    if (helperBinding !== null) {
+      this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+        new BindingInitPayload(helperBinding, 0, closureIdentity),
+        declaration.span, FailurePolicyId.NO_DEAL_FAILURE);
+    }
+    this.functions.set(functionId, new LoweredFunction(functionId, signature, [],
+      bodyBlock, helperName));
+    this.registerDeclaredBody(new FunctionAllocationIdentity(closureIdentity.id),
+      functionId, bodyBlock);
+    for (let i = 0; i < bodyOps.length; i++) {
+      this.emitTarget().push(bodyOps[i]);
+    }
   }
 
   private lowerFieldRead(access: MemberAccessExpr, classType: TypeClass,
