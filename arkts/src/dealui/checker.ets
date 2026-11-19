@@ -530,6 +530,24 @@ export class UiChecker {
           this.checkAssignable(this.typeOf(argument, scope, deal, packClasses, tokens,
             aliases, actions, event === undefined ? null : event), (field as UiField).type,
             argument.span);
+          if (event !== undefined && event.payload !== null
+              && this.hasHostCapability(componentRef)
+              && argument instanceof Action
+              && (argument as Action).fields.size > 0) {
+            let consumes = false;
+            (argument as Action).fields.forEach((value: Expr) => {
+              if (this.containsPayload(value)) {
+                consumes = true;
+              }
+            });
+            if (!consumes) {
+              throw new UiDiagnostic('UI2052',
+                'Host event action fields must consume the event payload',
+                argument.span.file, argument.span.line, argument.span.column,
+                'At least one action field derived from payload or payload.<field>',
+                'Host payload ignored by constant or state-only action fields');
+            }
+          }
         });
         const loweredChildren = this.lower(call.children, nodeIdentity, scope, views,
           components, packClasses, tokens, deal, aliases, actions, viewStack);
@@ -978,6 +996,34 @@ export class UiChecker {
         this.error('UI2030', 'Arguments must exactly match declared names', span);
       }
     }
+  }
+
+  private hasHostCapability(component: Component): boolean {
+    for (let i = 0; i < component.contracts.length; i++) {
+      if (component.contracts[i] instanceof CapabilityContract
+          && (component.contracts[i] as CapabilityContract).name.startsWith('host.')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private containsPayload(expression: Expr): boolean {
+    if (expression instanceof PathExpr) {
+      return (expression as PathExpr).parts.length > 0
+        && (expression as PathExpr).parts[0] === 'payload';
+    }
+    if (expression instanceof Has) {
+      return this.containsPayload((expression as Has).path);
+    }
+    if (expression instanceof Unary) {
+      return this.containsPayload((expression as Unary).operand);
+    }
+    if (expression instanceof Binary) {
+      return this.containsPayload((expression as Binary).left)
+        || this.containsPayload((expression as Binary).right);
+    }
+    return false;
   }
 
   private checkAssignable(actual: TypeRef, expected: TypeRef, span: UiSpan): void {
