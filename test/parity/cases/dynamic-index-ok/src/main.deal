@@ -1,0 +1,22 @@
+// @spec: Parity — dynamic table index reads
+// @description: computed-key table reads (read + write paths)
+// @expected: compile-ok
+// @features: tables, index
+
+export function getTag(profile: Record<string, unknown>, key: string): unknown {
+  return profile[key];
+}
+
+export function putTag(profile: Record<string, unknown>, key: string,
+                       value: unknown): Record<string, unknown> {
+  profile[key] = value;
+  return profile;
+}
+
+export function readStatic(profile: Record<string, unknown>): unknown {
+  return profile["fixed"];
+}
+
+export function main(): null {
+  return null;
+}

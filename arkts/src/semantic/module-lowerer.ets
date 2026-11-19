@@ -1839,7 +1839,7 @@ export class ModuleLowerer {
   private lowerIndexRead(index: IndexExpr, slot: ValueId | null): ValueId {
     const objectType = this.checkedType(index.array);
     if (objectType instanceof TypeTable) {
-      throw new Error('table index reads not ported yet (E2 arm)');
+      return this.lowerTableIndexRead(index, slot);
     }
     if (!(objectType instanceof TypeArray)) {
       throw new Error('index read on a non-array checked type (producer defect)');
@@ -1940,7 +1940,42 @@ export class ModuleLowerer {
         ((index.index as LiteralExpr).value as StringLiteral).value,
         index.span, this.checkedType(index), slot);
     }
-    throw new Error('dynamic table index reads not ported yet');
+    return this.lowerDynamicTableIndexRead(index, slot);
+  }
+
+  private lowerDynamicTableIndexRead(index: IndexExpr, slot: ValueId | null): ValueId {
+    const contextualType = this.checkedType(index);
+    const resultType = ContainerPayloadDescriptors.resultDescriptorOf(contextualType);
+    const tableDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(TypeTable.INSTANCE);
+    const stringDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE);
+    const container = this.lowerOperand(index.array, null);
+    const key = this.lowerOperand(index.index, null);
+    const normalizedSlot = this.emitOperandOp(SemanticOpKind.INDEX_NORMALIZE,
+      new IndexNormalizePayload(IndexMode.TABLE_READ, key, key),
+      [key, key], [stringDescriptor, stringDescriptor],
+      index.span, stringDescriptor, FailurePolicyId.NO_DEAL_FAILURE, null);
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaryAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const boundaryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(index.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(opId, SemanticOpKind.INDEX_READ,
+      new IndexReadPayload(container, normalizedSlot, boundaryOpId),
+      result, resultType, [container, normalizedSlot],
+      [tableDescriptor, stringDescriptor],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    const childPolicy = resultType instanceof DescFunc
+      ? FailurePolicyId.FUNCTION_SIGNATURE : FailurePolicyId.TYPE_DESCRIPTOR;
+    const boundaryOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(index.span),
+      SourceOriginKind.SYNTHETIC, boundaryAnchor, opId);
+    this.emit(this.buildOpWith(boundaryOpId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.CONTEXTUAL_TABLE_READ, resultType, result,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], childPolicy, boundaryOrigin));
+    this.registerDynamicMaterialization(result, opId, resultType);
+    return result;
   }
 
   private lowerMemberAccess(access: MemberAccessExpr, slot: ValueId | null): ValueId {
