@@ -1,0 +1,17 @@
+// @spec: Parity — Async/await
+// @description: async function with await over a declared async body
+// @expected: compile-ok
+// @features: async, await
+
+async function compute(n: number): Promise<number> {
+  return n * 2;
+}
+
+export async function run(n: number): Promise<number> {
+  let value: number = await compute(n);
+  return value + 1;
+}
+
+export function main(): null {
+  return null;
+}

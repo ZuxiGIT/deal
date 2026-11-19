@@ -34,19 +34,21 @@ import {
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
   FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
-  FieldBoundary, ClassNewPayload, JsonFromClassPayload, JsonToClassPayload
+  FieldBoundary, ClassNewPayload, JsonFromClassPayload, JsonToClassPayload,
+  AsyncStartPayload, AwaitPayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
-import { ClassId } from './ir/ids';
-import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind, IterationMode } from './ir/ir-enums';
+import { ClassId, SemanticValue } from './ir/ids';
+import { AsyncTokenId, AsyncTokenCanonical, AsyncTokenAlias, AsyncTokenOwner, AsyncLinkKind } from './ir/async-token-id';
+import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind, IterationMode, ParameterBoundaryMode } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
   UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
-  AssertionExpr,
+  AssertionExpr, AwaitExpression,
   IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
   ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField, TypeNode,
   NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode
@@ -55,7 +57,8 @@ import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
-  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider
+  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider,
+  AsyncStartSource
 } from './ir/selectors';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeArray, TypeTable, TypeNullable,
@@ -569,6 +572,8 @@ export class ModuleLowerer {
   private readonly jsonableClassTexts: Set<string> = new Set<string>();
   private readonly contextsByBindingId: Map<BindingId, FunctionContext> =
     new Map<BindingId, FunctionContext>();
+  private readonly contextsByFunctionId: Map<FunctionId, FunctionContext> =
+    new Map<FunctionId, FunctionContext>();
   private readonly moduleEntryExportNames: Map<FunctionId, string> =
     new Map<FunctionId, string>();
   private readonly nestedGroupMemberBindings: Set<BindingId> = new Set<BindingId>();
@@ -774,6 +779,20 @@ export class ModuleLowerer {
                   resultType: RuntimeDescriptor | InternalResultType | null,
                   failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
     return this.buildOpWith(opId, kind, payload, result, resultType, [], [], failurePolicy, origin);
+  }
+
+  private buildOpWithValue(opId: OpId, kind: SemanticOpKind, payload: KindPayload,
+                            result: SemanticValue | null,
+                            resultType: RuntimeDescriptor | InternalResultType | null,
+                            operands: ValueId[], operandTypes: RuntimeDescriptor[],
+                            failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
+    const placeholder = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
+      'placeholder');
+    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
+    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
+      digest);
+    return new SemanticOp(opId, kind, origin, result, resultType, operands,
+      operandTypes, payload, failurePolicy, contract);
   }
 
   private buildOpWith(opId: OpId, kind: SemanticOpKind, payload: KindPayload,
@@ -1302,6 +1321,9 @@ export class ModuleLowerer {
     }
     if (expr instanceof AssignmentExpr) {
       return this.lowerAssignment(expr as AssignmentExpr, slot);
+    }
+    if (expr instanceof AwaitExpression) {
+      return this.lowerAwaitExpression(expr as AwaitExpression, slot);
     }
     if (expr instanceof AssertionExpr) {
       const value = this.lowerExpressionCore((expr as AssertionExpr).value, null);
@@ -2065,9 +2087,200 @@ export class ModuleLowerer {
     return entry;
   }
 
+  private lowerAwaitExpression(awaitExpression: AwaitExpression,
+                               slot: ValueId | null): ValueId {
+    if (!(awaitExpression.callee instanceof CallExpr)) {
+      throw new Error("await callee shape " + awaitExpression.callee.constructor.name
+        + " (the parser's E1042 pins await over a call)");
+    }
+    return this.lowerAwaitCall(awaitExpression.callee as CallExpr, slot,
+      awaitExpression.span);
+  }
+
+  private lowerAwaitCall(call: CallExpr, slot: ValueId | null, awaitSpan: Span): ValueId {
+    if (call.callee instanceof IdentifierExpr) {
+      const identifier = call.callee as IdentifierExpr;
+      const site = this.bindingSiteOf(identifier.name);
+      if (site === null) {
+        throw new Error('awaited callee \'' + identifier.name
+          + '\' outside the ported window (dynamic/host arms)');
+      }
+      const context = this.contextsByBindingId.get(site.binding);
+      if (context === undefined) {
+        throw new Error('awaited callee \'' + identifier.name
+          + '\' outside the ported window (dynamic/host arms)');
+      }
+      if (this.captureCarriedInvocation(site.binding, context)) {
+        throw new Error('capture-carrying await of \'' + identifier.name
+          + '\' not ported yet (value-carried arm)');
+      }
+      return this.lowerAwaitDeclared(call, slot, awaitSpan, identifier, context);
+    }
+    if (call.callee instanceof MemberAccessExpr) {
+      const access = call.callee as MemberAccessExpr;
+      if (access.obj instanceof IdentifierExpr
+          && this.isModuleSymbol((access.obj as IdentifierExpr).name)) {
+        const materialization = this.materializeImportRead(access,
+          access.obj as IdentifierExpr, null);
+        if (!(materialization.descriptor instanceof DescFunc)
+            || materialization.binding === null) {
+          throw new Error("await callee '" + (access.obj as IdentifierExpr).name + '.'
+            + access.field + "' is not a function-typed export");
+        }
+        const descriptor = materialization.descriptor as DescFunc;
+        if (!descriptor.isAsync) {
+          throw new Error('await of non-async function \'' + access.field + "'");
+        }
+        return this.lowerAsyncStart(call, slot, awaitSpan, materialization.binding);
+      }
+    }
+    throw new Error('await callee shape outside the ported window');
+  }
+
+  private lowerAwaitDeclared(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
+                             identifier: IdentifierExpr, context: FunctionContext): ValueId {
+    if (!context.signature.isAsync) {
+      throw new Error("await of non-async function '" + identifier.name
+        + "' (the checker's E3013 pins the shape)");
+    }
+    context.assignShape(InvocationShape.SOURCE_ASYNC, context.callSiteOpId);
+    this.lowerExpressionCore(identifier, null);
+    return this.lowerAsyncStart(call, slot, awaitSpan,
+      new LoweredBodyBinding(context.functionId, context.bodyBlock));
+  }
+
+  private lowerAsyncStart(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
+                          binding: FunctionExecutionBinding): ValueId {
+    let source: AsyncStartSource = AsyncStartSource.DEAL_BODY;
+    let startOpId: OpId;
+    let returnBoundaryOpId: OpId | null = null;
+    let hostOperationLabel: string | null = null;
+    let token: AsyncTokenId;
+    let policy = FailurePolicyId.NO_DEAL_FAILURE;
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
+        this.checkedType(call.args[i])));
+    }
+    let signature: DescFunc;
+    if (binding instanceof LoweredBodyBinding) {
+      const body = binding as LoweredBodyBinding;
+      const context = this.contextsByFunctionId.get(body.functionId);
+      if (context === undefined) {
+        throw new Error("the async body binding's function " + body.functionId.id
+          + ' has no lowering context (producer defect)');
+      }
+      context.assignShape(InvocationShape.SOURCE_ASYNC, context.callSiteOpId);
+      startOpId = context.callSiteUsed
+        ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0) : context.callSiteOpId;
+      context.callSiteUsed = true;
+      returnBoundaryOpId = context.returnBoundaryOpId;
+      signature = context.signature;
+      token = new AsyncTokenCanonical(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0),
+        AsyncTokenOwner.DEAL_BODY_TASK);
+      if (args.length !== context.signature.paramTypes.length) {
+        throw new Error('async call with ' + args.length + ' arguments for '
+          + context.signature.paramTypes.length + ' parameters');
+      }
+      for (let i = 0; i < args.length; i++) {
+        const boundary = this.buildChildBoundary(BoundaryKind.FUNCTION_PARAMETER,
+          context.signature.paramTypes[i], args[i], context.parameterSpan(i), startOpId);
+        parameterBoundaryOps.push(boundary);
+        parameterBoundaryIds.push(boundary.opId);
+      }
+    } else if (binding instanceof HostFunctionBinding) {
+      const host = binding as HostFunctionBinding;
+      source = AsyncStartSource.HOST;
+      startOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      hostOperationLabel = host.hostModuleId.path + '.' + host.exportName;
+      signature = host.descriptor;
+      token = new AsyncTokenCanonical(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0),
+        AsyncTokenOwner.HOST_OPERATION);
+      policy = FailurePolicyId.ASYNC_OPERATION_HANDLE;
+      if (args.length !== host.descriptor.paramTypes.length) {
+        throw new Error('async host call with ' + args.length + ' arguments for '
+          + host.descriptor.paramTypes.length + ' parameters');
+      }
+      for (let i = 0; i < args.length; i++) {
+        const boundary = this.buildChildBoundaryWithPolicy(BoundaryKind.DEAL_TO_HOST,
+          host.descriptor.paramTypes[i], FailurePolicyId.HOST_PARAMETER, args[i], call.span,
+          startOpId);
+        parameterBoundaryOps.push(boundary);
+        parameterBoundaryIds.push(boundary.opId);
+      }
+    } else if (binding instanceof ExternalFunctionBinding) {
+      const external = binding as ExternalFunctionBinding;
+      source = AsyncStartSource.EXTERNAL;
+      startOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      signature = external.descriptor;
+      const moduleEntries = this.calleeExternalEntries.get(external.moduleId.path);
+      const entryOp = moduleEntries === undefined ? undefined
+        : moduleEntries.get(external.exportName);
+      if (entryOp === undefined) {
+        throw new Error('the async external call of \'' + external.moduleId.path + '.\''
+          + external.exportName + "' has no recorded EXTERNAL_ENTRY in the callee unit");
+      }
+      const calleeToken = new AsyncTokenCanonical(entryOp.id, AsyncTokenOwner.DEAL_BODY_TASK);
+      token = new AsyncTokenAlias(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), calleeToken,
+        AsyncLinkKind.EXTERNAL_LINK);
+      if (args.length !== external.descriptor.paramTypes.length) {
+        throw new Error('async external call with ' + args.length + ' arguments for '
+          + external.descriptor.paramTypes.length + ' parameters');
+      }
+      for (let i = 0; i < args.length; i++) {
+        const declared = this.declaredParameterSpan(external.moduleId, external.exportName,
+          args.length, i);
+        const boundary = this.buildChildBoundaryFrom(BoundaryKind.EXTERNAL_PARAMETER,
+          external.descriptor.paramTypes[i], args[i],
+          declared === null ? call.span : declared.span,
+          declared === null ? this.sourceId : declared.sourceId, startOpId);
+        parameterBoundaryOps.push(boundary);
+        parameterBoundaryIds.push(boundary.opId);
+      }
+    } else {
+      throw new Error('async start binding shape outside the ported window');
+    }
+    const completion = signature.returnType;
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWithValue(startOpId, SemanticOpKind.ASYNC_START,
+      new AsyncStartPayload(new CallCalleeStatic(binding), source, ParameterBoundaryMode.RUN,
+        parameterBoundaryIds, completion, returnBoundaryOpId, hostOperationLabel, null),
+      token, InternalResultType.INTERNAL_ASYNC, args, argTypes, policy, origin));
+    for (let i = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    return this.lowerAwait(token, completion, awaitSpan, slot);
+  }
+
+  private lowerAwait(token: AsyncTokenId, completion: RuntimeDescriptor, awaitSpan: Span,
+                     slot: ValueId | null): ValueId {
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const awaitAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const awaitOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const awaitOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(awaitSpan),
+      SourceOriginKind.USER, awaitAnchor, this.currentParent());
+    const completionBoundary = this.buildChildBoundaryWithPolicy(
+      BoundaryKind.ASYNC_COMPLETION, completion, FailurePolicyId.ASYNC_COMPLETION,
+      result, awaitSpan, awaitOpId);
+    this.emit(this.buildOpWith(awaitOpId, SemanticOpKind.AWAIT,
+      new AwaitPayload(token, completion, completionBoundary.opId),
+      result, completion, [], [], FailurePolicyId.NO_DEAL_FAILURE, awaitOrigin));
+    this.emit(completionBoundary);
+    this.registerDynamicMaterialization(result, awaitOpId, completion);
+    return result;
+  }
+
   private declaredParameterSpan(calleeModule: ModuleId, functionName: string, arity: number,
-                                parameterIndex: number): DeclaredParameterOrigin | null {
-    const moduleIndex = this.declaredParameterAnnotations.get(calleeModule.path);
+                                parameterIndex: number): DeclaredParameterOrigin | null {    const moduleIndex = this.declaredParameterAnnotations.get(calleeModule.path);
     if (moduleIndex === undefined) {
       return null;
     }
@@ -3675,6 +3888,7 @@ export class ModuleLowerer {
         this.functionContexts.set(incarnation, context);
         this.moduleFunctionContexts.set(functionDecl.name, context);
         this.contextsByBindingId.set(binding, context);
+        this.contextsByFunctionId.set(functionId, context);
         if (this.isExported(functionDecl.name) && functionDecl.name !== 'main') {
           const shapeOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
           context.assignShape(InvocationShape.EXTERNAL_ENTRY_SHAPE, shapeOpId);
@@ -3753,6 +3967,7 @@ export class ModuleLowerer {
         this.functionContexts.set(incarnation, context);
         this.moduleFunctionContexts.set(name, context);
         this.contextsByBindingId.set(binding, context);
+        this.contextsByFunctionId.set(functionId, context);
         const closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
         this.functionIdentity.set(incarnation, closureIdentity);
         this.moduleFunctionIdentities.set(name, closureIdentity);

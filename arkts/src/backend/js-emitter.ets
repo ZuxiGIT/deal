@@ -53,7 +53,7 @@ import { StructuredBodyTable } from '../semantic/ir/module-tail';
 import { ExternalExecutionOwner } from '../semantic/ir/execution-binding';
 import { SourceSpan, SourceOrigin } from '../semantic/ir/source-origin';
 import { StdlibCatalogEntry, StdlibFunctionCatalog } from '../semantic/stdlib-function-catalog';
-import { AsyncTokenId } from '../semantic/ir/async-token-id';
+import { AsyncTokenId, AsyncTokenAlias } from '../semantic/ir/async-token-id';
 import { ChainOperandCompletion, ChainIndex } from './chain-operand-completion';
 import { SourceMapRecorder, SourceMapping } from './source-map';
 
@@ -183,6 +183,8 @@ export class JsEmitterSession {
   private readonly boundaryChildren = new Map<OpId, SemanticOp[]>();
   private readonly bindingDeclarations = new Map<BlockId, SemanticOp[]>();
   private readonly chainOperands = new Map<ModuleId, ChainIndex>();
+  private readonly startByTokenId = new Map<number, OpId>();
+  private readonly awaitOfStart = new Map<OpId, SemanticOp>();
   private readonly classPlanExprs = new Map<string, string>();
   private readonly classFieldsExprs = new Map<string, string>();
   private readonly ownedChildren = new Set<OpId>();
@@ -293,6 +295,9 @@ export class JsEmitterSession {
     });
     for (let i = 0; i < unit.ops.length; i++) {
       const op = unit.ops[i];
+      if (op.kind.name === 'ASYNC_START' && op.result instanceof AsyncTokenId) {
+        this.startByTokenId.set((op.result as AsyncTokenId).tokenId(), op.opId);
+      }
       if (op.kind.name !== 'CLOSURE_NEW' || !(op.result instanceof ValueId)) {
         continue;
       }
@@ -332,6 +337,17 @@ export class JsEmitterSession {
       }
       this.functionParameters.set(id.id, parameters.slice());
     });
+    for (let i = 0; i < unit.ops.length; i++) {
+      const op = unit.ops[i];
+      if (op.kind.name !== 'AWAIT') {
+        continue;
+      }
+      const payload = op.payload as AwaitPayload;
+      const startOp = this.publishingStart(op, payload.token);
+      if (!this.awaitOfStart.has(startOp)) {
+        this.awaitOfStart.set(startOp, op);
+      }
+    }
     const chainIndex = ChainOperandCompletion.index(unit);
     this.chainOperands.set(unit.moduleId, chainIndex);
     chainIndex.structuralOwnersOf().forEach((opId: OpId) => {
@@ -1544,6 +1560,10 @@ export class JsEmitterSession {
     }
     const callArguments = arguments_.slice();
     callArguments.push(JsEmitterSession.spanArgs(op));
+    const awaiting = this.awaitOfStart.get(op.opId);
+    if (awaiting !== undefined) {
+      callArguments.push(JsEmitterSession.spanArgs(awaiting));
+    }
     this.emitLine(target + ' = ' + this.asyncCalleeExpr(op, payload, binding) + '.$f('
       + callArguments.join(', ') + ');');
   }
@@ -1589,10 +1609,22 @@ export class JsEmitterSession {
       + ' resolves a binding outside the emitted slice');
   }
 
+  private publishingStart(awaitingOp: SemanticOp, token: AsyncTokenId): OpId {
+    let found = this.startByTokenId.get(token.tokenId());
+    if (found === undefined && token instanceof AsyncTokenAlias) {
+      found = this.startByTokenId.get((token as AsyncTokenAlias).referent.tokenId());
+    }
+    if (found === undefined) {
+      throw new Error('the async token ' + token + ' resolves to no started operation');
+    }
+    return found;
+  }
+
   private emitAwait(op: SemanticOp): void {
     const payload = op.payload as AwaitPayload;
     const target = this.slotOf(op);
-    this.emitLine(target + ' = await ' + JsEmitterSession.startSlot(op.opId) + ';');
+    this.emitLine(target + ' = await '
+      + JsEmitterSession.startSlot(this.publishingStart(op, payload.token)) + ';');
     const boundary = this.opsById.get(payload.completionBoundaryOpId);
     if (boundary === undefined) {
       throw new SharedEmissionFailure('the AWAIT ' + op.opId
