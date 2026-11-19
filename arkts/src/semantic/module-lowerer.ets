@@ -536,6 +536,7 @@ export class ModuleLowerer {
   private readonly blockTerminated: Map<BlockId, boolean> = new Map<BlockId, boolean>();
   private readonly blockExits: Map<BlockId, BlockExit> = new Map<BlockId, BlockExit>();
   private readonly chainParents: OpId[] = [];
+  private hostClassLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
   private readonly variableBindings: Map<Object, BindingId> = new Map<Object, BindingId>();
   private readonly bindingCore: boolean;
   private readonly closureCore: boolean;
@@ -1792,6 +1793,13 @@ export class ModuleLowerer {
         layout = shared.layout;
         constructionProvider = ConstructionProvider.SHARED_FACTORY;
         classFactoryRef = new ClassFactoryId(shared.factoryEntry);
+      }
+    }
+    if (layout === null) {
+      const hostLayout = this.hostClassLayouts.get(classId.text());
+      if (hostLayout !== undefined) {
+        layout = hostLayout;
+        constructionProvider = ConstructionProvider.HOST_DECLARATION;
       }
     }
     if (layout === null) {
@@ -4880,6 +4888,10 @@ export class ModuleLowerer {
 
   setProjectClassFacts(facts: Map<string, ProjectClassFact>): void {
     this.projectClassFacts = facts;
+  }
+
+  setHostClassLayouts(layouts: Map<string, ClassLayout>): void {
+    this.hostClassLayouts = layouts;
   }
 
   recordedEntriesOf(): Map<string, OpId> {

@@ -7,7 +7,7 @@ import { Parser } from '../parser/parser';
 import { checkProgram, checkProgramIdentified } from '../checker/checker-driver';
 import { ModuleClassification } from '../checker/name-resolver';
 import { StdlibStubResolver } from '../checker/checker-driver';
-import { ModuleRegistry, ProjectModuleInput, CheckFailed } from './registry';
+import { ModuleRegistry, ProjectModuleInput, CheckFailed, ExternalDeclaredField } from './registry';
 import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
 import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import {
@@ -15,7 +15,7 @@ import {
   ExpressionNode,
   ClassDeclaration, StatementNode, TypeNode
 } from '../ast/nodes';
-import { ModuleId, OpId, ClassFactoryId } from '../semantic/ir/ids';
+import { ModuleId, OpId, ClassFactoryId, ClassId } from '../semantic/ir/ids';
 import { DealType, TypeErrorType } from '../types/types';
 import {
   ExternalModuleKind, ResolvedImport, ExportInterface, SemanticProfile
@@ -25,10 +25,12 @@ import {
   ProjectModuleIdentity
 } from '../identity/identity';
 import { CheckedModuleInput, CheckedModuleKind } from '../semantic/checked-input';
+import { ClassSymbol } from '../checker/symbols';
 import { SemanticIdAllocator } from '../semantic/ir/id-allocator';
 import { lowerModule } from '../semantic/lowerer';
 import { ModuleLowerer, ProjectClassFact } from '../semantic/module-lowerer';
-import { ClassLayout } from '../semantic/ir/execution-binding';
+import { ClassLayout, ClassFieldLayout } from '../semantic/ir/execution-binding';
+import { ConstructionProvider } from '../semantic/ir/selectors';
 import { ClassFactoryPayload } from '../semantic/ir/kind-payload';
 import { LoweredModuleUnit, ClassFactoryRegistry } from '../semantic/ir/lowered-module-unit';
 import { StructuredBodyTable } from '../semantic/ir/module-tail';
@@ -230,7 +232,8 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
                              profile: SemanticProfile, interfaceHash: string,
                              capabilityRegistryHash: string,
                              allocator: SemanticIdAllocator,
-                             externalsMap: Map<string, string>): ProjectLowering {
+                             externalsMap: Map<string, string>,
+                             hostClassLayouts: Map<string, ClassLayout>): ProjectLowering {
   const tables = new Map<ModuleId, StructuredBodyTable>();
   const registries = new Map<ModuleId, ClassFactoryRegistry>();
   const units = new Map<ModuleId, LoweredModuleUnit>();
@@ -270,6 +273,7 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       lowerer.setCalleeExternalEntries(calleeEntries);
       lowerer.setDeclaredParameterAnnotations(paramIndex);
       lowerer.setProjectClassFacts(projectClassFacts);
+      lowerer.setHostClassLayouts(hostClassLayouts);
       lowerer.lowerModuleBody(program.statements);
       const imports: ModuleId[] = [];
       for (let j = 0; j < facts.imports.length; j++) {
@@ -396,8 +400,25 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
   const tables = new Map<ModuleId, StructuredBodyTable>();
   const registries = new Map<ModuleId, ClassFactoryRegistry>();
   const sourceFiles = new Map<ModuleId, JsSourceFile>();
+  const hostClassLayouts = new Map<string, ClassLayout>();
+  for (let i = 0; i < registry.externalModuleIds().length; i++) {
+    const specifier = registry.externalModuleIds()[i];
+    registry.externalClassesOf(specifier).forEach((symbol: ClassSymbol, name: string) => {
+      const fields = registry.externalClassFieldsOf(specifier, name);
+      if (fields === null) {
+        return;
+      }
+      const layouts: ClassFieldLayout[] = [];
+      for (let j = 0; j < fields.length; j++) {
+        layouts.push(new ClassFieldLayout(fields[j].name, fields[j].descriptor,
+          fields[j].required, ConstructionProvider.HOST_DECLARATION));
+      }
+      hostClassLayouts.set('@$external/' + specifier + '/' + name,
+        new ClassLayout(new ClassId('@$external/' + specifier, name), layouts));
+    });
+  }
   const lowered = lowerProjectModules(registry, ordered, profile, interfaceHash,
-    capabilityRegistryHash, allocator, externalsMap);
+    capabilityRegistryHash, allocator, externalsMap, hostClassLayouts);
   if (lowered.units === null) {
     return '{"profile":"DEAL_V1_5","diagnostics":'
       + DiagnosticStructuredOutput.toJson([]) + ',"modules":null,"internalError":'
@@ -423,7 +444,8 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
     hostDeclarations.set(specifier, entry);
   }
   const emission = emitProductionProject(new JsEmissionInput(units, tables, registries,
-    sourceFiles, new ModuleId(ordered[ordered.length - 1]), true, hostDeclarations));
+    sourceFiles, new ModuleId(ordered[ordered.length - 1]), true, hostDeclarations,
+    hostClassLayouts));
   let modulesJson = '[';
   for (let i = 0; i < emission.modules.length; i++) {
     const artifact = emission.modules[i];

@@ -125,13 +125,15 @@ export class JsEmissionInput {
   readonly entryModule: ModuleId;
   readonly sourceMap: boolean;
   readonly hostDeclarations: Map<string, Map<string, RuntimeDescriptor>>;
+  readonly hostClassLayouts: Map<string, ClassLayout>;
 
   constructor(modules: Map<ModuleId, LoweredModuleUnit>,
               tables: Map<ModuleId, StructuredBodyTable>,
               registries: Map<ModuleId, ClassFactoryRegistry>,
               sourceFiles: Map<ModuleId, JsSourceFile>, entryModule: ModuleId,
               sourceMap: boolean,
-              hostDeclarations: Map<string, Map<string, RuntimeDescriptor>> | null = null) {
+              hostDeclarations: Map<string, Map<string, RuntimeDescriptor>> | null = null,
+              hostClassLayouts: Map<string, ClassLayout> | null = null) {
     if (modules === null) {
       throw new Error('modules must not be null');
     }
@@ -146,6 +148,8 @@ export class JsEmissionInput {
     }
     this.hostDeclarations = hostDeclarations === null
       ? new Map<string, Map<string, RuntimeDescriptor>>() : hostDeclarations;
+    this.hostClassLayouts = hostClassLayouts === null
+      ? new Map<string, ClassLayout>() : hostClassLayouts;
     if (entryModule === null) {
       throw new Error('entryModule must not be null');
     }
@@ -165,6 +169,26 @@ export class SharedEmissionFailure extends Error {
 }
 
 export class JsEmitterSession {
+  static classLayoutEquals(left: ClassLayout, right: ClassLayout): boolean {
+    if (left.classId.text() !== right.classId.text()) {
+      return false;
+    }
+    if (left.fields.length !== right.fields.length) {
+      return false;
+    }
+    for (let i = 0; i < left.fields.length; i++) {
+      const l = left.fields[i];
+      const r = right.fields[i];
+      if (l.name !== r.name
+          || l.required !== r.required
+          || l.descriptor.canonicalSpecText() !== r.descriptor.canonicalSpecText()
+          || l.constructionProvider.name !== r.constructionProvider.name) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private readonly input: JsEmissionInput;
   private readonly units = new Map<ModuleId, LoweredModuleUnit>();
   private readonly tables = new Map<ModuleId, StructuredBodyTable>();
@@ -177,6 +201,7 @@ export class JsEmitterSession {
   private readonly producerByValue = new Map<number, SemanticOp>();
   private readonly importKinds = new Map<string, ModuleImportKind>();
   private readonly stdlibSurfaces = new Map<string, string>();
+  private readonly hostOccurrences = new Map<ModuleId, BindingId>();
   private readonly closureBindings = new Map<number, string>();
   private readonly functions = new Map<number, LoweredFunction>();
   private readonly functionParameters = new Map<number, BindingId[]>();
@@ -288,6 +313,12 @@ export class JsEmitterSession {
         const importPayload = op.payload as ModuleImportPayload;
         if (!this.importKinds.has(importPayload.resolvedModule.path)) {
           this.importKinds.set(importPayload.resolvedModule.path, importPayload.kind);
+        }
+        if (importPayload.kind === ModuleImportKind.HOST
+            && importPayload.aliasCells.length > 0
+            && !this.hostOccurrences.has(importPayload.resolvedModule)) {
+          this.hostOccurrences.set(importPayload.resolvedModule,
+            importPayload.aliasCells[0]);
         }
       }
     }
@@ -2012,10 +2043,38 @@ export class JsEmitterSession {
         map += ', ';
       }
       first = false;
-      map += JsEmitterSession.jsString(name) + ': { $k: "function", $d: '
-        + JsEmitterSession.jsString(descriptor.canonicalSpecText()) + ' }';
+      if (descriptor instanceof DescClass) {
+        map += JsEmitterSession.jsString(name) + ': { $k: "class", $d: '
+          + JsEmitterSession.jsString(descriptor.canonicalSpecText()) + ', $fields: '
+          + this.declaredHostFields(modulePath, name) + ' }';
+      } else {
+        map += JsEmitterSession.jsString(name) + ': { $k: "function", $d: '
+          + JsEmitterSession.jsString(descriptor.canonicalSpecText()) + ' }';
+      }
     });
     return map + '}';
+  }
+
+  private declaredHostFields(modulePath: string, className: string): string {
+    const layout = this.input.hostClassLayouts.get('@$external/' + modulePath + '/'
+      + className);
+    if (layout === undefined) {
+      throw new SharedEmissionFailure('the declared host class \'' + className
+        + '\' of \'' + modulePath + '\' has no host-declaration layout (producer defect)');
+    }
+    let fields = '[';
+    for (let i = 0; i < layout.fields.length; i++) {
+      const field = layout.fields[i];
+      if (i > 0) {
+        fields += ', ';
+      }
+      fields += '{ name: ' + JsEmitterSession.jsString(field.name)
+        + ', $d: ' + JsEmitterSession.jsString(field.descriptor.canonicalSpecText())
+        + ', optional: ' + (!field.required ? 'true' : 'false')
+        + ', nullable: ' + (field.descriptor instanceof DescNullable ? 'true' : 'false')
+        + ' }';
+    }
+    return fields + ']';
   }
 
   private emitExportRead(op: SemanticOp): void {
@@ -2190,9 +2249,73 @@ export class JsEmitterSession {
       this.emitBuiltinErrorConstruction(op, payload);
       return;
     }
+    if (payload.constructionProvider.name === 'HOST_DECLARATION') {
+      this.emitClassNewHost(op, payload);
+      return;
+    }
     throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
       + ' construction provider ' + payload.constructionProvider.name
       + ' is not ported yet (HOST_DECLARATION arm)');
+  }
+
+  private emitClassNewHost(op: SemanticOp, payload: ClassNewPayload): void {
+    const layout = payload.layout;
+    const registered = this.input.hostClassLayouts.get(payload.classId.text());
+    if (registered === undefined
+        || !JsEmitterSession.classLayoutEquals(registered, layout)) {
+      throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+        + ' carries a host-declaration layout for ' + payload.classId.text()
+        + ' that differs from the declaration module\'s registered layout '
+        + '(producer defect)');
+    }
+    const declared = this.declaredHostClassOf(payload.classId);
+    const provided = '$pv' + op.opId.id;
+    this.emitLine('const ' + provided + ' = {};');
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      const field = payload.providedFields[i];
+      this.emitLine('$rt.setProp(' + provided + ', '
+        + JsEmitterSession.jsString(field.name) + ', '
+        + JsEmitterSession.slot(field.valueOpId) + ');');
+    }
+    const target = this.slotOf(op);
+    this.emitLine(target + ' = ' + JsEmitterSession.cell(declared, 0) + '['
+      + JsEmitterSession.jsString(payload.classId.name + '$new') + '](' + provided + ', '
+      + JsEmitterSession.spanArgs(op) + ');');
+    for (let i = 0; i < payload.fieldBoundaries.length; i++) {
+      const entry = payload.fieldBoundaries[i];
+      const boundary = this.opsById.get(entry.boundaryOpId);
+      if (boundary === undefined) {
+        throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+          + ' names the unknown boundary ' + entry.boundaryOpId);
+      }
+      const boundaryPayload = boundary.payload as BoundaryPayload;
+      if (!(boundaryPayload.kind === BoundaryKind.CLASS_LITERAL_FIELD)) {
+        throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+          + ' host-declaration construction carries the '
+          + boundaryPayload.kind + ' boundary cell ' + boundary.opId);
+      }
+      const admitted = '$h' + boundary.opId.id;
+      this.emitLine('const ' + admitted + ' = '
+        + this.boundaryCheckExpr(boundary, JsEmitterSession.slot(boundaryPayload.input))
+        + ';');
+      this.emitLine('$rt.setProp(' + target + ', ' + JsEmitterSession.jsString(entry.field)
+        + ', ' + admitted + ');');
+    }
+  }
+
+  private declaredHostClassOf(classId: ClassId): BindingId {
+    let found: BindingId | null = null;
+    this.hostOccurrences.forEach((cell: BindingId, module: ModuleId) => {
+      if (found === null && classId.text() === '@$external/' + module.path + '/'
+          + classId.name) {
+        found = cell;
+      }
+    });
+    if (found === null) {
+      throw new SharedEmissionFailure('the CLASS_NEW of ' + classId.text()
+        + ' has no HOST import occurrence in the artifact (producer defect)');
+    }
+    return found;
   }
 
   private emitClassNewSharedFactory(op: SemanticOp, payload: ClassNewPayload): void {

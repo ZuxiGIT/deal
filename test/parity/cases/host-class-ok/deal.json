@@ -1,0 +1,1 @@
+{"languageVersion": "1.5", "backend": "js", "moduleRoots": ["src"], "externals": {"room": {"declaration": "room.d.deal"}}}

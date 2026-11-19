@@ -17,6 +17,8 @@ import { CheckResult } from '../checker/check-result';
 import { checkProgramIdentified } from '../checker/checker-driver';
 import { NameResolver, ModuleClassification } from '../checker/name-resolver';
 import { ModuleResolver } from '../checker/module-resolver';
+import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
+import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
 import { ClassSymbol, FunctionSymbol, Symbol, SymbolTable } from '../checker/symbols';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
@@ -24,6 +26,18 @@ import {
 } from '../identity/identity';
 import { TypeChecker } from '../checker/type-checker';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
+
+export class ExternalDeclaredField {
+  readonly name: string;
+  readonly descriptor: RuntimeDescriptor;
+  readonly required: boolean;
+
+  constructor(name: string, descriptor: RuntimeDescriptor, required: boolean) {
+    this.name = name;
+    this.descriptor = descriptor;
+    this.required = required;
+  }
+}
 
 export class ProjectModuleInput {
   readonly path: string;
@@ -87,6 +101,37 @@ export class ModuleRegistry implements ModuleResolver {
   externalExportTypesOf(specifier: string): Map<string, DealType> {
     const map = this.externalExportTypes.get(specifier);
     return map === undefined ? new Map<string, DealType>() : map;
+  }
+
+  externalClassesOf(specifier: string): Map<string, ClassSymbol> {
+    const map = this.externalExportClasses.get(specifier);
+    return map === undefined ? new Map<string, ClassSymbol>() : map;
+  }
+
+  externalClassFieldsOf(specifier: string,
+                        className: string): ExternalDeclaredField[] | null {
+    const classes = this.externalExportClasses.get(specifier);
+    if (classes === undefined) {
+      return null;
+    }
+    const symbol = classes.get(className);
+    if (symbol === undefined) {
+      return null;
+    }
+    const fields: ExternalDeclaredField[] = [];
+    for (let i = 0; i < symbol.fields.length; i++) {
+      const field = symbol.fields[i];
+      const type = this.resolveDeclType(field.type,
+        this.externalClassNames(specifier));
+      fields.push(new ExternalDeclaredField(field.name,
+        ContainerPayloadDescriptors.resultDescriptorOf(type), !field.optional));
+    }
+    return fields;
+  }
+
+  private externalClassNames(specifier: string): Map<string, ClassSymbol> {
+    const classes = this.externalExportClasses.get(specifier);
+    return classes === undefined ? new Map<string, ClassSymbol>() : classes;
   }
 
   private indexExternalDecl(specifier: string, declSource: string): void {
