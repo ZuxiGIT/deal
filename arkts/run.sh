@@ -41,7 +41,43 @@ capture_deal_text() {
 
 SER=(-p -s "$SERVER" -t "$TARGET")
 
-usage() { echo "usage: $0 compile <file> --backend js --output <out> --diagnostics-json <diag>" >&2; exit 2; }
+usage() { echo "usage: $0 compile <file> --backend js --output <out> --diagnostics-json <diag> | generate-ui <case-dir>" >&2; exit 2; }
+
+if [ "${1:-}" = "generate-ui" ]; then
+  case_dir="$2"
+  [ -d "$case_dir" ] || { echo "no such case dir: $case_dir" >&2; exit 2; }
+  python3 - "$case_dir" <<'PYEOF' > /tmp/deal-ui-desc.json
+import json, os, sys
+case_dir = sys.argv[1]
+desc = {
+  'viewPath': case_dir + '/view.dealui',
+  'viewSource': open(case_dir + '/view.dealui').read(),
+  'dealPath': case_dir + '/app.deal',
+  'dealSource': open(case_dir + '/app.deal').read(),
+  'packSpecifier': './platform-ui.dealui-pack',
+  'packSource': open(case_dir + '/pack.dealui-pack').read(),
+  'framework': {}
+}
+for n in ['core','store','actions','effects','interaction','reconcile','session']:
+    desc['framework'][n] = open('/home/huawei/ohos/deal/ui/ui/%s.deal' % n).read()
+print(json.dumps(desc))
+PYEOF
+  code64="$(base64 -w0 < /tmp/deal-ui-desc.json)"
+  "$HDC" "${SER[@]}" shell hilog -r >/dev/null 2>&1 || true
+  "$HDC" "${SER[@]}" shell aa start -b "$BUNDLE" -a EntryAbility     --ps cmd generate-ui --ps code64 "$code64" >/dev/null 2>&1
+  sleep 8
+  result="$(capture_deal_text)"
+  if [ -z "$result" ]; then
+    sleep 3
+    result="$(capture_deal_text)"
+  fi
+  if [ -z "$result" ]; then
+    echo "generate-ui failed: no harness output captured" >&2
+    exit 1
+  fi
+  printf '%s' "$result"
+  exit 0
+fi
 
 if [ "${1:-}" != "compile" ]; then
   usage

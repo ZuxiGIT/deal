@@ -12,10 +12,11 @@ import { ContainerPayloadDescriptors } from '../semantic/container-payload-descr
 import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import {
   ProgramNode, ImportDeclaration, ExportDeclaration, FunctionDeclaration, Span,
+  ExpressionNode,
   ClassDeclaration, StatementNode, TypeNode
 } from '../ast/nodes';
-import { ModuleId, OpId } from '../semantic/ir/ids';
-import { DealType } from '../types/types';
+import { ModuleId, OpId, ClassFactoryId } from '../semantic/ir/ids';
+import { DealType, TypeErrorType } from '../types/types';
 import {
   ExternalModuleKind, ResolvedImport, ExportInterface, SemanticProfile
 } from '../semantic/ir/module-tail';
@@ -26,7 +27,9 @@ import {
 import { CheckedModuleInput, CheckedModuleKind } from '../semantic/checked-input';
 import { SemanticIdAllocator } from '../semantic/ir/id-allocator';
 import { lowerModule } from '../semantic/lowerer';
-import { ModuleLowerer } from '../semantic/module-lowerer';
+import { ModuleLowerer, ProjectClassFact } from '../semantic/module-lowerer';
+import { ClassLayout } from '../semantic/ir/execution-binding';
+import { ClassFactoryPayload } from '../semantic/ir/kind-payload';
 import { LoweredModuleUnit, ClassFactoryRegistry } from '../semantic/ir/lowered-module-unit';
 import { StructuredBodyTable } from '../semantic/ir/module-tail';
 import {
@@ -87,7 +90,10 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
       } else if (isExternal !== undefined && isExternal(raw)) {
         kind = ExternalModuleKind.HOST;
         let spec = raw;
-        if (spec.startsWith('./')) {
+        while (spec.startsWith('../')) {
+          spec = spec.substring(3);
+        }
+        while (spec.startsWith('./')) {
           spec = spec.substring(2);
         }
         if (spec.endsWith('.deal')) {
@@ -96,7 +102,10 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
         resolved = new ModuleId(spec.replace(/\//g, '.'));
       } else {
         let spec = raw;
-        if (spec.startsWith('./')) {
+        while (spec.startsWith('../')) {
+          spec = spec.substring(3);
+        }
+        while (spec.startsWith('./')) {
           spec = spec.substring(2);
         }
         if (spec.endsWith('.deal')) {
@@ -230,9 +239,24 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
   for (let i = 0; i < ordered.length; i++) {
     paramIndex.set(ordered[i], registry.declaredParameterIndex(ordered[i]));
   }
+  let currentStage = '';
+  const projectClassFacts = new Map<string, ProjectClassFact>();
   try {
     for (let i = 0; i < ordered.length; i++) {
+      const probe = registry.checkedResultOf(ordered[i]);
+      const probeHits: string[] = [];
+      probe.typeMap.forEach((type: DealType, node: Object) => {
+        if (type instanceof TypeErrorType) {
+          const n = node as ExpressionNode;
+          probeHits.push(n.span.startLine + ':' + n.span.startColumn);
+        }
+      });
+      if (probeHits.length > 0) {
+        throw new Error('checker sentinel probes in ' + ordered[i] + ': '
+          + probeHits.slice(0, 8).join(', '));
+      }
       const path = ordered[i];
+      currentStage = path;
       const moduleId = new ModuleId(path);
       const checks = registry.checkedResultOf(path);
       const program = registry.programOf(path);
@@ -245,21 +269,45 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       lowerer.setModuleExports(facts.exports);
       lowerer.setCalleeExternalEntries(calleeEntries);
       lowerer.setDeclaredParameterAnnotations(paramIndex);
+      lowerer.setProjectClassFacts(projectClassFacts);
       lowerer.lowerModuleBody(program.statements);
-      calleeEntries.set(path, lowerer.recordedEntriesOf());
       const imports: ModuleId[] = [];
       for (let j = 0; j < facts.imports.length; j++) {
         imports.push(facts.imports[j].resolvedModuleId);
       }
-      const unit = lowerer.buildUnit(imports, profile, interfaceHash,
+      const builtUnit = lowerer.buildUnit(imports, profile, interfaceHash,
         capabilityRegistryHash);
-      units.set(moduleId, unit);
+      units.set(moduleId, builtUnit);
       tables.set(moduleId, lowerer.bodyTableOf());
-      registries.set(moduleId, unit.classFactories);
+      registries.set(moduleId, builtUnit.classFactories);
+      builtUnit.classLayouts.forEach((layout: ClassLayout, text: string) => {
+        if (!projectClassFacts.has(text)) {
+          let factoryEntry = -1;
+          builtUnit.classFactories.factories.forEach((factoryOpId: OpId,
+            entryId: ClassFactoryId) => {
+            if (factoryEntry >= 0) {
+              return;
+            }
+            for (let k = 0; k < builtUnit.ops.length; k++) {
+              const candidate = builtUnit.ops[k];
+              if (candidate.opId === factoryOpId && candidate.payload instanceof ClassFactoryPayload
+                  && (candidate.payload as ClassFactoryPayload).classId.text() === text) {
+                factoryEntry = entryId.id;
+              }
+            }
+          });
+          if (factoryEntry >= 0) {
+            projectClassFacts.set(text, new ProjectClassFact(path, factoryEntry,
+              layout));
+          }
+        }
+      });
+      calleeEntries.set(path, lowerer.recordedEntriesOf());
     }
   } catch (error) {
     return new ProjectLowering(null, tables, registries,
-      'lowering failed: ' + (error instanceof Error ? error.message : String(error)));
+      'lowering failed (' + currentStage + '): '
+        + (error instanceof Error ? error.message : String(error)));
   }
   return new ProjectLowering(units, tables, registries, '');
 }

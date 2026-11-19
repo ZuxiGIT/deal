@@ -2005,13 +2005,70 @@ export class JsEmitterSession {
       this.emitClassNewLocal(op, payload);
       return;
     }
+    if (payload.constructionProvider.name === 'SHARED_FACTORY') {
+      this.emitClassNewSharedFactory(op, payload);
+      return;
+    }
     if (payload.constructionProvider.name === 'BUILTIN_ERROR') {
       this.emitBuiltinErrorConstruction(op, payload);
       return;
     }
     throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
       + ' construction provider ' + payload.constructionProvider.name
-      + ' is not ported yet (SHARED_FACTORY/HOST_DECLARATION arms)');
+      + ' is not ported yet (HOST_DECLARATION arm)');
+  }
+
+  private emitClassNewSharedFactory(op: SemanticOp, payload: ClassNewPayload): void {
+    const factoryRef = payload.classFactoryRef;
+    if (factoryRef === null) {
+      throw new SharedEmissionFailure('the SHARED_FACTORY CLASS_NEW ' + op.opId
+        + ' carries no classFactoryRef (producer defect)');
+    }
+    let factoryOp: SemanticOp | null = null;
+    let ownerPath = '';
+    this.units.forEach((unit: LoweredModuleUnit, module: ModuleId) => {
+      if (factoryOp === null) {
+        const opId = unit.classFactories.factoryFor(factoryRef);
+        if (opId !== null) {
+          const candidate = this.opsById.get(opId);
+          if (candidate !== undefined && candidate.kind.name === 'CLASS_FACTORY') {
+            factoryOp = candidate;
+            ownerPath = module.path;
+          }
+        }
+      }
+    });
+    if (factoryOp === null) {
+      throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+        + ' classFactoryRef ' + factoryRef.id + ' resolves in no module\'s registry');
+    }
+    const providedNames = new Set<string>();
+    let names = '';
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      const field = payload.providedFields[i];
+      providedNames.add(field.name);
+      if (names.length > 0) {
+        names += ', ';
+      }
+      names += JsEmitterSession.jsString(field.name);
+    }
+    this.emitLine('$rt.callFactory(' + JsEmitterSession.jsString(ownerPath) + ', '
+      + factoryRef.id + ', [' + names + '], ' + JsEmitterSession.spanArgs(op) + ');');
+    const layout = payload.layout;
+    const fieldValues = new Map<string, string>();
+    for (let i = 0; i < payload.fieldBoundaries.length; i++) {
+      const entry = payload.fieldBoundaries[i];
+      const boundary = this.opsById.get(entry.boundaryOpId);
+      if (boundary === undefined) {
+        throw new Error('the CLASS_NEW ' + op.opId + ' names the unknown boundary '
+          + entry.boundaryOpId);
+      }
+      const boundaryPayload = boundary.payload as BoundaryPayload;
+      const input = JsEmitterSession.slot(boundaryPayload.input);
+      this.emitBoundaryCheck(boundary, input, boundaryPayload.descriptor);
+      fieldValues.set(entry.field, input);
+    }
+    this.emitInstance(op, payload, layout, providedNames, fieldValues);
   }
 
   private emitClassNewLocal(op: SemanticOp, payload: ClassNewPayload): void {

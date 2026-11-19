@@ -228,7 +228,10 @@ export class ModuleRegistry implements ModuleResolver {
 
   private resolveSpecifier(raw: string, importingModule: string): string | null {
     let spec = raw;
-    if (spec.startsWith('./')) {
+    while (spec.startsWith('../')) {
+      spec = spec.substring(3);
+    }
+    while (spec.startsWith('./')) {
       spec = spec.substring(2);
     }
     if (spec.endsWith('.deal')) {
@@ -462,11 +465,30 @@ export class ModuleRegistry implements ModuleResolver {
 
   resolveClassSymbol(className: string, modulePath: string,
                      importingModule: string): ClassSymbol | null {
-    return null;
+    if (modulePath.length === 0 || modulePath === importingModule
+        || !this.modules.has(modulePath)) {
+      return null;
+    }
+    this.requireChecked(modulePath);
+    const map = this.exportClasses.get(modulePath);
+    if (map === undefined) {
+      return null;
+    }
+    const symbol = map.get(className);
+    return symbol === undefined ? null : symbol;
   }
 
   resolveClassSymbolByIdentity(className: string, declaringModule: CanonicalModuleIdentity,
                                importingModule: string): ClassSymbol | null {
+    for (const entry of this.exportClasses.entries()) {
+      const path = entry[0];
+      const symbols = entry[1];
+      const symbol = symbols.get(className);
+      if (symbol !== undefined && symbol.identity.moduleIdentity.kind
+          === declaringModule.kind) {
+        return symbol;
+      }
+    }
     return null;
   }
 

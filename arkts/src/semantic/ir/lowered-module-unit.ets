@@ -84,8 +84,13 @@ export class ClassFactoryRegistry {
     if (constructionEntry === null) {
       throw new Error('constructionEntry must not be null');
     }
-    const v = this.factories.get(constructionEntry);
-    return v === undefined ? null : v;
+    let found: OpId | null = null;
+    this.factories.forEach((opId: OpId, entryId: ClassFactoryId) => {
+      if (found === null && entryId.id === constructionEntry.id) {
+        found = opId;
+      }
+    });
+    return found;
   }
 
   static ownerFactoryOp(registries: Map<ModuleId, ClassFactoryRegistry>,

@@ -100,6 +100,26 @@ export function runCommand(argv: string[]): string {
     }
     return compileProjectJson(argv[2]);
   }
+  if (argv[0] === 'compile-project-status') {
+    if (argv.length < 3) {
+      throw new Error('usage: compile-project-status <name> <projectJson>');
+    }
+    const doc = compileProjectJson(argv[2]);
+    let status = doc;
+    try {
+      const parsed = JSON.parse(doc) as Record<string, Object>;
+      const modules = parsed['modules'];
+      status = JSON.stringify({
+        internalError: parsed['internalError'],
+        diagnostics: parsed['diagnostics'],
+        moduleCount: Array.isArray(modules) ? modules.length : null
+      });
+    } catch (error) {
+      status = JSON.stringify({ internalError: 'malformed result', diagnostics: null,
+        moduleCount: null });
+    }
+    return status;
+  }
   if (argv[0] === 'generate-ui') {
     if (argv.length < 3) {
       throw new Error('usage: generate-ui <name> <projectJson>');
