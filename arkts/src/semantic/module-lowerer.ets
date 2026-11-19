@@ -1441,7 +1441,7 @@ export class ModuleLowerer {
     this.checkerScopeNodes.push(body);
     this.pushBindingFrame();
     try {
-      this.lowerStatements(body.statements);
+      this.lowerFullStatements(body.statements, false);
     } finally {
       this.popBindingFrame();
       this.checkerScopeNodes.pop();
@@ -2209,8 +2209,7 @@ export class ModuleLowerer {
         const context = this.contextsByBindingId.get(site.binding);
         if (context !== undefined) {
           if (this.captureCarriedInvocation(site.binding, context)) {
-            throw new Error('capture-carrying await of \'' + identifier.name
-              + '\' not ported yet (value-carried arm)');
+            return this.lowerAwaitCarrier(call, slot, awaitSpan, identifier);
           }
           return this.lowerAwaitDeclared(call, slot, awaitSpan, identifier, context);
         }
@@ -2332,6 +2331,26 @@ export class ModuleLowerer {
     return this.lowerAwait(token, completion, awaitSpan, awaitResult);
   }
 
+  private lowerAwaitCarrier(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
+                            identifier: IdentifierExpr): ValueId {
+    const calleeValue = this.lowerExpressionCore(identifier, null);
+    const binding = this.registry.bindingOf(
+      new FunctionAllocationIdentity(calleeValue.id));
+    if (binding === null) {
+      throw new Error("await callee '" + identifier.name + "' identity " + calleeValue
+        + ' has no registered FunctionExecutionBinding (producer defect)');
+    }
+    if (binding instanceof DynamicFunctionValueBinding) {
+      return this.lowerDynamicAwait(call, slot, awaitSpan, identifier.name, calleeValue);
+    }
+    if (!(binding instanceof LoweredBodyBinding)) {
+      throw new Error("await callee '" + identifier.name + "' identity " + calleeValue
+        + ' resolves a non-body static class instead of the declaration\'s published '
+        + 'carrier (producer defect)');
+    }
+    return this.lowerAsyncStart(call, slot, awaitSpan, binding, calleeValue);
+  }
+
   private lowerAwaitDeclared(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
                              identifier: IdentifierExpr, context: FunctionContext): ValueId {
     if (!context.signature.isAsync) {
@@ -2345,7 +2364,9 @@ export class ModuleLowerer {
   }
 
   private lowerAsyncStart(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
-                          binding: FunctionExecutionBinding): ValueId {
+                          binding: FunctionExecutionBinding,
+                          carrierCallee?: ValueId | null): ValueId {
+    const carrier = carrierCallee === undefined ? null : carrierCallee;
     let source: AsyncStartSource = AsyncStartSource.DEAL_BODY;
     let startOpId: OpId;
     let returnBoundaryOpId: OpId | null = null;
@@ -2447,7 +2468,9 @@ export class ModuleLowerer {
     const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
       SourceOriginKind.USER, anchor, this.currentParent());
     this.emit(this.buildOpWithValue(startOpId, SemanticOpKind.ASYNC_START,
-      new AsyncStartPayload(new CallCalleeStatic(binding), source, ParameterBoundaryMode.RUN,
+      new AsyncStartPayload(carrier === null
+        ? new CallCalleeStatic(binding) : new CallCalleeIndirect(carrier),
+        source, ParameterBoundaryMode.RUN,
         parameterBoundaryIds, completion, returnBoundaryOpId, hostOperationLabel, null),
       token, InternalResultType.INTERNAL_ASYNC, args, argTypes, policy, origin));
     for (let i = 0; i < parameterBoundaryOps.length; i++) {
@@ -3593,7 +3616,7 @@ export class ModuleLowerer {
     this.pushLoopTarget(opId);
     this.checkerScopeNodes.push(statement.body);
     try {
-      this.lowerStatements(statement.body.statements);
+      this.lowerFullStatements(statement.body.statements, false);
     } finally {
       this.checkerScopeNodes.pop();
       this.popLoopTarget();
@@ -3703,7 +3726,7 @@ export class ModuleLowerer {
       }
       if (statement instanceof Block) {
         this.checkerScopeNodes.push(statement);
-        this.lowerStatements((statement as Block).statements);
+        this.lowerFullStatements((statement as Block).statements, false);
         this.checkerScopeNodes.pop();
         continue;
       }
@@ -4030,7 +4053,7 @@ export class ModuleLowerer {
       this.lowerParameterBindings(bodyBlock, functionDecl.params);
       this.checkerScopeNodes.push(functionDecl.body);
       try {
-        this.lowerStatements(functionDecl.body.statements);
+        this.lowerFullStatements(functionDecl.body.statements, false);
       } finally {
         this.popAssignedNameScope();
         this.checkerScopeNodes.pop();
@@ -4050,11 +4073,20 @@ export class ModuleLowerer {
       nameBinding = hoisted.cell.id;
       nameIncarnation = hoisted.incarnation;
     }
-    const reservedContext = this.functionContexts.get(nameIncarnation as BindingCoreIncarnation);
+    let reservedContext = this.functionContexts.get(nameIncarnation as BindingCoreIncarnation);
     const bodyBlock = reservedContext !== undefined
       ? reservedContext.bodyBlock : this.allocateBlock();
     const functionId = reservedContext !== undefined
       ? reservedContext.functionId : this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+    if (reservedContext === undefined && !moduleLevel && nameIncarnation !== null) {
+      reservedContext = new FunctionContext(functionId, bodyBlock,
+        this.functionSignatureOf(functionDecl),
+        this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+        this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+        ModuleLowerer.parameterTypeSpans(functionDecl.params));
+      this.contextsByFunctionId.set(functionId, reservedContext);
+      this.contextsByBindingId.set(nameBinding as BindingId, reservedContext);
+    }
     if (nameIncarnation !== null) {
       let closureIdentity = this.functionIdentity.get(nameIncarnation);
       if (closureIdentity === undefined) {
@@ -4082,7 +4114,7 @@ export class ModuleLowerer {
         }
         let bodyComplete = false;
         try {
-          this.lowerStatements(functionDecl.body.statements);
+          this.lowerFullStatements(functionDecl.body.statements, false);
           bodyComplete = true;
         } finally {
           if (reservedContext !== undefined) {
@@ -4242,7 +4274,7 @@ export class ModuleLowerer {
         this.checkerScopeNodes.push(member.body);
         let bodyComplete = false;
         try {
-          this.lowerStatements(member.body.statements);
+          this.lowerFullStatements(member.body.statements, false);
           bodyComplete = true;
         } finally {
           if (reservedContext !== null) {
