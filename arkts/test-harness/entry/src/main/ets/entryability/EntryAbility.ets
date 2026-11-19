@@ -43,6 +43,7 @@ export default class EntryAbility extends UIAbility {
     const code64 = paramString(want.parameters, 'code64', '');
     const code = paramString(want.parameters, 'code', '');
     const sourceName = paramString(want.parameters, 'source', 'input.deal');
+    const rootDir = paramString(want.parameters, 'root', '');
 
     let output: string;
     try {
@@ -54,7 +55,7 @@ export default class EntryAbility extends UIAbility {
       } else {
         source = fs.readTextSync(this.context.filesDir + '/' + sourceName);
       }
-      output = runCommand([cmd, sourceName, source]);
+      output = runCommand([cmd, sourceName, source, rootDir]);
     } catch (error) {
       output = 'ERROR: ' + (error instanceof Error ? error.message : String(error));
     }

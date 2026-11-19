@@ -15,6 +15,7 @@ import { ModuleResolver } from './module-resolver';
 import { NameResolver } from './name-resolver';
 import { ClassSymbol, FunctionSymbol } from './symbols';
 import { TypeChecker } from './type-checker';
+import { ModuleClassification } from './name-resolver';
 import { CanonicalModuleIdentity } from '../identity/identity';
 import { TypeNode } from '../ast/nodes';
 
@@ -110,7 +111,25 @@ export function checkSource(source: string, file: string): CheckResult {
   const lexResult = lexer.tokenize();
   const parser = new Parser(lexResult.tokens, file, lexResult.directiveEvents);
   const parseResult = parser.parse();
+  return checkProgram(parseResult.program, file);
+}
+
+// Resolves and checks an already-parsed program in place: the caller keeps
+// the same AST nodes, so the checker's typeMap keys are the caller's nodes.
+export function checkProgram(program: ProgramNode, file: string): CheckResult {
   const resolver = new NameResolver(file, new StdlibStubResolver(), null, null);
-  const symbols = resolver.resolve(parseResult.program);
-  return TypeChecker.check(file, symbols, resolver, parseResult.program);
+  const symbols = resolver.resolve(program);
+  return TypeChecker.check(file, symbols, resolver, program);
+}
+
+// Resolves and checks an already-parsed program under one module identity:
+// the module wiring path ('main') plus the canonical classification closure
+// the class identities and descriptors resolve through.
+export function checkProgramIdentified(program: ProgramNode, file: string,
+                                       modulePath: string,
+                                       classification: ModuleClassification): CheckResult {
+  const resolver = new NameResolver(modulePath, new StdlibStubResolver(), null,
+    classification);
+  const symbols = resolver.resolve(program);
+  return TypeChecker.check(modulePath, symbols, resolver, program);
 }

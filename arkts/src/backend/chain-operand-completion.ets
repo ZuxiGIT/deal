@@ -167,6 +167,28 @@ export class ChainIndex {
     return this.structuralOwned;
   }
 
+  registerChainOperandOwners(skipSet: Set<OpId>): void {
+    for (let i = 0; i < this.unit.ops.length; i++) {
+      const op = this.unit.ops[i];
+      const payload = op.payload;
+      let children: OpId[] = [];
+      if (payload instanceof AssignPayload) {
+        children = (payload as AssignPayload).childOps;
+      } else if (payload instanceof DeletePayload) {
+        children = (payload as DeletePayload).childOps;
+      }
+      for (let j = 0; j < children.length; j++) {
+        const child = this.opsById.get(children[j]);
+        if (child !== undefined) {
+          const producers = this.operandProducersOf(child);
+          for (let k = 0; k < producers.length; k++) {
+            skipSet.add(producers[k].opId);
+          }
+        }
+      }
+    }
+  }
+
   operandProducersOf(child: SemanticOp): SemanticOp[] {
     let closure = this.closures.get(child.opId);
     if (closure === undefined) {

@@ -54,6 +54,7 @@ import { SourceSpan, SourceOrigin } from '../semantic/ir/source-origin';
 import { StdlibCatalogEntry, StdlibFunctionCatalog } from '../semantic/stdlib-function-catalog';
 import { AsyncTokenId } from '../semantic/ir/async-token-id';
 import { ChainOperandCompletion, ChainIndex } from './chain-operand-completion';
+import { SourceMapRecorder, SourceMapping } from './source-map';
 
 export class JsSourceFile {
   readonly sourceId: string;
@@ -75,8 +76,10 @@ export class JsModuleArtifact {
   readonly moduleId: ModuleId;
   readonly artifactRelativePath: string;
   readonly source: string;
+  readonly mappings: SourceMapping[];
 
-  constructor(moduleId: ModuleId, artifactRelativePath: string, source: string) {
+  constructor(moduleId: ModuleId, artifactRelativePath: string, source: string,
+              mappings: SourceMapping[]) {
     if (moduleId === null) {
       throw new Error('moduleId must not be null');
     }
@@ -86,9 +89,13 @@ export class JsModuleArtifact {
     if (source === null) {
       throw new Error('source must not be null');
     }
+    if (mappings === null) {
+      throw new Error('mappings must not be null');
+    }
     this.moduleId = moduleId;
     this.artifactRelativePath = artifactRelativePath;
     this.source = source;
+    this.mappings = mappings.slice();
   }
 }
 
@@ -171,12 +178,14 @@ export class JsEmitterSession {
   private readonly boundaryChildren = new Map<OpId, SemanticOp[]>();
   private readonly bindingDeclarations = new Map<BlockId, SemanticOp[]>();
   private readonly chainOperands = new Map<ModuleId, ChainIndex>();
+  private readonly classPlanExprs = new Map<string, string>();
   private readonly ownedChildren = new Set<OpId>();
   private readonly skippedOps = new Set<OpId>();
   private out: string[] = [];
   private indent = 0;
   private line = 1;
   private currentModule: ModuleId | null = null;
+  private sourceMapRecorder: SourceMapRecorder | null = null;
 
   constructor(input: JsEmissionInput) {
     this.input = input;
@@ -196,6 +205,15 @@ export class JsEmitterSession {
       }
       this.registerUnit(unit);
     });
+    this.sourceMapRecorder = input.sourceMap ? new SourceMapRecorder(this.displaySourceNames()) : null;
+  }
+
+  private displaySourceNames(): Map<ModuleId, string> {
+    const names = new Map<ModuleId, string>();
+    this.sourceFiles.forEach((sourceFile: JsSourceFile, module: ModuleId) => {
+      names.set(module, sourceFile.displayName);
+    });
+    return names;
   }
 
   emit(): JsProjectEmission {
@@ -312,6 +330,7 @@ export class JsEmitterSession {
     chainIndex.structuralOwnersOf().forEach((opId: OpId) => {
       this.ownedChildren.add(opId);
     });
+    chainIndex.registerChainOperandOwners(this.ownedChildren);
   }
 
   private emitModule(module: ModuleId): JsModuleArtifact {
@@ -335,6 +354,10 @@ export class JsEmitterSession {
     this.emitLine('// The module\'s private implementation record is registered before any');
     this.emitLine('// implementation dependency is required; a failed initialization stays sticky');
     this.emitLine('// and never publishes a partial surface.');
+    const moduleInitOp = this.moduleInitOpOf(unit);
+    if (moduleInitOp !== null) {
+      this.beginMappedGroup(moduleInitOp);
+    }
     this.emitLine('$rt.initModule(' + JsEmitterSession.jsString(module.path) + ', () => {');
     this.indent++;
     this.emitModuleInitBody(unit, unit.moduleInit.initBlock);
@@ -342,8 +365,25 @@ export class JsEmitterSession {
     this.emitLine('});');
     this.emitLine('$module.exports = $rt.moduleSurface(' + JsEmitterSession.jsString(module.path)
       + ');');
+    const recorder = this.sourceMapRecorder;
+    let mappings: SourceMapping[] = [];
+    if (recorder !== null) {
+      const generator = recorder.generatorFor(module);
+      if (generator !== null) {
+        mappings = generator.mappings();
+      }
+    }
     return new JsModuleArtifact(module, JsEmitterSession.artifactRelativePath(module),
-      this.out.join('\n') + '\n');
+      this.out.join('\n') + '\n', mappings);
+  }
+
+  private moduleInitOpOf(unit: LoweredModuleUnit): SemanticOp | null {
+    for (let i = 0; i < unit.ops.length; i++) {
+      if (unit.ops[i].kind.name === 'MODULE_INIT') {
+        return unit.ops[i];
+      }
+    }
+    return null;
   }
 
   private emitFunctionBody(unit: LoweredModuleUnit, block: BlockId): void {
@@ -357,9 +397,131 @@ export class JsEmitterSession {
     this.declareBlockBindings(unit, block);
     const entryOps: SemanticOp[] = [];
     this.emitOps(unit, block, entryOps);
+    this.emitClassMachinery(unit);
     for (let i = 0; i < entryOps.length; i++) {
       this.emitOp(unit, entryOps[i]);
     }
+  }
+
+  private emitClassMachinery(unit: LoweredModuleUnit): void {
+    let emitted = false;
+    const registry = this.registries.get(unit.moduleId);
+    if (registry !== undefined) {
+      registry.factories.forEach((opId: OpId, factoryId: ClassFactoryId) => {
+        const factoryOp = this.opsById.get(opId);
+        if (factoryOp === undefined || factoryOp.kind.name !== 'CLASS_FACTORY') {
+          throw new Error('the class-factory registry of module \'' + unit.moduleId.path
+            + '\' binds ' + factoryId + ' to ' + opId
+            + ', which is not a recorded CLASS_FACTORY (producer defect)');
+        }
+        this.emitClassFactoryEntry(unit, factoryId, factoryOp);
+        emitted = true;
+      });
+    }
+    const exported = unit.exportedClasses;
+    unit.classLayouts.forEach((layout: ClassLayout, text: string) => {
+      if (exported.indexOf(text) < 0) {
+        this.emitLine('$rt.registerClassPlan(' + JsEmitterSession.jsString(text) + ', '
+          + this.boundaryPlanText(layout) + ');');
+      }
+    });
+    for (let i = 0; i < exported.length; i++) {
+      const classIdText = exported[i];
+      const layout = unit.classLayouts.get(classIdText);
+      if (layout === undefined) {
+        throw new Error('the exported class ' + classIdText + ' has no recorded layout');
+      }
+      this.beginMappedClassGroup(unit, classIdText);
+      this.emitClassPlan(classIdText, layout);
+    }
+    if (exported.length > 0) {
+      this.emitLine('// The public class surface: the META value, the full-construction C$new,'
+        + ' and (for a @jsonable class)');
+      this.emitLine('// the hidden C$fields descriptor export.');
+      for (let i = 0; i < exported.length; i++) {
+        const classIdText = exported[i];
+        const name = classIdText.substring(classIdText.lastIndexOf('/') + 1);
+        this.beginMappedClassGroup(unit, classIdText);
+        this.emitLine('$rt.publishModule(' + JsEmitterSession.jsString(unit.moduleId.path)
+          + ', ' + JsEmitterSession.jsString(name)
+          + ', { $kind: "class", $classname: ' + JsEmitterSession.jsString(classIdText)
+          + ' });');
+        const planExpr = this.classPlanExprs.get(classIdText);
+        if (planExpr === undefined) {
+          throw new Error('class plan expression missing for ' + classIdText);
+        }
+        this.emitLine('$rt.publishModule(' + JsEmitterSession.jsString(unit.moduleId.path)
+          + ', ' + JsEmitterSession.jsString(name + '$new')
+          + ', (provided, $file, $line, $column) => $rt.classPlan('
+          + JsEmitterSession.jsString(classIdText) + ', ' + planExpr
+          + ', provided, $file, $line, $column));');
+      }
+    }
+    if (emitted) {
+      this.emitLine('');
+    }
+  }
+
+  private emitClassFactoryEntry(unit: LoweredModuleUnit, factoryId: ClassFactoryId,
+                                factoryOp: SemanticOp): void {
+    const payload = factoryOp.payload as ClassFactoryPayload;
+    const transfer = '$t' + factoryOp.opId.id;
+    this.beginMappedGroup(factoryOp);
+    this.emitLine('// The declaring provider transfer of ' + payload.classId.text() + '.');
+    this.emitLine('$rt.registerFactory(' + JsEmitterSession.jsString(unit.moduleId.path)
+      + ', ' + factoryId.id + ', ($provided) => {');
+    this.indent++;
+    this.emitLine('const ' + transfer + ' = {};');
+    this.emitLine('return ' + transfer + ';');
+    this.indent--;
+    this.emitLine('});');
+  }
+
+  private emitClassPlan(classIdText: string, layout: ClassLayout): void {
+    const name = classIdText.substring(classIdText.lastIndexOf('/') + 1);
+    const planName = '$p' + name;
+    this.emitLine('const ' + planName + ' = ' + this.boundaryPlanText(layout) + ';');
+    this.classPlanExprs.set(classIdText, planName);
+    this.emitLine('$rt.registerClassPlan(' + JsEmitterSession.jsString(classIdText) + ', '
+      + planName + ');');
+  }
+
+  private boundaryPlanText(layout: ClassLayout): string {
+    let plan = '[';
+    for (let i = 0; i < layout.fields.length; i++) {
+      const field = layout.fields[i];
+      if (i > 0) {
+        plan += ', ';
+      }
+      plan += '{ name: ' + JsEmitterSession.jsString(field.name)
+        + ', descriptor: ' + JsEmitterSession.jsString(field.descriptor.canonicalSpecText())
+        + ', optional: ' + (!field.required) + ' }';
+    }
+    plan += ']';
+    return plan;
+  }
+
+  private beginMappedClassGroup(unit: LoweredModuleUnit, classIdText: string): void {
+    const declaration = this.classFactoryOpOf(unit, classIdText);
+    if (declaration !== null) {
+      this.beginMappedGroup(declaration);
+    }
+  }
+
+  private classFactoryOpOf(unit: LoweredModuleUnit, classIdText: string): SemanticOp | null {
+    const registry = this.registries.get(unit.moduleId);
+    if (registry === undefined) {
+      return null;
+    }
+    let found: SemanticOp | null = null;
+    registry.factories.forEach((opId: OpId) => {
+      const op = this.opsById.get(opId);
+      if (op !== undefined
+          && (op.payload as ClassFactoryPayload).classId.text() === classIdText) {
+        found = op;
+      }
+    });
+    return found;
   }
 
   private emitSlotDeclarations(unit: LoweredModuleUnit, block: BlockId): void {
@@ -518,6 +680,7 @@ export class JsEmitterSession {
   }
 
   private emitOp(unit: LoweredModuleUnit, op: SemanticOp): void {
+    this.beginMappedGroup(op);
     switch (op.kind.name) {
       case 'CONST': this.emitConst(op); break;
       case 'UNARY': this.emitUnary(op); break;
@@ -1117,10 +1280,17 @@ export class JsEmitterSession {
     if (unit === undefined) {
       throw new Error('chain unit missing');
     }
+    const chainIndex = this.chainOperands.get(module);
     for (let i = 0; i < childIds.length; i++) {
       const child = this.opsById.get(childIds[i]);
       if (child === undefined) {
         throw new Error('the chain ' + chain.opId + ' names the unknown child ' + childIds[i]);
+      }
+      if (chainIndex !== undefined) {
+        const producers = chainIndex.operandProducersOf(child);
+        for (let j = 0; j < producers.length; j++) {
+          this.emitOp(unit, producers[j]);
+        }
       }
       if (child.kind.name === 'BOUNDARY') {
         this.emitChainBoundary(chain, child);
@@ -1730,13 +1900,38 @@ export class JsEmitterSession {
 
   private emitFieldRead(op: SemanticOp): void {
     const payload = op.payload as FieldReadPayload;
-    const result = this.slotOf(op);
-    this.emitLine(result + ' = $rt.fieldGet(' + JsEmitterSession.slot(payload.classValue)
-      + ', ' + JsEmitterSession.jsString(payload.field) + ');');
-    const boundary = this.boundaryChildOf(op);
-    if (boundary !== null) {
-      this.emitBoundaryCheck(boundary, result, this.descriptorOf(boundary));
+    const receiver = this.boundaryChildOfKind(op, BoundaryKind.UNTYPED_CLASS_INPUT);
+    const fieldBoundary = this.boundaryChildOfKind(op, BoundaryKind.OPTIONAL_FIELD_READ);
+    if (receiver === null || fieldBoundary === null) {
+      throw new Error('FIELD_READ ' + op.opId + ' lacks its receiver/field boundary children');
     }
+    const receiverDescriptor = this.descriptorOf(receiver).canonicalSpecText();
+    const target = this.slotOf(op);
+    this.emitLine(target + ' = $rt.optRead($rt.checkType('
+      + JsEmitterSession.jsString(receiverDescriptor) + ', '
+      + JsEmitterSession.slot(payload.classValue) + ', '
+      + JsEmitterSession.spanArgs(receiver) + ')[' + JsEmitterSession.jsString(payload.field)
+      + ']);');
+    this.emitBoundaryCheck(fieldBoundary, target, this.descriptorOf(fieldBoundary));
+  }
+
+  private boundaryChildOfKind(op: SemanticOp, kind: BoundaryKind): SemanticOp | null {
+    const children = this.boundaryChildren.get(op.opId);
+    if (children === undefined) {
+      return null;
+    }
+    for (let i = 0; i < children.length; i++) {
+      const candidate = children[i];
+      if (candidate.kind.name !== 'BOUNDARY' || candidate.origin.parentOpId === null
+          || candidate.origin.parentOpId !== op.opId) {
+        continue;
+      }
+      const payload = candidate.payload as BoundaryPayload;
+      if (payload.kind === kind) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private emitFieldWrite(op: SemanticOp): void {
@@ -1856,6 +2051,69 @@ export class JsEmitterSession {
     lineText += text;
     this.out.push(lineText);
     this.line++;
+  }
+
+  private beginMappedGroup(op: SemanticOp): void {
+    if (this.sourceMapRecorder === null || this.currentModule === null) {
+      return;
+    }
+    const span = this.localMappingSpan(op);
+    if (span === null) {
+      return;
+    }
+    const generatedLine = this.line;
+    const generatedColumn = this.indent * 2 + 1;
+    const sourceFile = this.sourceFiles.get(this.currentModule);
+    const fallback = span.file;
+    const display = this.sourceMapRecorder.displayName(this.currentModule, fallback);
+    this.emitLine('// ' + JsEmitterSession.sourceCommentText(display)
+      + ':' + span.startLine + ':' + span.startColumn);
+    this.sourceMapRecorder.record(this.currentModule, generatedLine, generatedColumn,
+      span.startLine, span.startColumn);
+  }
+
+  private localMappingSpan(op: SemanticOp): SourceSpan | null {
+    if (op.origin === null || op.origin.span === null) {
+      return null;
+    }
+    if (this.isLocalOrigin(op)) {
+      return op.origin.span;
+    }
+    const parentId = op.origin.parentOpId;
+    if (parentId === null) {
+      return null;
+    }
+    const parent = this.opsById.get(parentId);
+    if (parent === undefined || parent.origin === null || !this.isLocalOrigin(parent)) {
+      return null;
+    }
+    return parent.origin.span;
+  }
+
+  private isLocalOrigin(op: SemanticOp): boolean {
+    const sourceFile = this.currentModule === null
+      ? undefined : this.sourceFiles.get(this.currentModule);
+    if (sourceFile === undefined || op.origin === null) {
+      return false;
+    }
+    return sourceFile.sourceId === op.origin.sourceId;
+  }
+
+  private static sourceCommentText(text: string): string {
+    let escaped = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charAt(i);
+      if (c === '\\') {
+        escaped += '\\\\';
+      } else if (c === '\n') {
+        escaped += '\\n';
+      } else if (c === '\r') {
+        escaped += '\\r';
+      } else {
+        escaped += c;
+      }
+    }
+    return escaped;
   }
 
   static slot(id: ValueId): string {

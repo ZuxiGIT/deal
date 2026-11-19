@@ -4,16 +4,21 @@
 import { CheckedModuleInput } from './checked-input';
 import { SemanticIdAllocator } from './ir/id-allocator';
 import { ModuleLowerer } from './module-lowerer';
-import { LoweredModuleUnit } from './ir/lowered-module-unit';
-import { SemanticProfile } from './ir/module-tail';
+import { LoweredModuleUnit, ClassFactoryRegistry } from './ir/lowered-module-unit';
+import { StructuredBodyTable, SemanticProfile } from './ir/module-tail';
 import { ModuleId } from './ir/ids';
 
 export class LoweringResult {
   readonly unit: LoweredModuleUnit | null;
+  readonly table: StructuredBodyTable | null;
+  readonly registry: ClassFactoryRegistry | null;
   readonly diagnostics: string[];
 
-  constructor(unit: LoweredModuleUnit | null, diagnostics: string[]) {
+  constructor(unit: LoweredModuleUnit | null, table: StructuredBodyTable | null,
+              registry: ClassFactoryRegistry | null, diagnostics: string[]) {
     this.unit = unit;
+    this.table = table;
+    this.registry = registry;
     this.diagnostics = diagnostics.slice();
   }
 
@@ -33,7 +38,7 @@ export function lowerModule(module: CheckedModuleInput, profile: SemanticProfile
   try {
     lowerer.lowerModuleBody(module.ast.statements);
   } catch (error) {
-    return new LoweringResult(null,
+    return new LoweringResult(null, null, null,
       [(error instanceof Error ? error.message : String(error))]);
   }
   const imports: ModuleId[] = [];
@@ -41,5 +46,5 @@ export function lowerModule(module: CheckedModuleInput, profile: SemanticProfile
     imports.push(module.imports[i].resolvedModuleId);
   }
   const unit = lowerer.buildUnit(imports, profile, interfaceHash, capabilityRegistryHash);
-  return new LoweringResult(unit, []);
+  return new LoweringResult(unit, lowerer.bodyTableOf(), unit.classFactories, []);
 }

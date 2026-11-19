@@ -27,7 +27,8 @@ import {
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
   OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
-  ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload
+  ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
+  ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload
 } from './ir/kind-payload';
 import { SourceOrigin, SourceSpan, AnchorId, SourceOriginKind } from './ir/source-origin';
 import { SemanticIdAllocator, FunctionAllocationIdentity } from './ir/id-allocator';
@@ -353,6 +354,16 @@ export class FrameEntry {
   }
 }
 
+export class BindingSite {
+  readonly binding: BindingId;
+  readonly generation: number;
+
+  constructor(binding: BindingId, generation: number) {
+    this.binding = binding;
+    this.generation = generation;
+  }
+}
+
 export class FrameResolution {
   readonly entry: FrameEntry;
   readonly frameIndex: number;
@@ -518,6 +529,9 @@ export class ModuleLowerer {
     new Map<ClassId, ClassLayoutPlan>();
   private readonly hoistedClassDeclarations: Set<ClassDeclaration> =
     new Set<ClassDeclaration>();
+  private readonly moduleFunctionIdentities: Map<string, ValueId> =
+    new Map<string, ValueId>();
+  private readonly exportedClassIds: Set<ClassId> = new Set<ClassId>();
 
   constructor(module: ModuleId, sourceId: string, checks: CheckResult,
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
@@ -551,6 +565,9 @@ export class ModuleLowerer {
     this.shapeMapAnalysis = shapeMapAnalysis && this.creationRuleAnalysis;
     this.fullProgram = fullProgram && bindingCore;
     this.classCore = classCore;
+    if (this.bindingCore) {
+      this.bindingScopes.push(new Map<string, FrameEntry>());
+    }
     this.programSpan = programSpan;
     this.moduleInitBlock = ids.nextBlockId(module, this.nextOrdinal++, 0);
     this.blockOps.set(this.moduleInitBlock, []);
@@ -841,6 +858,11 @@ export class ModuleLowerer {
   private frameEntryOf(name: string): FrameEntry | null {
     const resolution = this.resolveFrame(name);
     return resolution === null ? null : resolution.entry;
+  }
+
+  private bindingSiteOf(name: string): BindingSite | null {
+    const entry = this.frameEntryOf(name);
+    return entry === null ? null : new BindingSite(entry.cell.id, entry.incarnation.generation);
   }
 
   private resolveFrame(name: string): FrameResolution | null {
@@ -1880,11 +1902,15 @@ export class ModuleLowerer {
         break;
       }
     }
+    const site = this.bindingSiteOf(target.name);
     let binding: BindingId;
     let generation: number;
     if (frame !== null) {
       binding = frame.binding;
       generation = frame.generation;
+    } else if (site !== null) {
+      binding = site.binding;
+      generation = site.generation;
     } else {
       const symbol = this.checks.symbolTable.resolve(target.name);
       if (symbol instanceof VariableSymbol) {
@@ -2851,8 +2877,13 @@ export class ModuleLowerer {
           returnBoundaryOpId, callSiteOpId, ModuleLowerer.parameterTypeSpans(functionDecl.params));
         this.functionContexts.set(incarnation, context);
         this.moduleFunctionContexts.set(functionDecl.name, context);
+        if (this.isExported(functionDecl.name) && functionDecl.name !== 'main') {
+          const shapeOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+          context.assignShape(InvocationShape.EXTERNAL_ENTRY_SHAPE, shapeOpId);
+        }
         const closureIdentity = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
         this.functionIdentity.set(incarnation, closureIdentity);
+        this.moduleFunctionIdentities.set(functionDecl.name, closureIdentity);
         this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
           new BindingAllocPayload(binding, this.moduleInitBlock, true,
             this.cellKinds.cellKindOf(incarnation), 0),
@@ -2965,7 +2996,7 @@ export class ModuleLowerer {
         continue;
       }
       if (statement instanceof ClassDeclaration) {
-        this.lowerClassDeclaration(statement as ClassDeclaration, false);
+        this.lowerClassDeclaration(statement as ClassDeclaration, false, i);
         continue;
       }
       if (statement instanceof ExportDeclaration) {
@@ -2973,7 +3004,7 @@ export class ModuleLowerer {
         if (declared instanceof FunctionDeclaration) {
           this.lowerBindingFunctionDecl(declared as FunctionDeclaration, moduleLevel);
         } else if (declared instanceof ClassDeclaration) {
-          this.lowerClassDeclaration(declared as ClassDeclaration, true);
+          this.lowerClassDeclaration(declared as ClassDeclaration, true, i);
         }
         continue;
       }
@@ -3053,8 +3084,76 @@ export class ModuleLowerer {
   lowerModuleBody(statements: StatementNode[]): void {
     this.hoistModuleLevelAllocs(statements);
     this.lowerFullStatements(statements, true);
-    this.emitEntryMainCall();
+    this.emitE7Terminals();
     this.finalizeCellKinds();
+  }
+
+  private emitExportPublish(name: string, context: FunctionContext): void {
+    const functionValue = this.moduleFunctionIdentities.get(name);
+    if (functionValue === undefined) {
+      throw new Error("the exported function identity of '" + name
+        + "' was not recorded at hoist (producer defect)");
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const publishOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const publishOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(this.programSpan),
+      SourceOriginKind.SYNTHETIC, anchor, null);
+    this.emit(this.buildOpWith(publishOpId, SemanticOpKind.EXPORT_PUBLISH,
+      new ExportPublishPayload(this.module, name, context.signature, functionValue),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, publishOrigin));
+    this.emit(this.buildChildBoundary(BoundaryKind.MODULE_EXPORT, context.signature,
+      functionValue, this.programSpan, publishOpId));
+  }
+
+  private emitExternalEntry(name: string, context: FunctionContext): void {
+    const entryOpId = context.shapeOpId as OpId;
+    const completion = context.signature.isAsync ? context.signature.returnType : null;
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(this.programSpan),
+      SourceOriginKind.SYNTHETIC, anchor, null);
+    this.emitTarget().push(this.buildOpWith(entryOpId, SemanticOpKind.EXTERNAL_ENTRY,
+      new ExternalEntryPayload(name, context.functionId, context.signature,
+        context.signature.isAsync, context.returnBoundaryOpId, completion),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+  }
+
+  private emitEntryInvokeDelegation(): void {
+    const main = this.entryMainForDelegation('the entry (the ENTRY_INVOKE delegation is main\'s call site)');
+    if (main === null) {
+      return;
+    }
+    main.assignShape(InvocationShape.SOURCE_CALL, main.callSiteOpId);
+    const entryAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const entryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const entryOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(this.programSpan),
+      SourceOriginKind.SYNTHETIC, entryAnchor, null);
+    const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const callAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const callOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(this.programSpan),
+      SourceOriginKind.SYNTHETIC, callAnchor, entryOpId);
+    this.emit(this.buildOpWith(entryOpId, SemanticOpKind.ENTRY_INVOKE,
+      new EntryInvokePayload(this.module, main.functionId),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, entryOrigin));
+    this.emit(this.buildOpWith(main.callSiteOpId, SemanticOpKind.CALL,
+      new CallPayload(CallMode.DIRECT,
+        new CallCalleeStatic(new LoweredBodyBinding(main.functionId, main.bodyBlock)),
+        main.signature, [], main.returnBoundaryOpId, null, main.bodyBlock, null),
+      result, ContainerPayloadDescriptors.resultDescriptorOf(TypeNull.INSTANCE), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, callOrigin));
+  }
+
+  private emitE7Terminals(): void {
+    this.moduleFunctionContexts.forEach((context: FunctionContext, name: string) => {
+      if (!this.isExported(name)) {
+        return;
+      }
+      this.emitExportPublish(name, context);
+      if (name === 'main') {
+        return;
+      }
+      this.emitExternalEntry(name, context);
+    });
+    this.emitEntryInvokeDelegation();
   }
 
   buildUnit(imports: ModuleId[], profile: SemanticProfile, interfaceHash: string,
@@ -3124,13 +3223,17 @@ export class ModuleLowerer {
     });
     const factoryRegistry = new ClassFactoryRegistry(factoryMap);
     const bindingFacts = new ClassBindingFacts(this.parameterBindings, this.importAliasBindings);
+    const exportedTexts: string[] = [];
+    this.exportedClassIds.forEach((classId: ClassId) => {
+      exportedTexts.push(classId.text());
+    });
     return new LoweredModuleUnit(
       LoweredModuleUnit.FORMAT_VERSION, profile, this.module, interfaceHash,
       LoweringContextHash.of(profile, capabilityRegistryHash), claims, coverage,
       classLayoutsMap, functionsMap,
       new ModuleInitPlan(imports, this.moduleInitBlock),
       ExportPlan.empty(), registryBindings, this.ops.slice(), bodyTable,
-      factoryRegistry, bindingFacts);
+      factoryRegistry, bindingFacts, exportedTexts);
   }
 
   opsList(): SemanticOp[] {
@@ -3274,7 +3377,8 @@ export class ModuleLowerer {
     return new ClassLayoutPlan(new ClassLayout(classId, fields), declaration, descriptors);
   }
 
-  private lowerClassDeclaration(declaration: ClassDeclaration, exported: boolean): void {
+  private lowerClassDeclaration(declaration: ClassDeclaration, exported: boolean,
+                                sourceOrdinal: number): void {
     if (this.hoistedClassDeclarations.has(declaration)) {
       return;
     }
@@ -3288,6 +3392,7 @@ export class ModuleLowerer {
     if (!exported) {
       return;
     }
+    this.exportedClassIds.add(classId);
     const callerOpRef = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
     const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
@@ -3298,7 +3403,7 @@ export class ModuleLowerer {
       new ClassFactoryPayload(classId, callerOpRef),
       result, this.classDescriptorOf(declaration.name), [], [],
       FailurePolicyId.CLASS_CONSTRUCTION, origin));
-    this.factoryRegistry.set(opId.id, opId);
+    this.factoryRegistry.set(sourceOrdinal, opId);
   }
 
   private lowerFieldRead(access: MemberAccessExpr, classType: TypeClass,

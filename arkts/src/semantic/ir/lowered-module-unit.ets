@@ -142,6 +142,7 @@ export class LoweredModuleUnit {
   readonly bodyTable: StructuredBodyTable;
   readonly classFactories: ClassFactoryRegistry;
   readonly classBindingFacts: ClassBindingFacts;
+  readonly exportedClasses: string[];
 
   constructor(formatVersion: string, semanticProfile: SemanticProfile, moduleId: ModuleId,
               interfaceHash: string, loweringContextHash: string,
@@ -152,7 +153,8 @@ export class LoweredModuleUnit {
               moduleInit: ModuleInitPlan, exportPlan: ExportPlan,
               functionBindings: Map<number, FunctionExecutionBinding>,
               ops: SemanticOp[], bodyTable: StructuredBodyTable,
-              classFactories: ClassFactoryRegistry, classBindingFacts: ClassBindingFacts) {
+              classFactories: ClassFactoryRegistry, classBindingFacts: ClassBindingFacts,
+              exportedClasses: string[] = []) {
     if (formatVersion === null) {
       throw new Error('formatVersion must not be null');
     }
@@ -221,5 +223,6 @@ export class LoweredModuleUnit {
     this.bodyTable = bodyTable;
     this.classFactories = classFactories;
     this.classBindingFacts = classBindingFacts;
+    this.exportedClasses = exportedClasses.slice();
   }
 }

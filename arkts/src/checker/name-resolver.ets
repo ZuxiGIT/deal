@@ -27,7 +27,7 @@ import { BuiltinErrorDeclaration } from './builtin-error';
 import { ModuleNotFoundException, ModuleResolver } from './module-resolver';
 import { ClassSymbol, FunctionSymbol, ModuleSymbol, Symbol, SymbolTable, VariableSymbol } from './symbols';
 
-type ModuleClassification = (path: string) => CanonicalModuleIdentity | null;
+export type ModuleClassification = (path: string) => CanonicalModuleIdentity | null;
 
 export class NameResolver {
   private modulePath: string;
