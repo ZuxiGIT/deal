@@ -1,0 +1,17 @@
+// @spec: Parity — Stdlib calls
+// @description: Standard library calls (console, math, string)
+// @expected: compile-ok
+// @features: stdlib
+
+import * as console from "std/console";
+import * as math from "std/math";
+import * as string from "std/string";
+
+export function describe(value: string): number {
+  console.log("length " + value);
+  return math.absNumber(string.length(value)) + math.ceil(3.5);
+}
+
+export function main(): null {
+  return null;
+}

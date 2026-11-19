@@ -26,7 +26,8 @@ import {
   StringConcatPayload, BoundaryPayload, BindingAllocPayload, ThrowPayload, BreakPayload,
   ContinuePayload, DiscardPayload, BindingInitPayload, ArrayNewPayload, TableNewPayload,
   ArrayLengthPayload, IndexNormalizePayload, IndexReadPayload, TableEntry, MemberReadPayload,
-  OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload, AssignPayload,
+  MemberWritePayload, OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload,
+  AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload
@@ -41,6 +42,7 @@ import {
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
+  AssertionExpr,
   IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
   ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField, TypeNode,
   NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode
@@ -1247,6 +1249,12 @@ export class ModuleLowerer {
     if (expr instanceof TemplateLiteralExpr) {
       return this.lowerTemplate(expr, slot);
     }
+    if (expr instanceof ArrayLiteralExpr) {
+      return this.lowerArrayNew(expr as ArrayLiteralExpr, slot);
+    }
+    if (expr instanceof ObjectLiteralExpr) {
+      return this.lowerTableNew(expr as ObjectLiteralExpr, slot);
+    }
     if (expr instanceof CallExpr) {
       return this.lowerCallSite(expr, slot);
     }
@@ -1262,6 +1270,17 @@ export class ModuleLowerer {
     }
     if (expr instanceof AssignmentExpr) {
       return this.lowerAssignment(expr as AssignmentExpr, slot);
+    }
+    if (expr instanceof AssertionExpr) {
+      const value = this.lowerExpressionCore((expr as AssertionExpr).value, null);
+      const descriptor = this.valueDescriptorOf(this.checkedType(expr));
+      const result = this.emitOperandOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.ASSERTION, descriptor, value,
+          new RuntimeValidation('runtime-validation')),
+        [], [], (expr as AssertionExpr).span, descriptor,
+        ModuleLowerer.descriptorKindPolicy(descriptor), slot);
+      this.registerDynamicMaterialization(result, this.producerOpId(result), descriptor);
+      return result;
     }
     throw new Error('expression construct outside the ported walker window: '
       + (expr.constructor !== undefined && expr.constructor.name !== undefined
@@ -2105,7 +2124,45 @@ export class ModuleLowerer {
     if (target instanceof IdentifierExpr) {
       return this.lowerVariableAssign(assignment, target as IdentifierExpr, slot);
     }
+    if (target instanceof MemberAccessExpr) {
+      const objectType = this.checkedType((target as MemberAccessExpr).obj);
+      if (objectType instanceof TypeTable) {
+        return this.lowerTableMemberAssign(assignment, target as MemberAccessExpr, slot);
+      }
+      throw new Error('assignment target \'' + (target as MemberAccessExpr).field
+        + '\' on a non-table receiver shape (no closed chain shape)');
+    }
     throw new Error('assignment target chain outside the ported window (table/index/class arms)');
+  }
+
+  private lowerTableMemberAssign(assignment: AssignmentExpr, access: MemberAccessExpr,
+                                 slot: ValueId | null): ValueId {
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let value: ValueId;
+    let containerOp: OpId;
+    let valueOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(access.obj, null);
+      containerOp = this.chainChildOp(container);
+      value = this.lowerExpressionCore(assignment.value, slot);
+      valueOp = this.chainChildOp(value);
+      commitOp = this.emitNullOp(SemanticOpKind.MEMBER_WRITE,
+        new MemberWritePayload(container, access.field, value),
+        access.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.TABLE_SLOT, [containerOp, valueOp, commitOp]),
+      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return value;
   }
 
   private lowerReturn(statement: ReturnStatement): void {

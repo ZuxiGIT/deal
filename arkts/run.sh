@@ -54,9 +54,14 @@ code64="$(base64 -w0 < "$file")"
 "$HDC" "${SER[@]}" shell aa start -b "$BUNDLE" -a EntryAbility \
   --ps cmd compile-js --ps code64 "$code64" \
   --ps source "$file" --ps root "$out" >/dev/null 2>&1
-sleep 5
+sleep 6
 result="$("$HDC" "${SER[@]}" shell hilog -x 2>/dev/null \
   | grep 'DEAL|' | sed 's/^.*DEAL|//' | paste -sd '\n' -)"
+if [ -z "$result" ]; then
+  sleep 3
+  result="$("$HDC" "${SER[@]}" shell hilog -x 2>/dev/null \
+    | grep 'DEAL|' | sed 's/^.*DEAL|//' | paste -sd '\n' -)"
+fi
 if [ -z "$result" ]; then
   echo "compile failed: no harness output captured" >&2
   exit 1

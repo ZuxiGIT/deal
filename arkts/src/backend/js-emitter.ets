@@ -169,8 +169,8 @@ export class JsEmitterSession {
   private readonly opBlock = new Map<OpId, BlockId>();
   private readonly blockTableOf = new Map<BlockId, StructuredBodyTable>();
   private readonly producerByValue = new Map<number, SemanticOp>();
-  private readonly importKinds = new Map<ModuleId, ModuleImportKind>();
-  private readonly stdlibSurfaces = new Map<ModuleId, string>();
+  private readonly importKinds = new Map<string, ModuleImportKind>();
+  private readonly stdlibSurfaces = new Map<string, string>();
   private readonly closureBindings = new Map<number, string>();
   private readonly functions = new Map<number, LoweredFunction>();
   private readonly functionParameters = new Map<number, BindingId[]>();
@@ -275,9 +275,9 @@ export class JsEmitterSession {
         declarations.push(op);
       }
       if (op.payload instanceof ModuleImportPayload) {
-        if (!this.importKinds.has((op.payload as ModuleImportPayload).resolvedModule)) {
-          this.importKinds.set((op.payload as ModuleImportPayload).resolvedModule,
-            (op.payload as ModuleImportPayload).kind);
+        const importPayload = op.payload as ModuleImportPayload;
+        if (!this.importKinds.has(importPayload.resolvedModule.path)) {
+          this.importKinds.set(importPayload.resolvedModule.path, importPayload.kind);
         }
       }
     }
@@ -1748,7 +1748,7 @@ export class JsEmitterSession {
       for (let i = 0; i < payload.aliasCells.length; i++) {
         this.emitLine(JsEmitterSession.cell(payload.aliasCells[i], 0) + ' = ' + loaded + ';');
       }
-      this.stdlibSurfaces.set(payload.resolvedModule, loaded);
+      this.stdlibSurfaces.set(payload.resolvedModule.path, loaded);
     } else {
       throw new SharedEmissionFailure('HOST MODULE_IMPORT not ported yet');
     }
@@ -1768,7 +1768,7 @@ export class JsEmitterSession {
   }
 
   private stdlibSurface(op: SemanticOp, module: ModuleId): string {
-    const surface = this.stdlibSurfaces.get(module);
+    const surface = this.stdlibSurfaces.get(module.path);
     if (surface === undefined) {
       throw new SharedEmissionFailure('the ' + op.kind.name + ' ' + op.opId
         + ' resolves the stdlib module \'' + module.path + '\' which no MODULE_IMPORT'
@@ -2004,7 +2004,7 @@ export class JsEmitterSession {
   }
 
   private importKindOf(module: ModuleId): ModuleImportKind | undefined {
-    return this.importKinds.get(module);
+    return this.importKinds.get(module.path);
   }
 
   private boundaryChildOf(op: SemanticOp): SemanticOp | null {
