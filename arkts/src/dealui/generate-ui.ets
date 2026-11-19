@@ -34,6 +34,50 @@ export function generateUi(viewPath: string, viewSource: string, dealPath: strin
   return new GeneratedResult(generated.source, generated.appAugmentation, checked);
 }
 
+// The UiFacade wire document: the native generateUi NAPI's result shape
+// ({source, augmentation, checked, diagnostics, internalError}).
+export function generateUiWire(viewPath: string, viewSource: string, dealPath: string,
+                               dealSource: string, packSpecifier: string, packSource: string,
+                               framework: Map<string, string>): string {
+  try {
+    const result = generateUi(viewPath, viewSource, dealPath, dealSource, packSpecifier,
+      packSource, framework);
+    const checked = result.checked;
+    const checkedDoc = '{"title":' + JSON.stringify(checked.title)
+      + ',"rootStateType":' + JSON.stringify(checked.rootStateType)
+      + ',"reachableInputActions":' + JSON.stringify(checked.metadata.reachableInputActions)
+      + ',"effectCompletionActions":'
+      + JSON.stringify(checked.metadata.effectCompletionActions)
+      + ',"usedComponents":' + JSON.stringify(checked.metadata.usedComponents)
+      + ',"componentCapabilities":'
+      + JSON.stringify(UiDumpEntry.mapObject(checked.metadata.componentCapabilities))
+      + ',"packVersions":' + JSON.stringify(UiDumpEntry.mapObject(
+        checked.metadata.packVersions))
+      + ',"packDigests":' + JSON.stringify(UiDumpEntry.mapObject(
+        checked.metadata.packDigests)) + '}';
+    return '{"source":' + JSON.stringify(result.source) + ',"augmentation":'
+      + JSON.stringify(result.augmentation) + ',"checked":' + checkedDoc
+      + ',"diagnostics":[],"internalError":null}';
+  } catch (error) {
+    if (error instanceof UiDiagnostic) {
+      const failure = error as UiDiagnostic;
+      const diag = '{"code":' + JSON.stringify(failure.code) + ',"severity":"error",'
+        + '"message":' + JSON.stringify(failure.message) + ',"range":{"file":'
+        + JSON.stringify(failure.file) + ',"startLine":' + failure.line
+        + ',"startColumn":' + failure.column + ',"endLine":' + failure.endLine
+        + ',"endColumn":' + failure.endColumn + '},"expected":'
+        + JSON.stringify(failure.expected) + ',"actual":' + JSON.stringify(failure.actual)
+        + ',"repairArtifact":' + JSON.stringify(failure.repairArtifact)
+        + ',"notes":[]}';
+      return '{"source":null,"augmentation":null,"checked":null,"diagnostics":['
+        + diag + '],"internalError":null}';
+    }
+    return '{"source":null,"augmentation":null,"checked":null,"diagnostics":[],'
+      + '"internalError":' + JSON.stringify(error instanceof Error
+        ? error.message : String(error)) + '}';
+  }
+}
+
 // The canonical parity dump (byte-identical to the JVM's UiDumpMain).
 export function generateUiDump(viewPath: string, viewSource: string, dealPath: string,
                                dealSource: string, packSpecifier: string, packSource: string,
@@ -74,6 +118,14 @@ export function generateUiDump(viewPath: string, viewSource: string, dealPath: s
 }
 
 export class UiDumpEntry {
+  static mapObject(map: Map<string, string>): Object {
+    const result: Record<string, string> = {};
+    map.forEach((value: string, key: string) => {
+      result[key] = value;
+    });
+    return result;
+  }
+
   // The Java List.toString() spelling: [a, b, c].
   static javaListText(values: string[]): string {
     return '[' + values.join(', ') + ']';
