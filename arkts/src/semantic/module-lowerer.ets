@@ -33,6 +33,7 @@ import {
   AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
   CallCalleeIndirect,
+  CallCalleeDynamic, DynamicReturnBoundary,
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
   FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
@@ -670,6 +671,17 @@ export class ModuleLowerer {
 
   private emit(op: SemanticOp): void {
     this.emitAt(this.emitTarget().length, op);
+  }
+
+  private emitUnattached(op: SemanticOp): void {
+    this.emitTarget().push(op);
+    const owned = ModuleLowerer.ownedBlocksOf(op);
+    for (let i = 0; i < owned.length; i++) {
+      const ownedBlock = owned[i];
+      if (ownedBlock !== null) {
+        this.blockOwners.set(ownedBlock, op.opId);
+      }
+    }
   }
 
   private emitAt(mark: number, op: SemanticOp): void {
@@ -2501,24 +2513,28 @@ export class ModuleLowerer {
           access.obj as IdentifierExpr);
       }
     }
-    throw new Error('call callee shape ' + call.callee.constructor.name
-      + ' (the carrier slice lowers direct calls of declared function bindings; '
-      + 'indirect/host/external/async calls are E7\'s)');
+    const dynamicCallee = this.lowerExpressionCore(call.callee, null);
+    const registration = this.registry.bindingOf(
+      new FunctionAllocationIdentity(dynamicCallee.id));
+    if (registration !== null
+        && !(registration instanceof LoweredBodyBinding)
+        && !(registration instanceof DynamicFunctionValueBinding)) {
+      return this.lowerIndirectCall(call, slot, registration, dynamicCallee,
+        ModuleLowerer.describeDynamicCallee(call.callee));
+    }
+    return this.lowerDynamicCall(call, slot,
+      ModuleLowerer.describeDynamicCallee(call.callee), dynamicCallee);
   }
 
   private lowerUserCall(call: CallExpr, slot: ValueId | null,
                         identifier: IdentifierExpr): ValueId {
     const site = this.bindingSiteOf(identifier.name);
     if (site === null) {
-      throw new Error("callee '" + identifier.name
-        + "' is not a declared function binding of the carrier slice "
-        + "(function-typed parameters/loads and imported functions are E7's registry resolution)");
+      return this.lowerUserCallBinding(call, slot, identifier);
     }
     const context = this.contextsByBindingId.get(site.binding);
     if (context === undefined) {
-      throw new Error("callee '" + identifier.name
-        + "' is not a declared function binding of the carrier slice "
-        + "(function-typed parameters/loads and imported functions are E7's registry resolution)");
+      return this.lowerUserCallBinding(call, slot, identifier);
     }
     if (this.captureCarriedInvocation(site.binding, context)) {
       return this.lowerUserCallBinding(call, slot, identifier);
@@ -2532,7 +2548,8 @@ export class ModuleLowerer {
     const identity = resolution === null || this.assignedFunctionBinding(resolution.entry)
       ? undefined : this.functionIdentity.get(resolution.entry.incarnation);
     if (identity === undefined) {
-      throw new Error('the dynamic call arm is not ported yet');
+      const calleeValue = this.lowerExpressionCore(identifier, null);
+      return this.lowerDynamicCall(call, slot, identifier.name, calleeValue);
     }
     const calleeValue = this.lowerExpressionCore(identifier, null);
     const binding = this.registry.bindingOf(
@@ -2542,9 +2559,144 @@ export class ModuleLowerer {
         + ' has no registered FunctionExecutionBinding (producer defect)');
     }
     if (binding instanceof DynamicFunctionValueBinding) {
-      throw new Error('the dynamic call arm is not ported yet');
+      return this.lowerDynamicCall(call, slot, identifier.name, calleeValue);
     }
     return this.lowerIndirectCall(call, slot, binding, calleeValue, identifier.name);
+  }
+
+  private static describeDynamicCallee(callee: ExpressionNode): string {
+    if (callee instanceof IdentifierExpr) {
+      return (callee as IdentifierExpr).name;
+    }
+    if (callee instanceof MemberAccessExpr) {
+      return (callee as MemberAccessExpr).field;
+    }
+    return callee.constructor !== undefined && callee.constructor.name !== undefined
+      ? callee.constructor.name : '?';
+  }
+
+  private dynamicCalleeSignature(callee: ExpressionNode, site: string): DescFunc {
+    const calleeType = this.checkedType(callee);
+    if (!(calleeType instanceof TypeFunc)
+        || !(ContainerPayloadDescriptors.resultDescriptorOf(calleeType) instanceof DescFunc)) {
+      throw new Error(site + ' without a function-typed checked descriptor (producer defect)');
+    }
+    return ContainerPayloadDescriptors.resultDescriptorOf(calleeType) as DescFunc;
+  }
+
+  private sameWalkCalleeBody(calleeValue: ValueId): FunctionContext | null {
+    const binding = this.registry.bindingOf(new FunctionAllocationIdentity(calleeValue.id));
+    if (!(binding instanceof LoweredBodyBinding)) {
+      return null;
+    }
+    const context = this.contextsByFunctionId.get(
+      (binding as LoweredBodyBinding).functionId);
+    if (context === undefined || !context.returnCellReturnParented) {
+      return null;
+    }
+    return context;
+  }
+
+  private emitCallOwnedReturnBoundary(signature: DescFunc, result: ValueId, span: Span,
+                                      callOpId: OpId): OpId {
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const returnOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaryOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaryAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const reservedRecordFunction = this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+    const returnOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, null);
+    const boundaryOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, boundaryAnchor, returnOpId);
+    this.emitUnattached(this.buildOpWith(returnOpId, SemanticOpKind.RETURN,
+      new ReturnPayload(result, reservedRecordFunction, callOpId, boundaryOpId),
+      null, null, [], [], FailurePolicyId.NO_DEAL_FAILURE, returnOrigin));
+    this.emit(this.buildOpWith(boundaryOpId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.FUNCTION_RETURN, signature.returnType, result,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], ModuleLowerer.descriptorKindPolicy(signature.returnType),
+      boundaryOrigin));
+    return boundaryOpId;
+  }
+
+  private emitHostReturnBoundary(descriptor: DescFunc, result: ValueId, span: Span,
+                                 callOpId: OpId): OpId {
+    const boundary = this.buildChildBoundaryWithPolicy(BoundaryKind.HOST_TO_DEAL,
+      descriptor.returnType, FailurePolicyId.HOST_SYNC_RETURN, result, span, callOpId);
+    this.emit(boundary);
+    return boundary.opId;
+  }
+
+  private emitExternalReturnBoundary(descriptor: DescFunc, result: ValueId, span: Span,
+                                     callOpId: OpId): OpId {
+    const boundary = this.buildChildBoundary(BoundaryKind.EXTERNAL_RETURN,
+      descriptor.returnType, result, span, callOpId);
+    this.emit(boundary);
+    return boundary.opId;
+  }
+
+  private lowerDynamicCall(call: CallExpr, slot: ValueId | null, calleeName: string,
+                           calleeValue: ValueId): ValueId {
+    const signature = this.dynamicCalleeSignature(call.callee, "call of '" + calleeName + "'");
+    if (signature.isAsync) {
+      throw new Error("call of async callee '" + calleeName
+        + "' outside await (the await arm owns async starts)");
+    }
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
+        this.checkedType(call.args[i])));
+    }
+    if (args.length !== signature.paramTypes.length) {
+      throw new Error("call of '" + calleeName + "' with " + args.length
+        + ' arguments for ' + signature.paramTypes.length + ' parameters');
+    }
+    const resultType = signature.returnType;
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const calleeBody = this.sameWalkCalleeBody(calleeValue);
+    let callOpId: OpId;
+    let dealBodyBoundaryOpId: OpId;
+    if (calleeBody !== null) {
+      calleeBody.assignShape(InvocationShape.SOURCE_CALL, calleeBody.callSiteOpId);
+      callOpId = calleeBody.callSiteUsed
+        ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0) : calleeBody.callSiteOpId;
+      calleeBody.callSiteUsed = true;
+      dealBodyBoundaryOpId = calleeBody.returnBoundaryOpId;
+    } else {
+      callOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      dealBodyBoundaryOpId = this.emitCallOwnedReturnBoundary(signature, result,
+        call.span, callOpId);
+    }
+    const hostBoundaryOpId = this.emitHostReturnBoundary(signature, result, call.span,
+      callOpId);
+    const externalBoundaryOpId = this.emitExternalReturnBoundary(signature, result,
+      call.span, callOpId);
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const boundary = this.buildChildBoundary(BoundaryKind.FUNCTION_PARAMETER,
+        signature.paramTypes[i], args[i], call.span, callOpId);
+      parameterBoundaryOps.push(boundary);
+      parameterBoundaryIds.push(boundary.opId);
+    }
+    this.emit(this.buildOpWith(callOpId, SemanticOpKind.CALL,
+      new CallPayload(CallMode.INDIRECT,
+        new CallCalleeDynamic(calleeValue), signature,
+        parameterBoundaryIds, null,
+        new DynamicReturnBoundary(dealBodyBoundaryOpId, hostBoundaryOpId,
+          externalBoundaryOpId),
+        null, null),
+      result, resultType, args, argTypes, FailurePolicyId.NO_DEAL_FAILURE, origin));
+    for (let i = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    this.registerDynamicMaterialization(result, callOpId, resultType);
+    return result;
   }
 
   private lowerIndirectCall(call: CallExpr, slot: ValueId | null,

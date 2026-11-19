@@ -46,6 +46,7 @@ import {
   AdaptSourceRef, AdaptValueRef, ClassLayout, ClassFieldLayout
 } from '../semantic/ir/execution-binding';
 import { SemanticOp, InternalResultType, OperationContractSnapshot } from '../semantic/ir/semantic-op';
+import { SemanticOpKind } from '../semantic/ir/semantic-op-kind';
 import {
   LoweredModuleUnit, LoweredFunction, ClassFactoryRegistry
 } from '../semantic/ir/lowered-module-unit';
@@ -1136,6 +1137,103 @@ export class JsEmitterSession {
       + input + ', ' + JsEmitterSession.spanArgs(boundary) + ')';
   }
 
+  private emitDynamicCall(op: SemanticOp, payload: CallPayload,
+                          callee: CallCalleeDynamic): void {
+    const cells = payload.dynamicReturnBoundary;
+    if (cells === null) {
+      throw new Error('the dynamic CALL ' + op.opId
+        + ' records no DynamicReturnBoundary cell set (producer defect)');
+    }
+    const dealCell = this.opsById.get(cells.dealBodyBoundaryOpId);
+    const hostCell = this.opsById.get(cells.hostBoundaryOpId);
+    if (dealCell === undefined || hostCell === undefined
+        || !((hostCell.payload as BoundaryPayload).kind === BoundaryKind.HOST_TO_DEAL)) {
+      throw new Error('the dynamic CALL ' + op.opId
+        + ' records a return-cell set that resolves to no'
+        + ' FUNCTION_RETURN/HOST_TO_DEAL pair (producer defect)');
+    }
+    const arguments_: string[] = [];
+    for (let i = 0; i < payload.parameterBoundaryOpIds.length; i++) {
+      const boundary = this.opsById.get(payload.parameterBoundaryOpIds[i]);
+      if (boundary === undefined) {
+        throw new Error('boundary missing');
+      }
+      const boundaryPayload = boundary.payload as BoundaryPayload;
+      this.emitCallParameter(boundary, JsEmitterSession.slot(boundaryPayload.input),
+        boundaryPayload.descriptor, i + 1);
+      arguments_.push(JsEmitterSession.slot(boundaryPayload.input));
+    }
+    const callOwned = this.callOwnedCell(dealCell);
+    const id = op.opId.id.toString();
+    const carrier = '$dc' + id;
+    const classSlot = '$dk' + id;
+    const sourceClass = '$ds' + id;
+    const result = this.slotOf(op);
+    const invoke = carrier + '.$f('
+      + (arguments_.length === 0 ? '' : arguments_.join(', ') + ', ')
+      + JsEmitterSession.spanArgs(op) + ')';
+    this.emitLine('{');
+    this.indent++;
+    this.emitLine('const ' + carrier + ' = ' + JsEmitterSession.slot(callee.callee) + ';');
+    this.emitLine('const ' + classSlot + ' = $rt.dynClass(' + carrier + ');');
+    this.emitLine('if (' + classSlot + ' === "DEAL_BODY") {');
+    this.indent++;
+    this.emitLine(result + ' = ' + invoke + ';');
+    if (callOwned) {
+      this.emitBoundaryCheck(dealCell, result, this.descriptorOf(dealCell));
+    }
+    this.indent--;
+    this.emitLine('} else if (' + classSlot + ' === "ADAPTER") {');
+    this.indent++;
+    this.emitLine(result + ' = ' + invoke + ';');
+    this.emitLine('const ' + sourceClass + ' = $rt.dynClass(' + carrier + '.$src);');
+    this.emitLine('if (' + sourceClass + ' === null) {');
+    this.indent++;
+    this.emitLine('$rt.dynFail(' + carrier + '.$src, ' + JsEmitterSession.spanArgs(op) + ');');
+    this.indent--;
+    this.emitLine('} else if (' + sourceClass + ' === "DEAL_BODY") {');
+    this.indent++;
+    if (callOwned) {
+      this.emitBoundaryCheck(dealCell, result, this.descriptorOf(dealCell));
+    }
+    this.indent--;
+    this.emitLine('} else if (' + sourceClass + ' === "HOST") {');
+    this.indent++;
+    this.emitBoundaryCheck(hostCell, result, this.descriptorOf(hostCell));
+    this.indent--;
+    this.emitLine('}');
+    this.indent--;
+    this.emitLine('} else if (' + classSlot + ' === "HOST") {');
+    this.indent++;
+    this.emitLine(result + ' = ' + invoke + ';');
+    this.emitBoundaryCheck(hostCell, result, this.descriptorOf(hostCell));
+    this.indent--;
+    this.emitLine('} else {');
+    this.indent++;
+    this.emitLine('$rt.dynFail(' + carrier + ', ' + JsEmitterSession.spanArgs(op) + ');');
+    this.indent--;
+    this.emitLine('}');
+    this.indent--;
+    this.emitLine('}');
+  }
+
+  private callOwnedCell(cell: SemanticOp): boolean {
+    const parentId = cell.origin === null ? null : cell.origin.parentOpId;
+    const parent = parentId === null ? undefined : this.opsById.get(parentId);
+    if (parent === undefined || parent.kind !== SemanticOpKind.RETURN
+        || !(parent.payload instanceof ReturnPayload)) {
+      return false;
+    }
+    const returned = parent.payload as ReturnPayload;
+    let found = false;
+    this.units.forEach((unit: LoweredModuleUnit) => {
+      if (!found && unit.functions.has(returned.function)) {
+        found = true;
+      }
+    });
+    return !found;
+  }
+
   private emitCallParameter(boundary: SemanticOp, inputSlot: string,
                             descriptor: RuntimeDescriptor, index: number): void {
     if (boundary.failurePolicy === FailurePolicyId.HOST_PARAMETER) {
@@ -1404,6 +1502,10 @@ export class JsEmitterSession {
 
   private emitCall(op: SemanticOp): void {
     const payload = op.payload as CallPayload;
+    if (payload.callee instanceof CallCalleeDynamic) {
+      this.emitDynamicCall(op, payload, payload.callee as CallCalleeDynamic);
+      return;
+    }
     const binding = this.resolvedBinding(op, payload);
     if (binding instanceof ExternalFunctionBinding) {
       const external = binding as ExternalFunctionBinding;
