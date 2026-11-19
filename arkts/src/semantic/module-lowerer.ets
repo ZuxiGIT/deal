@@ -2016,8 +2016,9 @@ export class ModuleLowerer {
       }
     } else if (host) {
       for (let i = 0; i < args.length; i++) {
-        const boundary = this.buildChildBoundary(BoundaryKind.EXTERNAL_PARAMETER,
-          descriptor.paramTypes[i], args[i], call.span, callOpId);
+        const boundary = this.buildChildBoundaryWithPolicy(BoundaryKind.DEAL_TO_HOST,
+          descriptor.paramTypes[i], FailurePolicyId.HOST_PARAMETER, args[i], call.span,
+          callOpId);
         parameterBoundaryOps.push(boundary);
         parameterBoundaryIds.push(boundary.opId);
       }
@@ -2026,7 +2027,13 @@ export class ModuleLowerer {
     }
     let returnBoundaryOpId: OpId | null = null;
     let externalEntryRef: OpId | null = null;
-    if (binding instanceof ExternalFunctionBinding) {
+    if (host) {
+      const hostCrossing = this.buildChildBoundaryWithPolicy(BoundaryKind.HOST_TO_DEAL,
+        descriptor.returnType, FailurePolicyId.HOST_SYNC_RETURN, result, call.span,
+        callOpId);
+      this.emit(hostCrossing);
+      returnBoundaryOpId = hostCrossing.opId;
+    } else if (binding instanceof ExternalFunctionBinding) {
       const external = binding as ExternalFunctionBinding;
       if (external.executionOwner === ExternalExecutionOwner.SHARED_BODY) {
         externalEntryRef = this.externalEntryRefOf(external);
@@ -2144,6 +2151,19 @@ export class ModuleLowerer {
     const origin = new SourceOrigin(sourceId, new SourceSpan(span.file, span.startLine,
       span.startColumn, span.endLine, span.endColumn, span.startScalarOffset,
       span.endScalarOffset), SourceOriginKind.SYNTHETIC, anchor, parent);
+    return this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(kind, descriptor, input,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], policy, origin);
+  }
+
+  private buildChildBoundaryWithPolicy(kind: BoundaryKind, descriptor: RuntimeDescriptor,
+                                       policy: FailurePolicyId, input: ValueId, span: Span,
+                                       parent: OpId): SemanticOp {
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC, anchor, parent);
     return this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
       new BoundaryPayload(kind, descriptor, input,
         new RuntimeValidation('runtime-validation')),

@@ -7,10 +7,11 @@ import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
   ProgramNode, ExportDeclaration, FunctionDeclaration, ClassDeclaration, StatementNode,
-  TypeNode, Span
+  TypeNode, Span, NamedType, ArrayTypeNode, NullableType, ClassField
 } from '../ast/nodes';
 import {
-  DealType, TypeFunc, TypeClass, Types
+  DealType, TypeFunc, TypeClass, Types, TypeNull, TypeBoolean, TypeNumber, TypeString,
+  TypeTable, TypeUnknown, TypeUndefined, TypeVoid
 } from '../types/types';
 import { CheckResult } from '../checker/check-result';
 import { checkProgramIdentified } from '../checker/checker-driver';
@@ -19,7 +20,7 @@ import { ModuleResolver } from '../checker/module-resolver';
 import { ClassSymbol, FunctionSymbol, Symbol, SymbolTable } from '../checker/symbols';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
-  ModuleIdentityProject, ProjectModuleIdentity
+  ModuleIdentityProject, ModuleIdentityExternal, ProjectModuleIdentity
 } from '../identity/identity';
 import { TypeChecker } from '../checker/type-checker';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
@@ -38,6 +39,13 @@ export class ProjectModuleInput {
 
 export class ModuleRegistry implements ModuleResolver {
   private readonly modules: Map<string, ProjectModuleInput> = new Map<string, ProjectModuleInput>();
+  private readonly externalDecls: Map<string, string> = new Map<string, string>();
+  private readonly externalExportTypes: Map<string, Map<string, DealType>> =
+    new Map<string, Map<string, DealType>>();
+  private readonly externalExportClasses: Map<string, Map<string, ClassSymbol>> =
+    new Map<string, Map<string, ClassSymbol>>();
+  private readonly externalExportFunctions: Map<string, Map<string, FunctionSymbol>> =
+    new Map<string, Map<string, FunctionSymbol>>();
   private readonly parsed: Map<string, ProgramNode> = new Map<string, ProgramNode>();
   private readonly checked: Map<string, CheckResult> = new Map<string, CheckResult>();
   private readonly exportTypes: Map<string, Map<string, DealType>> =
@@ -51,7 +59,7 @@ export class ModuleRegistry implements ModuleResolver {
   private readonly stdlibResolver: ModuleResolver;
 
   constructor(modules: ProjectModuleInput[], moduleRootText: string,
-              stdlibResolver: ModuleResolver) {
+              stdlibResolver: ModuleResolver, externalDecls: Map<string, string> | null = null) {
     this.moduleRootText = moduleRootText;
     this.stdlibResolver = stdlibResolver;
     for (let i = 0; i < modules.length; i++) {
@@ -60,6 +68,136 @@ export class ModuleRegistry implements ModuleResolver {
       }
       this.modules.set(modules[i].path, modules[i]);
     }
+    if (externalDecls !== null) {
+      externalDecls.forEach((decl: string, specifier: string) => {
+        this.externalDecls.set(specifier, decl);
+        this.indexExternalDecl(specifier, decl);
+      });
+    }
+  }
+
+  externalModuleIds(): string[] {
+    const ids: string[] = [];
+    this.externalDecls.forEach((decl: string, specifier: string) => {
+      ids.push(specifier);
+    });
+    return ids;
+  }
+
+  externalExportTypesOf(specifier: string): Map<string, DealType> {
+    const map = this.externalExportTypes.get(specifier);
+    return map === undefined ? new Map<string, DealType>() : map;
+  }
+
+  private indexExternalDecl(specifier: string, declSource: string): void {
+    const lexer = new Lexer(declSource, specifier + '.d.deal');
+    const lexResult = lexer.tokenize();
+    const parser = new Parser(lexResult.tokens, specifier + '.d.deal',
+      lexResult.directiveEvents);
+    const parseResult = parser.parse();
+    const types = new Map<string, DealType>();
+    const classes = new Map<string, ClassSymbol>();
+    const functions = new Map<string, FunctionSymbol>();
+    const externalIdentity = new ModuleIdentityExternal(specifier);
+    const classNames = new Map<string, ClassSymbol>();
+    for (let i = 0; i < parseResult.program.statements.length; i++) {
+      const stmt = parseResult.program.statements[i];
+      if (!(stmt instanceof ExportDeclaration)) {
+        continue;
+      }
+      const declared = (stmt as ExportDeclaration).declaration;
+      if (declared instanceof ClassDeclaration) {
+        const cd = declared as ClassDeclaration;
+        const fields: ClassField[] = [];
+        for (let j = 0; j < cd.fields.length; j++) {
+          fields.push(new ClassField(cd.fields[j].span, cd.fields[j].name,
+            cd.fields[j].optional, cd.fields[j].nullable, cd.fields[j].type));
+        }
+        const symbol = new ClassSymbol(cd.name, fields, specifier,
+          new CanonicalClassIdentity(externalIdentity, cd.name));
+        classNames.set(cd.name, symbol);
+      }
+    }
+    for (let i = 0; i < parseResult.program.statements.length; i++) {
+      const stmt = parseResult.program.statements[i];
+      if (!(stmt instanceof ExportDeclaration)) {
+        continue;
+      }
+      const declared = (stmt as ExportDeclaration).declaration;
+      if (declared instanceof FunctionDeclaration) {
+        const fd = declared as FunctionDeclaration;
+        const paramTypes: DealType[] = [];
+        for (let j = 0; j < fd.params.length; j++) {
+          paramTypes.push(this.resolveDeclType(fd.params[j].type, classNames));
+        }
+        const returnType = this.resolveDeclType(fd.returnType, classNames);
+        const funcType = new TypeFunc(paramTypes, returnType, fd.isAsync);
+        types.set(fd.name, funcType);
+        functions.set(fd.name, new FunctionSymbol(fd.name, funcType, null, null));
+      } else if (declared instanceof ClassDeclaration) {
+        const cd = declared as ClassDeclaration;
+        const symbol = classNames.get(cd.name);
+        if (symbol !== undefined) {
+          const classType = Types.classType(cd.name, symbol.identity, specifier);
+          types.set(cd.name, classType);
+          classes.set(cd.name, symbol);
+        }
+      }
+    }
+    this.externalExportTypes.set(specifier, types);
+    this.externalExportClasses.set(specifier, classes);
+    this.externalExportFunctions.set(specifier, functions);
+  }
+
+  private resolveDeclType(typeNode: TypeNode | null,
+                          classes: Map<string, ClassSymbol>): DealType {
+    if (typeNode === null) {
+      return TypeUnknown.INSTANCE;
+    }
+    if (typeNode instanceof NamedType) {
+      const name = (typeNode as NamedType).name;
+      if (name === 'null') {
+        return TypeNull.INSTANCE;
+      }
+      if (name === 'boolean') {
+        return TypeBoolean.INSTANCE;
+      }
+      if (name === 'number') {
+        return TypeNumber.INSTANCE;
+      }
+      if (name === 'string') {
+        return TypeString.INSTANCE;
+      }
+      if (name === 'Record<string, unknown>') {
+        return TypeTable.INSTANCE;
+      }
+      if (name === 'unknown') {
+        return TypeUnknown.INSTANCE;
+      }
+      if (name === 'undefined') {
+        return TypeUndefined.INSTANCE;
+      }
+      if (name === 'void') {
+        return TypeVoid.INSTANCE;
+      }
+      if (name === 'Error') {
+        return Types.classType('Error', NameResolver.intrinsicErrorIdentity(), null);
+      }
+      const symbol = classes.get(name);
+      if (symbol !== undefined) {
+        return Types.classType(name, symbol.identity, symbol.modulePath);
+      }
+      throw new Error('unknown declaration type ' + name);
+    }
+    if (typeNode instanceof ArrayTypeNode) {
+      const element = this.resolveDeclType((typeNode as ArrayTypeNode).elementType, classes);
+      return Types.array(element);
+    }
+    if (typeNode instanceof NullableType) {
+      const inner = this.resolveDeclType((typeNode as NullableType).innerType, classes);
+      return Types.withNullish(inner, (typeNode as NullableType).undefinedMember, true);
+    }
+    throw new Error('unsupported declaration type node');
   }
 
   modulePaths(): string[] {
@@ -268,6 +406,10 @@ export class ModuleRegistry implements ModuleResolver {
       return this.stdlibResolver.resolveModule(modulePath, importingModule,
         modulesInProgress);
     }
+    const external = this.externalExportTypes.get(modulePath);
+    if (external !== undefined) {
+      return external;
+    }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {
       throw new Error('module-not-found: ' + modulePath);
@@ -280,6 +422,10 @@ export class ModuleRegistry implements ModuleResolver {
     if (this.isStdlibSpecifier(modulePath)) {
       return this.stdlibResolver.resolveModuleClassSymbols(modulePath, importingModule,
         modulesInProgress);
+    }
+    const external = this.externalExportClasses.get(modulePath);
+    if (external !== undefined) {
+      return external;
     }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {
@@ -295,6 +441,10 @@ export class ModuleRegistry implements ModuleResolver {
     if (this.isStdlibSpecifier(modulePath)) {
       return this.stdlibResolver.resolveModuleFunctionSymbols(modulePath, importingModule,
         modulesInProgress);
+    }
+    const external = this.externalExportFunctions.get(modulePath);
+    if (external !== undefined) {
+      return external;
     }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {

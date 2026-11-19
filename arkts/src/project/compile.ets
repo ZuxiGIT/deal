@@ -8,11 +8,14 @@ import { checkProgram, checkProgramIdentified } from '../checker/checker-driver'
 import { ModuleClassification } from '../checker/name-resolver';
 import { StdlibStubResolver } from '../checker/checker-driver';
 import { ModuleRegistry, ProjectModuleInput, CheckFailed } from './registry';
+import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
+import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import {
   ProgramNode, ImportDeclaration, ExportDeclaration, FunctionDeclaration, Span,
   ClassDeclaration, StatementNode, TypeNode
 } from '../ast/nodes';
 import { ModuleId, OpId } from '../semantic/ir/ids';
+import { DealType } from '../types/types';
 import {
   ExternalModuleKind, ResolvedImport, ExportInterface, SemanticProfile
 } from '../semantic/ir/module-tail';
@@ -67,7 +70,8 @@ function typeTextOf(node: TypeNode | null): string {
 }
 
 function collectModuleFacts(program: ProgramNode, sourceFile: string,
-                            moduleId: ModuleId): ModuleFacts {
+                            moduleId: ModuleId,
+                            isExternal?: (raw: string) => boolean): ModuleFacts {
   const imports: ResolvedImport[] = [];
   const exports: ExportInterface[] = [];
   for (let i = 0; i < program.statements.length; i++) {
@@ -80,6 +84,16 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
       if (raw.startsWith('std/')) {
         kind = ExternalModuleKind.STDLIB;
         resolved = new ModuleId('std.' + raw.substring('std/'.length));
+      } else if (isExternal !== undefined && isExternal(raw)) {
+        kind = ExternalModuleKind.HOST;
+        let spec = raw;
+        if (spec.startsWith('./')) {
+          spec = spec.substring(2);
+        }
+        if (spec.endsWith('.deal')) {
+          spec = spec.substring(0, spec.length - '.deal'.length);
+        }
+        resolved = new ModuleId(spec.replace(/\//g, '.'));
       } else {
         let spec = raw;
         if (spec.startsWith('./')) {
@@ -206,7 +220,8 @@ class ProjectLowering {
 function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
                              profile: SemanticProfile, interfaceHash: string,
                              capabilityRegistryHash: string,
-                             allocator: SemanticIdAllocator): ProjectLowering {
+                             allocator: SemanticIdAllocator,
+                             externalsMap: Map<string, string>): ProjectLowering {
   const tables = new Map<ModuleId, StructuredBodyTable>();
   const registries = new Map<ModuleId, ClassFactoryRegistry>();
   const units = new Map<ModuleId, LoweredModuleUnit>();
@@ -221,7 +236,8 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       const moduleId = new ModuleId(path);
       const checks = registry.checkedResultOf(path);
       const program = registry.programOf(path);
-      const facts = collectModuleFacts(program, registry.sourceFileOf(path), moduleId);
+      const facts = collectModuleFacts(program, registry.sourceFileOf(path), moduleId,
+        (raw: string): boolean => externalsMap.has(raw));
       const lowerer = new ModuleLowerer(moduleId, registry.sourceFileOf(path),
         checks as never, allocator, true, true, true, false, false, false,
         program.span, true, true);
@@ -273,13 +289,15 @@ class ProjectDescriptor {
   readonly outputRoot: string;
   readonly modules: Record<string, string>;
   readonly sourceFiles: Record<string, string>;
+  readonly externals: Record<string, string>;
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
-              sourceFiles: Record<string, string>) {
+              sourceFiles: Record<string, string>, externals: Record<string, string>) {
     this.moduleRootText = moduleRootText;
     this.outputRoot = outputRoot;
     this.modules = modules;
     this.sourceFiles = sourceFiles;
+    this.externals = externals;
   }
 }
 
@@ -297,8 +315,9 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
         ? '' : descriptor.sourceFiles[moduleKeys[i]]);
     inputs.push(new ProjectModuleInput(moduleKeys[i], descriptor.modules[moduleKeys[i]], file));
   }
+  const externalsMap = new Map<string, string>(Object.entries(descriptor.externals));
   const registry = new ModuleRegistry(inputs, descriptor.moduleRootText,
-    new StdlibStubResolver());
+    new StdlibStubResolver(), externalsMap);
   const ordered: string[] = [];
   const diagnostics: CompilerDiagnostic[] = [];
   try {
@@ -330,7 +349,7 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
   const registries = new Map<ModuleId, ClassFactoryRegistry>();
   const sourceFiles = new Map<ModuleId, JsSourceFile>();
   const lowered = lowerProjectModules(registry, ordered, profile, interfaceHash,
-    capabilityRegistryHash, allocator);
+    capabilityRegistryHash, allocator, externalsMap);
   if (lowered.units === null) {
     return '{"profile":"DEAL_V1_5","diagnostics":'
       + DiagnosticStructuredOutput.toJson([]) + ',"modules":null,"internalError":'
@@ -346,8 +365,17 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
     sourceFiles.set(moduleId, new JsSourceFile(sourceId,
       SourceMapPaths.sourceDisplay(sourceId, root)));
   });
+  const hostDeclarations = new Map<string, Map<string, RuntimeDescriptor>>();
+  for (let i = 0; i < registry.externalModuleIds().length; i++) {
+    const specifier = registry.externalModuleIds()[i];
+    const entry = new Map<string, RuntimeDescriptor>();
+    registry.externalExportTypesOf(specifier).forEach((type: DealType, name: string) => {
+      entry.set(name, ContainerPayloadDescriptors.resultDescriptorOf(type));
+    });
+    hostDeclarations.set(specifier, entry);
+  }
   const emission = emitProductionProject(new JsEmissionInput(units, tables, registries,
-    sourceFiles, new ModuleId(ordered[ordered.length - 1]), true));
+    sourceFiles, new ModuleId(ordered[ordered.length - 1]), true, hostDeclarations));
   let modulesJson = '[';
   for (let i = 0; i < emission.modules.length; i++) {
     const artifact = emission.modules[i];

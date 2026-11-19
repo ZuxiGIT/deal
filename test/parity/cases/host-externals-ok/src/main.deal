@@ -1,0 +1,14 @@
+// @spec: Parity — Host external module
+// @description: A HOST declaration module import and call
+// @expected: compile-ok
+// @features: host, externals
+
+import * as calendar from "calendar";
+
+export function planMeeting(title: string): Record<string, unknown> {
+  return calendar.addEvent(title, "2026-11-20", "2026-11-20", "room-1");
+}
+
+export function main(): null {
+  return null;
+}

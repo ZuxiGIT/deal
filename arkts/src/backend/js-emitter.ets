@@ -123,12 +123,14 @@ export class JsEmissionInput {
   readonly sourceFiles: Map<ModuleId, JsSourceFile>;
   readonly entryModule: ModuleId;
   readonly sourceMap: boolean;
+  readonly hostDeclarations: Map<string, Map<string, RuntimeDescriptor>>;
 
   constructor(modules: Map<ModuleId, LoweredModuleUnit>,
               tables: Map<ModuleId, StructuredBodyTable>,
               registries: Map<ModuleId, ClassFactoryRegistry>,
               sourceFiles: Map<ModuleId, JsSourceFile>, entryModule: ModuleId,
-              sourceMap: boolean) {
+              sourceMap: boolean,
+              hostDeclarations: Map<string, Map<string, RuntimeDescriptor>> | null = null) {
     if (modules === null) {
       throw new Error('modules must not be null');
     }
@@ -141,6 +143,8 @@ export class JsEmissionInput {
     if (sourceFiles === null) {
       throw new Error('sourceFiles must not be null');
     }
+    this.hostDeclarations = hostDeclarations === null
+      ? new Map<string, Map<string, RuntimeDescriptor>>() : hostDeclarations;
     if (entryModule === null) {
       throw new Error('entryModule must not be null');
     }
@@ -1769,14 +1773,50 @@ export class JsEmitterSession {
         this.emitLine(JsEmitterSession.cell(payload.aliasCells[i], 0) + ' = ' + loaded + ';');
       }
       this.stdlibSurfaces.set(payload.resolvedModule.path, loaded);
+    } else if (payload.kind === ModuleImportKind.HOST) {
+      const loaded = '$d' + op.opId.id;
+      this.emitLine('const ' + loaded + ' = $require('
+        + JsEmitterSession.jsString(this.importSpecifier(payload.rawSpecifier)) + ');');
+      const declaredMap = this.declaredHostMap(payload.resolvedModule.path);
+      const call = '$rt.loadHost(' + loaded + ', ' + declaredMap + ', '
+        + JsEmitterSession.jsString(payload.rawSpecifier) + ', '
+        + JsEmitterSession.spanArgs(op) + ')';
+      for (let i = 0; i < payload.aliasCells.length; i++) {
+        this.emitLine(JsEmitterSession.cell(payload.aliasCells[i], 0) + ' = ' + call + ';');
+      }
     } else {
       throw new SharedEmissionFailure('HOST MODULE_IMPORT not ported yet');
     }
   }
 
+  private declaredHostMap(modulePath: string): string {
+    const declared = this.input.hostDeclarations.get(modulePath);
+    if (declared === undefined) {
+      throw new SharedEmissionFailure('the HOST MODULE_IMPORT resolves the declaration'
+        + ' module \'' + modulePath + '\' which the structural declaration surface does'
+        + ' not carry (producer defect)');
+    }
+    let map = '{';
+    let first = true;
+    declared.forEach((descriptor: RuntimeDescriptor, name: string) => {
+      if (!first) {
+        map += ', ';
+      }
+      first = false;
+      map += JsEmitterSession.jsString(name) + ': { $k: "function", $d: '
+        + JsEmitterSession.jsString(descriptor.canonicalSpecText()) + ' }';
+    });
+    return map + '}';
+  }
+
   private emitExportRead(op: SemanticOp): void {
     const payload = op.payload as ExportReadPayload;
     const kind = this.importKindOf(payload.module);
+    if (kind === ModuleImportKind.HOST) {
+      this.emitLine(this.slotOf(op) + ' = ' + this.hostReadSurface(op) + '['
+        + JsEmitterSession.jsString(payload.name) + '];');
+      return;
+    }
     if (kind === ModuleImportKind.STDLIB) {
       this.emitLine(this.slotOf(op) + ' = ' + this.stdlibSurface(op, payload.module) + '['
         + JsEmitterSession.jsString(payload.name) + '];');
@@ -1785,6 +1825,19 @@ export class JsEmitterSession {
     this.emitLine(this.slotOf(op) + ' = $rt.readModule('
       + JsEmitterSession.jsString(payload.module.path) + ', '
       + JsEmitterSession.jsString(payload.name) + ');');
+  }
+
+  private hostReadSurface(op: SemanticOp): string {
+    if (!(op.result instanceof ValueId)) {
+      throw new Error('the host EXPORT_READ ' + op.opId + ' publishes no value identity');
+    }
+    const binding = this.bindingOfIdentity(op, op.result as ValueId);
+    if (!(binding instanceof HostFunctionBinding)
+        || (binding as HostFunctionBinding).importCell === null) {
+      throw new Error('the host EXPORT_READ ' + op.opId
+        + ' records no owning import-occurrence cell (producer defect)');
+    }
+    return JsEmitterSession.cell((binding as HostFunctionBinding).importCell as BindingId, 0);
   }
 
   private stdlibSurface(op: SemanticOp, module: ModuleId): string {

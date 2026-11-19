@@ -67,19 +67,44 @@ code64="$(base64 -w0 < "$file")"
 # Multi-module project: bundle every src/*.deal of the case directory into
 # the project descriptor and run the compile-project seam.
 siblings="$(find "$(dirname "$file")" -maxdepth 1 -name '*.deal' ! -name 'main.deal' 2>/dev/null | sort)"
-if [ -n "$siblings" ]; then
+manifest="$(dirname "$(dirname "$file")")/deal.json"
+has_ext=0
+if [ -f "$manifest" ]; then
+  python3 -c "import json,sys; m=json.load(open('$manifest')); sys.exit(0 if (m.get('externals') or {}).keys() else 1)" 2>/dev/null && has_ext=1 || true
+fi
+if [ -n "$siblings" ] || [ "$has_ext" = 1 ]; then
   descriptor="{\"moduleRootText\":\"src\",\"outputRoot\":\"$out\",\"modules\":{"
-  descriptor="$descriptor\"main\":$(python3 -c "import json,sys; print(json.dumps(open('$file').read()))"),"
+  descriptor="$descriptor\"main\":$(python3 -c "import json,sys; print(json.dumps(open('$file').read()))")"
   sf="{\"main\":$(python3 -c "import json,sys; print(json.dumps('$file'))")"
-  first=1
   for f in $siblings; do
-    [ "$first" = 0 ] && descriptor="$descriptor,"
-    first=0
+    descriptor="$descriptor,"
     modpath="$(basename "$f" .deal)"
     descriptor="$descriptor\"$modpath\":$(python3 -c "import json,sys; print(json.dumps(open('$f').read()))")"
     sf="$sf,\"$modpath\":$(python3 -c "import json,sys; print(json.dumps('$f'))")"
   done
-  descriptor="$descriptor},\"sourceFiles\":$sf}}"
+  descriptor="$descriptor},\"sourceFiles\":$sf}"
+  case_root="$(dirname "$(dirname "$file")")"
+  extjson="{}"
+  if [ -f "$manifest" ]; then
+    extjson="$(python3 -c "
+import json,sys
+try:
+    m = json.load(open('$manifest'))
+except Exception:
+    sys.exit(0)
+exts = m.get('externals') or {}
+out = {}
+for spec, entry in exts.items():
+    decl = entry.get('declaration') if isinstance(entry, dict) else entry
+    path = '$case_root/' + decl
+    try:
+        out[spec] = open(path).read()
+    except Exception:
+        pass
+print(json.dumps(out))
+")"
+  fi
+  descriptor="$descriptor,\"externals\":$extjson}"
   project64="$(printf '%s' "$descriptor" | base64 -w0)"
   "$HDC" "${SER[@]}" shell hilog -r >/dev/null 2>&1 || true
   "$HDC" "${SER[@]}" shell aa start -b "$BUNDLE" -a EntryAbility \

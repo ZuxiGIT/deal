@@ -1,0 +1,1 @@
+export function addEvent(title: string, start: string, until: string, location: string): Record<string, unknown>;
