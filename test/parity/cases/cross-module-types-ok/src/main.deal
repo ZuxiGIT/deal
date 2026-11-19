@@ -1,0 +1,14 @@
+// @spec: Parity — Cross-module class field types
+// @description: field access whose declared type is the callee module's class
+// @expected: compile-ok
+// @features: modules, classes
+
+import * as models from "./models";
+
+export function firstLabel(bundle: models.Bundle): string {
+  return bundle.items[0].label;
+}
+
+export function main(): null {
+  return null;
+}

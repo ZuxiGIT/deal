@@ -7,10 +7,11 @@ import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
   ProgramNode, ExportDeclaration, FunctionDeclaration, ClassDeclaration, StatementNode,
-  TypeNode, Span, NamedType, ArrayTypeNode, NullableType, ClassField
+  TypeNode, Span, NamedType, ArrayTypeNode, NullableType, ClassField, QualifiedType
 } from '../ast/nodes';
 import {
   DealType, TypeFunc, TypeClass, Types, TypeNull, TypeBoolean, TypeNumber, TypeString,
+  TypeErrorType,
   TypeTable, TypeUnknown, TypeUndefined, TypeVoid
 } from '../types/types';
 import { CheckResult } from '../checker/check-result';
@@ -19,10 +20,11 @@ import { NameResolver, ModuleClassification } from '../checker/name-resolver';
 import { ModuleResolver } from '../checker/module-resolver';
 import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
+import { DescriptorService } from '../semantic/checked-input';
 import { ClassSymbol, FunctionSymbol, Symbol, SymbolTable } from '../checker/symbols';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
-  ModuleIdentityProject, ModuleIdentityExternal, ProjectModuleIdentity
+  ModuleIdentityExternal, ModuleIdentityProject, ProjectModuleIdentity
 } from '../identity/identity';
 import { TypeChecker } from '../checker/type-checker';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
@@ -66,6 +68,7 @@ export class ModuleRegistry implements ModuleResolver {
     new Map<string, Map<string, DealType>>();
   private readonly exportClasses: Map<string, Map<string, ClassSymbol>> =
     new Map<string, Map<string, ClassSymbol>>();
+  private readonly moduleResolvers: Map<string, NameResolver> = new Map<string, NameResolver>();
   private readonly exportFunctions: Map<string, Map<string, FunctionSymbol>> =
     new Map<string, Map<string, FunctionSymbol>>();
   private readonly checking: Set<string> = new Set<string>();
@@ -335,6 +338,7 @@ export class ModuleRegistry implements ModuleResolver {
       this.parsed.set(modulePath, parseResult.program);
       const resolver = new NameResolver(modulePath, this, null,
         this.classificationOf(modulePath));
+      this.moduleResolvers.set(modulePath, resolver);
       const symbols = resolver.resolve(parseResult.program);
       const result = TypeChecker.check(modulePath, symbols, resolver, parseResult.program);
       this.checked.set(modulePath, result);
@@ -503,11 +507,6 @@ export class ModuleRegistry implements ModuleResolver {
     return map === undefined ? new Map<string, FunctionSymbol>() : map;
   }
 
-  resolveTypeNodeClassSymbolInModule(typeNode: TypeNode, modulePath: string,
-                                     importingModule: string): ClassSymbol | null {
-    return null;
-  }
-
   resolveClassSymbol(className: string, modulePath: string,
                      importingModule: string): ClassSymbol | null {
     if (modulePath.length === 0 || modulePath === importingModule
@@ -537,13 +536,105 @@ export class ModuleRegistry implements ModuleResolver {
     return null;
   }
 
-  isFunctionExportedFromModule(declaringModule: CanonicalModuleIdentity, functionName: string,
+  resolveTypeNodeInModule(typeNode: TypeNode, modulePath: string,
+                          importingModule: string): DealType | null {
+    if (this.isStdlibSpecifier(modulePath) || modulePath === importingModule) {
+      return null;
+    }
+    const external = this.externalExportTypes.get(modulePath);
+    if (external !== undefined) {
+      return this.resolveExternalTypeNode(typeNode, modulePath);
+    }
+    try {
+      this.requireChecked(modulePath);
+    } catch (error) {
+      return null;
+    }
+    const resolver = this.moduleResolvers.get(modulePath);
+    if (resolver === undefined) {
+      return null;
+    }
+    const resolved = resolver.resolveTypeNode(typeNode);
+    return resolved instanceof TypeErrorType ? null : resolved;
+  }
+
+  resolveTypeNodeClassSymbolInModule(typeNode: TypeNode, modulePath: string,
+                                     importingModule: string): ClassSymbol | null {
+    if (this.isStdlibSpecifier(modulePath) || modulePath === importingModule) {
+      return null;
+    }
+    const external = this.externalExportClasses.get(modulePath);
+    if (external !== undefined) {
+      return this.resolveExternalClassSymbol(typeNode, modulePath);
+    }
+    try {
+      this.requireChecked(modulePath);
+    } catch (error) {
+      return null;
+    }
+    const resolver = this.moduleResolvers.get(modulePath);
+    if (resolver === undefined) {
+      return null;
+    }
+    return resolver.resolveTypeNodeClassSymbol(typeNode);
+  }
+
+  isFunctionExportedFromModule(declaringModule: CanonicalModuleIdentity,
+                               functionName: string,
                                importingModule: string): boolean {
+    let modulePath: string;
+    if (declaringModule instanceof ModuleIdentityExternal) {
+      modulePath = (declaringModule as ModuleIdentityExternal).rawImportSpecifier;
+    } else if (declaringModule instanceof ModuleIdentityProject) {
+      const project = (declaringModule as ModuleIdentityProject).projectIdentity;
+      let sb = project.configuredRootText;
+      for (let i = 0; i < project.relativeModuleComponents.length; i++) {
+        sb += '/' + project.relativeModuleComponents[i];
+      }
+      modulePath = sb;
+    } else {
+      return false;
+    }
+    const functions = this.exportFunctions.get(modulePath);
+    if (functions !== undefined) {
+      return functions.has(functionName);
+    }
+    const external = this.externalExportFunctions.get(modulePath);
+    if (external !== undefined) {
+      return external.has(functionName);
+    }
     return false;
   }
 
-  resolveTypeNodeInModule(typeNode: TypeNode, modulePath: string,
-                          importingModule: string): DealType | null {
+  private resolveExternalTypeNode(typeNode: TypeNode, specifier: string): DealType | null {
+    const types = this.externalExportTypes.get(specifier);
+    if (types === undefined) {
+      return null;
+    }
+    if (typeNode instanceof NamedType) {
+      const resolved = types.get((typeNode as NamedType).name);
+      return resolved === undefined ? null : resolved;
+    }
+    if (typeNode instanceof QualifiedType) {
+      const resolved = types.get((typeNode as QualifiedType).typeName);
+      return resolved === undefined ? null : resolved;
+    }
+    return null;
+  }
+
+  private resolveExternalClassSymbol(typeNode: TypeNode, specifier: string): ClassSymbol | null {
+    const classes = this.externalExportClasses.get(specifier);
+    if (classes === undefined) {
+      return null;
+    }
+    if (typeNode instanceof NamedType) {
+      const resolved = classes.get((typeNode as NamedType).name);
+      return resolved === undefined ? null : resolved;
+    }
+    if (typeNode instanceof QualifiedType) {
+      const resolved = classes.get((typeNode as QualifiedType).typeName);
+      return resolved === undefined ? null : resolved;
+    }
     return null;
   }
 }
