@@ -10,7 +10,7 @@ import {
 } from './ir/selectors';
 import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout,
   ExternalFunctionBinding, ExternalExecutionOwner, HostFunctionBinding,
-  DynamicFunctionValueBinding } from './ir/execution-binding';
+  DynamicFunctionValueBinding, AdapterBinding } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -2205,20 +2205,38 @@ export class ModuleLowerer {
     if (call.callee instanceof IdentifierExpr) {
       const identifier = call.callee as IdentifierExpr;
       const site = this.bindingSiteOf(identifier.name);
-      if (site === null) {
-        throw new Error('awaited callee \'' + identifier.name
-          + '\' outside the ported window (dynamic/host arms)');
+      if (site !== null) {
+        const context = this.contextsByBindingId.get(site.binding);
+        if (context !== undefined) {
+          if (this.captureCarriedInvocation(site.binding, context)) {
+            throw new Error('capture-carrying await of \'' + identifier.name
+              + '\' not ported yet (value-carried arm)');
+          }
+          return this.lowerAwaitDeclared(call, slot, awaitSpan, identifier, context);
+        }
       }
-      const context = this.contextsByBindingId.get(site.binding);
-      if (context === undefined) {
-        throw new Error('awaited callee \'' + identifier.name
-          + '\' outside the ported window (dynamic/host arms)');
+      const resolution = this.resolveFrame(identifier.name);
+      const identity = resolution === null
+          || this.assignedFunctionBinding(resolution.entry)
+        ? undefined : this.functionIdentity.get(resolution.entry.incarnation);
+      if (identity === undefined) {
+        const calleeValue = this.lowerExpressionCore(identifier, null);
+        return this.lowerDynamicAwait(call, slot, awaitSpan, identifier.name, calleeValue);
       }
-      if (this.captureCarriedInvocation(site.binding, context)) {
-        throw new Error('capture-carrying await of \'' + identifier.name
-          + '\' not ported yet (value-carried arm)');
+      const calleeValue = this.lowerExpressionCore(identifier, null);
+      const binding = this.registry.bindingOf(
+        new FunctionAllocationIdentity(calleeValue.id));
+      if (binding === null) {
+        throw new Error("await callee '" + identifier.name + "' identity " + calleeValue
+          + ' has no registered FunctionExecutionBinding (producer defect)');
       }
-      return this.lowerAwaitDeclared(call, slot, awaitSpan, identifier, context);
+      if (binding instanceof DynamicFunctionValueBinding) {
+        return this.lowerDynamicAwait(call, slot, awaitSpan, identifier.name, calleeValue);
+      }
+      if (binding instanceof AdapterBinding) {
+        throw new Error('adapter-over-async await not ported yet');
+      }
+      return this.lowerAsyncStart(call, slot, awaitSpan, binding);
     }
     if (call.callee instanceof MemberAccessExpr) {
       const access = call.callee as MemberAccessExpr;
@@ -2238,7 +2256,80 @@ export class ModuleLowerer {
         return this.lowerAsyncStart(call, slot, awaitSpan, materialization.binding);
       }
     }
-    throw new Error('await callee shape outside the ported window');
+    const dynamicCallee = this.lowerExpressionCore(call.callee, null);
+    const registration = this.registry.bindingOf(
+      new FunctionAllocationIdentity(dynamicCallee.id));
+    if (registration instanceof AdapterBinding) {
+      throw new Error('adapter-over-async await not ported yet');
+    }
+    if (registration !== null
+        && !(registration instanceof LoweredBodyBinding)
+        && !(registration instanceof DynamicFunctionValueBinding)) {
+      return this.lowerAsyncStart(call, slot, awaitSpan, registration);
+    }
+    return this.lowerDynamicAwait(call, slot, awaitSpan,
+      ModuleLowerer.describeDynamicCallee(call.callee), dynamicCallee);
+  }
+
+  private lowerDynamicAwait(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
+                            calleeName: string, calleeValue: ValueId): ValueId {
+    const signature = this.dynamicCalleeSignature(call.callee, "await of '" + calleeName + "'");
+    if (!signature.isAsync) {
+      throw new Error("await of non-async callee '" + calleeName
+        + "' (the checker's E3013 pins the shape)");
+    }
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
+        this.checkedType(call.args[i])));
+    }
+    if (args.length !== signature.paramTypes.length) {
+      throw new Error("async call of '" + calleeName + "' with " + args.length
+        + ' arguments for ' + signature.paramTypes.length + ' parameters');
+    }
+    const completion = signature.returnType;
+    const awaitResult = slot !== null
+      ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const calleeBody = this.sameWalkCalleeBody(calleeValue);
+    let startOpId: OpId;
+    let taskCellOpId: OpId;
+    if (calleeBody !== null) {
+      calleeBody.assignShape(InvocationShape.SOURCE_ASYNC, calleeBody.callSiteOpId);
+      startOpId = calleeBody.callSiteUsed
+        ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0) : calleeBody.callSiteOpId;
+      calleeBody.callSiteUsed = true;
+      taskCellOpId = calleeBody.returnBoundaryOpId;
+    } else {
+      startOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      taskCellOpId = this.emitCallOwnedReturnBoundary(signature, awaitResult,
+        call.span, startOpId);
+    }
+    const token = new AsyncTokenCanonical(
+      this.ids.nextTokenId(this.module, this.nextOrdinal++, 0),
+      AsyncTokenOwner.DEAL_BODY_TASK);
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const boundary = this.buildChildBoundary(BoundaryKind.FUNCTION_PARAMETER,
+        signature.paramTypes[i], args[i], call.span, startOpId);
+      parameterBoundaryOps.push(boundary);
+      parameterBoundaryIds.push(boundary.opId);
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWithValue(startOpId, SemanticOpKind.ASYNC_START,
+      new AsyncStartPayload(new CallCalleeDynamic(calleeValue),
+        AsyncStartSource.DEAL_BODY, ParameterBoundaryMode.RUN,
+        parameterBoundaryIds, completion, taskCellOpId, null, null),
+      token, InternalResultType.INTERNAL_ASYNC, args, argTypes,
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    for (let i = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    return this.lowerAwait(token, completion, awaitSpan, awaitResult);
   }
 
   private lowerAwaitDeclared(call: CallExpr, slot: ValueId | null, awaitSpan: Span,

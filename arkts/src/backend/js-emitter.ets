@@ -1651,6 +1651,12 @@ export class JsEmitterSession {
       arguments_.push(JsEmitterSession.slot(boundaryPayload.input));
     }
     const target = JsEmitterSession.startSlot(op.opId);
+    const awaiting = this.awaitOfStart.get(op.opId);
+    if (payload.callee instanceof CallCalleeDynamic) {
+      this.emitDynamicAsyncStart(op, payload, payload.callee as CallCalleeDynamic,
+        arguments_, awaiting);
+      return;
+    }
     const binding = this.resolvedBindingOf(op, payload.callee);
     if (binding instanceof ExternalFunctionBinding) {
       const external = binding as ExternalFunctionBinding;
@@ -1662,12 +1668,81 @@ export class JsEmitterSession {
     }
     const callArguments = arguments_.slice();
     callArguments.push(JsEmitterSession.spanArgs(op));
-    const awaiting = this.awaitOfStart.get(op.opId);
     if (awaiting !== undefined) {
       callArguments.push(JsEmitterSession.spanArgs(awaiting));
     }
     this.emitLine(target + ' = ' + this.asyncCalleeExpr(op, payload, binding) + '.$f('
       + callArguments.join(', ') + ');');
+  }
+
+  private emitDynamicAsyncStart(op: SemanticOp, payload: AsyncStartPayload,
+                                callee: CallCalleeDynamic, arguments_: string[],
+                                awaiting: SemanticOp | undefined): void {
+    const taskCell = payload.returnBoundaryOpId === null
+      ? undefined : this.opsById.get(payload.returnBoundaryOpId);
+    const callOwned = taskCell !== undefined && this.callOwnedCell(taskCell);
+    const id = op.opId.id.toString();
+    const carrier = '$dc' + id;
+    const classSlot = '$dk' + id;
+    const sourceClass = '$ds' + id;
+    const value = '$dv' + id;
+    const target = JsEmitterSession.startSlot(op.opId);
+    const callArguments = arguments_.slice();
+    callArguments.push(JsEmitterSession.spanArgs(op));
+    if (awaiting !== undefined) {
+      callArguments.push(JsEmitterSession.spanArgs(awaiting));
+    }
+    const joined = callArguments.join(', ');
+    this.emitLine('{');
+    this.indent++;
+    this.emitLine('const ' + carrier + ' = ' + JsEmitterSession.slot(callee.callee) + ';');
+    this.emitLine('const ' + classSlot + ' = $rt.dynClass(' + carrier + ');');
+    this.emitLine('if (' + classSlot + ' === "DEAL_BODY") {');
+    this.indent++;
+    if (callOwned && taskCell !== undefined) {
+      this.emitLine(target + ' = (async () => {');
+      this.indent++;
+      this.emitLine('const ' + value + ' = await ' + carrier + '.$f(' + joined + ');');
+      this.emitLine('return ' + this.boundaryCheckExpr(taskCell, value) + ';');
+      this.indent--;
+      this.emitLine('})();');
+    } else {
+      this.emitLine(target + ' = ' + carrier + '.$f(' + joined + ');');
+    }
+    this.indent--;
+    this.emitLine('} else if (' + classSlot + ' === "ADAPTER") {');
+    this.indent++;
+    this.emitLine(target + ' = (async () => {');
+    this.indent++;
+    this.emitLine('const ' + value + ' = await ' + carrier + '.$f(' + joined + ');');
+    this.emitLine('const ' + sourceClass + ' = $rt.dynClass(' + carrier + '.$src);');
+    this.emitLine('if (' + sourceClass + ' === null) {');
+    this.indent++;
+    this.emitLine('$rt.dynFail(' + carrier + '.$src, ' + JsEmitterSession.spanArgs(op) + ');');
+    this.indent--;
+    this.emitLine('}');
+    if (callOwned && taskCell !== undefined) {
+      this.emitLine('if (' + sourceClass + ' === "DEAL_BODY") {');
+      this.indent++;
+      this.emitLine('return ' + this.boundaryCheckExpr(taskCell, value) + ';');
+      this.indent--;
+      this.emitLine('}');
+    }
+    this.emitLine('return ' + value + ';');
+    this.indent--;
+    this.emitLine('})();');
+    this.indent--;
+    this.emitLine('} else if (' + classSlot + ' === "HOST") {');
+    this.indent++;
+    this.emitLine(target + ' = ' + carrier + '.$f(' + joined + ');');
+    this.indent--;
+    this.emitLine('} else {');
+    this.indent++;
+    this.emitLine('$rt.dynFail(' + carrier + ', ' + JsEmitterSession.spanArgs(op) + ');');
+    this.indent--;
+    this.emitLine('}');
+    this.indent--;
+    this.emitLine('}');
   }
 
   private resolvedBindingOf(op: SemanticOp,
