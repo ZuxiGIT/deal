@@ -109,18 +109,39 @@ export class TypeChecker {
   static check(modulePath: string, symbolTable: SymbolTable, nameResolver: NameResolver,
                program: ProgramNode): CheckResult {
     const scopeMap = nameResolver.scopeMapValue();
+    const nameDiags = nameResolver.diagnosticsValue();
+    if (TypeChecker.hasErrors(nameDiags)) {
+      return new CheckResult(
+        new Map<ExpressionNode, DealType>(), symbolTable,
+        new Map<StatementNode, SymbolTable>(scopeMap),
+        nameDiags.slice(), new Map<ClassDeclaration, SymbolTable>(),
+        new Map<ExpressionNode, ClassDeclaration>(),
+        new Map<ExpressionNode, ClassSymbol>(),
+        new Set<ExpressionNode>(),
+        new Map<InstanceofExpr, TypeClass>());
+    }
     const checker = new TypeChecker(modulePath, symbolTable, nameResolver, scopeMap);
     checker.pushPendingScopeStmts(program.statements, symbolTable);
     checker.walkStatements(program.statements);
     checker.detectJsonableCycles();
+    const merged = nameDiags.concat(checker.diagnostics);
     return new CheckResult(
       new Map<ExpressionNode, DealType>(checker.typeMap), checker.rootTable,
       new Map<StatementNode, SymbolTable>(scopeMap),
-      checker.diagnostics.slice(), new Map<ClassDeclaration, SymbolTable>(checker.classDeclarationScopes),
+      merged, new Map<ClassDeclaration, SymbolTable>(checker.classDeclarationScopes),
       new Map<ExpressionNode, ClassDeclaration>(checker.constructedDeclNodes),
       new Map<ExpressionNode, ClassSymbol>(checker.exactClassDecls),
       new Set<ExpressionNode>(checker.narrowedReads),
       new Map<InstanceofExpr, TypeClass>(checker.instanceofTargets));
+  }
+
+  static hasErrors(diagnostics: CompilerDiagnostic[]): boolean {
+    for (let i = 0; i < diagnostics.length; i++) {
+      if (diagnostics[i].severity === 'error') {
+        return true;
+      }
+    }
+    return false;
   }
 
   // =======================================================================

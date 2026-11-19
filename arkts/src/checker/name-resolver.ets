@@ -171,7 +171,9 @@ export class NameResolver {
     } catch (e) {
       if (e instanceof ModuleNotFoundException) {
         this.error(DiagnosticCode.E2003, "Module not found: '" + path + "'", imp.span);
+        return;
       }
+      throw e as Error;
     } finally {
       this.modulesInProgress.delete(path);
     }
@@ -804,6 +806,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return null;
       }
+      throw e as Error;
     }
     return null;
   }
@@ -822,6 +825,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return null;
       }
+      throw e as Error;
     }
     return null;
   }
@@ -836,6 +840,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return null;
       }
+      throw e as Error;
     }
     return null;
   }
@@ -854,6 +859,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return null;
       }
+      throw e as Error;
     }
     return null;
   }
@@ -894,6 +900,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return false;
       }
+      throw e as Error;
     }
     return false;
   }
@@ -910,6 +917,7 @@ export class NameResolver {
       if (e instanceof ModuleNotFoundException) {
         return false;
       }
+      throw e as Error;
     }
     return false;
   }
