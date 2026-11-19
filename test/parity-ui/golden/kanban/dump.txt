@@ -1,0 +1,594 @@
+==SOURCE==
+import * as app from "./app";
+
+class Key {
+  kind: string;
+  numberValue: number;
+  stringValue: string;
+}
+
+class Prop {
+  name: string;
+  kind: string;
+  stringValue: string;
+  numberValue: number;
+  booleanValue: boolean;
+  actionSlot: number;
+  actionBindings: Record<string, unknown>;
+}
+
+class ViewNode {
+  component: string;
+  structural: string;
+  keyKind: string;
+  keyNumber: number;
+  keyString: string;
+  props: Prop[] ;
+  children: ViewNode[] ;
+}
+
+function noKey(): Key { return {kind: "none", numberValue: 0, stringValue: ""}; }
+function numberKey(value: number): Key { return {kind: "number", numberValue: value, stringValue: ""}; }
+function stringKey(value: string): Key { return { kind: "string", numberValue: 0, stringValue: value }; }
+function stringProp(name: string, value: string): Prop { return { name: name, kind: "string", stringValue: value ,numberValue: 0.0, booleanValue: false, actionSlot: -1, actionBindings: {}}; }
+function numberProp(name: string, value: number): Prop { return { name: name, kind: "number", numberValue: value ,stringValue: "", booleanValue: false, actionSlot: -1, actionBindings: {}}; }
+function booleanProp(name: string, value: boolean): Prop { return { name: name, kind: "boolean", booleanValue: value ,stringValue: "", numberValue: 0.0, actionSlot: -1, actionBindings: {}}; }
+function tokenProp(name: string, value: string): Prop { return { name: name, kind: "token", stringValue: value ,numberValue: 0.0, booleanValue: false, actionSlot: -1, actionBindings: {}}; }
+function actionProp(name: string, slot: number): Prop { return { name: name, kind: "action", actionSlot: slot ,stringValue: "", numberValue: 0.0, booleanValue: false, actionBindings: {}}; }
+function boundActionProp(name: string, slot: number, bindings: Record<string, unknown>): Prop { return { name: name, kind: "action", actionSlot: slot, actionBindings: bindings ,stringValue: "", numberValue: 0.0, booleanValue: false}; }
+
+function node(component: string, structural: string, key: Key, props: Prop[], children: ViewNode[]): ViewNode {
+  return {
+    component: component,
+    structural: structural,
+    keyKind: key.kind,
+    keyNumber: key.numberValue,
+    keyString: key.stringValue,
+    props: props,
+    children: children
+  };
+}
+
+class StoreLifecycle {
+  disposed: boolean;
+  draining: boolean;
+  revision: number;
+}
+
+class QueueDecision {
+  accepted: boolean;
+  startDrain: boolean;
+}
+
+function enqueueDecision(current: StoreLifecycle): QueueDecision {
+  if (current.disposed) {
+    return {accepted: false, startDrain: false};
+  }
+  return { accepted: true, startDrain: !current.draining };
+}
+
+function beginDrain(current: StoreLifecycle): StoreLifecycle {
+  return {
+    disposed: current.disposed,
+    draining: true,
+    revision: current.revision
+  };
+}
+
+function commit(current: StoreLifecycle): StoreLifecycle {
+  return {
+    disposed: current.disposed,
+    draining: true,
+    revision: current.revision + 1
+  };
+}
+
+function lifecycleReject(current: StoreLifecycle): StoreLifecycle {
+  return {
+    disposed: current.disposed,
+    draining: true,
+    revision: current.revision
+  };
+}
+
+function lifecycleFinish(current: StoreLifecycle): StoreLifecycle {
+  return {
+    disposed: current.disposed,
+    draining: false,
+    revision: current.revision
+  };
+}
+
+function lifecycleDispose(current: StoreLifecycle): StoreLifecycle {
+  return {
+    disposed: true,
+    draining: false,
+    revision: current.revision
+  };
+}
+
+function acceptsCompletion(current: StoreLifecycle): boolean {
+  return !current.disposed;
+}
+
+class Route {
+  actionId: number;
+  updateId: number;
+  effectId: number;
+  completionActionId: number;
+}
+
+function noRoute(): Route {
+  return {actionId: -1, updateId: -1, effectId: -1, completionActionId: -1};
+}
+
+function actionRoute(actionId: number, updateId: number, effectId: number, completionActionId: number): Route {
+  return {
+    actionId: actionId,
+    updateId: updateId,
+    effectId: effectId,
+    completionActionId: completionActionId
+  };
+}
+
+function hasEffect(value: Route): boolean {
+  return value.effectId >= 0;
+}
+
+class EffectDescriptor {
+  effectId: number;
+  actionSlot: number;
+  committedRevision: number;
+}
+
+class EffectCommand {
+  operation: string;
+  key: string;
+  delayMillis: number;
+  cancellationMode: string;
+}
+
+class CompletionDescriptor {
+  accepted: boolean;
+  actionSlot: number;
+}
+
+function none(): EffectDescriptor {
+  return {effectId: -1, actionSlot: -1, committedRevision: 0};
+}
+
+function start(effectId: number, actionSlot: number, committedRevision: number): EffectDescriptor {
+  return {
+    effectId: effectId,
+    actionSlot: actionSlot,
+    committedRevision: committedRevision
+  };
+}
+
+function noCommand(): EffectCommand {
+  return {operation: "none", key: "", delayMillis: 0, cancellationMode: "none"};
+}
+
+function startCommand(key: string, delayMillis: number, cancellationMode: string): EffectCommand {
+  return { operation: "start", key: key, delayMillis: delayMillis, cancellationMode: cancellationMode };
+}
+
+function cancelCommand(key: string, cancellationMode: string): EffectCommand {
+  return { operation: "cancel", key: key, cancellationMode: cancellationMode ,delayMillis: 0};
+}
+
+function completion(disposed: boolean, actionSlot: number): CompletionDescriptor {
+  return { accepted: !disposed, actionSlot: actionSlot };
+}
+
+function completionActive(activeRevision: number, completionRevision: number, active: boolean): boolean {
+  return active && activeRevision === completionRevision;
+}
+
+class Patch {
+  kind: string;
+  structural: string;
+  keyKind: string;
+  keyNumber: number;
+  keyString: string;
+  parentStructural: string;
+  parentKeyKind: string;
+  parentKeyNumber: number;
+  parentKeyString: string;
+  rootParent: boolean;
+  index: number;
+  node: ViewNode;
+}
+
+class Plan { patches: Patch[] ; }
+
+function identityEquals(left: ViewNode, right: ViewNode): boolean {
+  if (left.structural !== right.structural || left.keyKind !== right.keyKind) {
+    return false;
+  }
+  if (left.keyKind === "number") {
+    return left.keyNumber === right.keyNumber;
+  }
+  if (left.keyKind === "string") {
+    return left.keyString === right.keyString;
+  }
+  return true;
+}
+
+function append(patches: Patch[], kind: string, node: ViewNode, parent: ViewNode, rootParent: boolean, index: number): null {
+  patches[patches.length] = {
+    kind: kind,
+    structural: node.structural,
+    keyKind: node.keyKind,
+    keyNumber: node.keyNumber,
+    keyString: node.keyString,
+    parentStructural: parent.structural,
+    parentKeyKind: parent.keyKind,
+    parentKeyNumber: parent.keyNumber,
+    parentKeyString: parent.keyString,
+    rootParent: rootParent,
+    index: index,
+    node: node
+  };
+  return null;
+}
+
+function validateUnique(nodes: ViewNode[]): null {
+  let leftIndex: number = 0;
+  for (let left of nodes) {
+    let rightIndex: number = 0;
+    for (let right of nodes) {
+      if (leftIndex < rightIndex && identityEquals(left, right)) {
+        throw { code: "UI3003", message: "Duplicate sibling identity" };
+      }
+      rightIndex = rightIndex + 1;
+    }
+    validateUnique(left.children);
+    leftIndex = leftIndex + 1;
+  }
+  return null;
+}
+
+function reconcileChildren(previous: ViewNode[], next: ViewNode[], parent: ViewNode, patches: Patch[]): null {
+  validateUnique(next);
+  for (let old of previous) {
+    let retained: boolean = false;
+    for (let node of next) {
+      if (identityEquals(node, old) && node.component === old.component) {
+        retained = true;
+      }
+    }
+    if (!retained) {
+      append(patches, "dispose", old, parent, false, 0);
+    }
+  }
+  let index: number = 0;
+  for (let node of next) {
+    let retained: boolean = false;
+    for (let old of previous) {
+      if (identityEquals(old, node) && old.component === node.component) {
+        retained = true;
+        append(patches, "update", node, parent, false, index);
+        reconcileChildren(old.children, node.children, node, patches);
+      }
+    }
+    if (!retained) {
+      append(patches, "create", node, parent, false, index);
+    }
+    index = index + 1;
+  }
+  return null;
+}
+
+function plan(previous: ViewNode | null, next: ViewNode): Plan {
+  validateUnique(next.children);
+  let patches: Patch[] = [];
+  let root: ViewNode = node("", "", noKey(), [], []);
+  if (previous === null) {
+    append(patches, "create", next, root, true, 0);
+    return { patches: patches };
+  }
+  let old: ViewNode = next;
+  if (previous !== null) {
+    old = previous;
+  }
+  if (!identityEquals(old, next) || old.component !== next.component) {
+    append(patches, "dispose", old, root, true, 0);
+    append(patches, "create", next, root, true, 0);
+    return { patches: patches };
+  }
+  append(patches, "update", next, root, true, 0);
+  reconcileChildren(old.children, next.children, next, patches);
+  return { patches: patches };
+}
+
+// Runtime-owned observation/accounting for one mounted root. Application state and
+// store/queue decisions remain in the generated typed entry and store module.
+class SessionStatus {
+    inFlight: number;
+    version: number;
+    fault: string;
+}
+function sessionCommitted(current: SessionStatus): SessionStatus {
+    return { inFlight: current.inFlight, version: current.version + 1, fault: current.fault };
+}
+function sessionStarted(current: SessionStatus): SessionStatus {
+    return { inFlight: current.inFlight + 1, version: current.version, fault: current.fault };
+}
+function sessionExited(current: SessionStatus): SessionStatus {
+    if (current.inFlight < 1) { throw { code: "UI3005", message: "Effect accounting underflow" }; }
+    return { inFlight: current.inFlight - 1, version: current.version, fault: current.fault };
+}
+function sessionFailed(current: SessionStatus, message: string, effect: boolean): SessionStatus {
+    let version: number = current.version;
+    if (effect) { version = version + 1; }
+    return { inFlight: current.inFlight, version: version, fault: message };
+}
+function sessionReplacementReady(current: SessionStatus): boolean { return current.inFlight === 0; }
+
+
+export class UiAction {
+  slot: number;
+  nominal0?: app.Move;
+  nominal1?: app.MoveCompleted;
+  nominal2?: app.NextPage;
+  nominal3?: app.Select;
+  nominal4?: app.PreviousPage;
+}
+
+export class UiStore {
+  lifecycle: StoreLifecycle;
+  queue: UiAction[];
+}
+
+export class EnqueueResult {
+  store: UiStore;
+  accepted: boolean;
+  startDrain: boolean;
+}
+
+export class DequeueResult {
+  store: UiStore;
+  action: UiAction;
+  present: boolean;
+}
+
+export class Transition {
+  tree: ViewNode;
+  plan: Plan;
+  store: UiStore;
+  effect: EffectDescriptor;
+}
+
+export function view_Kanban(identityPrefix: string, state: app.BoardState): ViewNode {
+  let nodes: ViewNode[] = [];
+  let props0: Prop[] = [];
+  props0[props0.length] = tokenProp("spacing", "ui.spaceMd");
+  props0[props0.length] = stringProp("focusIntent", state.focusIntent);
+  props0[props0.length] = numberProp("focusRevision", state.focusRevision);
+  let children0: ViewNode[] = [];
+  let props1: Prop[] = [];
+  props1[props1.length] = stringProp("value", "KANBAN / VIRTUAL GRID");
+  let children1: ViewNode[] = [];
+  children0[children0.length] = node("ui.Text", "" + identityPrefix + "/0/0", noKey(), props1, children1);
+  let props2: Prop[] = [];
+  props2[props2.length] = stringProp("value", state.focusIntent);
+  let children2: ViewNode[] = [];
+  children0[children0.length] = node("ui.Text", "" + identityPrefix + "/0/1", noKey(), props2, children2);
+  let props3: Prop[] = [];
+  props3[props3.length] = numberProp("value", state.selectedId);
+  let children3: ViewNode[] = [];
+  children0[children0.length] = node("ui.IntText", "" + identityPrefix + "/0/2", noKey(), props3, children3);
+  let props4: Prop[] = [];
+  props4[props4.length] = stringProp("value", "Visible cards");
+  let children4: ViewNode[] = [];
+  children0[children0.length] = node("ui.Text", "" + identityPrefix + "/0/3", noKey(), props4, children4);
+  for (let card of app.uiItems11(state)) {
+    let props5: Prop[] = [];
+    let children5: ViewNode[] = [];
+    let props6: Prop[] = [];
+    props6[props6.length] = tokenProp("spacing", "ui.spaceMd");
+    let children6: ViewNode[] = [];
+    let props7: Prop[] = [];
+    props7[props7.length] = stringProp("value", card.title);
+    let children7: ViewNode[] = [];
+    children6[children6.length] = node("ui.Text", "" + identityPrefix + "/0/4/item/0/0/0", numberKey(card.id), props7, children7);
+    let props8: Prop[] = [];
+    props8[props8.length] = stringProp("value", card.column);
+    let children8: ViewNode[] = [];
+    children6[children6.length] = node("ui.Text", "" + identityPrefix + "/0/4/item/0/0/1", numberKey(card.id), props8, children8);
+    if ((state.selectedId === card.id)) {
+      let props9: Prop[] = [];
+      props9[props9.length] = stringProp("value", "Selected");
+      let children9: ViewNode[] = [];
+      children6[children6.length] = node("ui.Text", "" + identityPrefix + "/0/4/item/0/0/2/then/0", numberKey(card.id), props9, children9);
+    } else {
+      let props10: Prop[] = [];
+      props10[props10.length] = stringProp("value", "Not selected");
+      let children10: ViewNode[] = [];
+      children6[children6.length] = node("ui.Text", "" + identityPrefix + "/0/4/item/0/0/2/else/0", numberKey(card.id), props10, children10);
+    }
+    let props11: Prop[] = [];
+    props11[props11.length] = stringProp("text", ("Select " + card.title));
+    props11[props11.length] = stringProp("accessibilityLabel", ("Select " + card.title));
+    props11[props11.length] = stringProp("focusId", card.focusId);
+    props11[props11.length] = numberProp("actionPayload", card.id);
+    props11[props11.length] = boundActionProp("onClick", 0, {});
+    let children11: ViewNode[] = [];
+    children6[children6.length] = node("ui.Button", "" + identityPrefix + "/0/4/item/0/0/3", numberKey(card.id), props11, children11);
+    let props12: Prop[] = [];
+    props12[props12.length] = stringProp("text", (("Move " + card.title) + " to todo"));
+    props12[props12.length] = stringProp("accessibilityLabel", (("Move " + card.title) + " to todo"));
+    props12[props12.length] = stringProp("focusId", card.todoFocusId);
+    props12[props12.length] = numberProp("actionPayload", card.id);
+    props12[props12.length] = boundActionProp("onClick", 1, {});
+    let children12: ViewNode[] = [];
+    children6[children6.length] = node("ui.Button", "" + identityPrefix + "/0/4/item/0/0/4", numberKey(card.id), props12, children12);
+    let props13: Prop[] = [];
+    props13[props13.length] = stringProp("text", (("Move " + card.title) + " to doing"));
+    props13[props13.length] = stringProp("accessibilityLabel", (("Move " + card.title) + " to doing"));
+    props13[props13.length] = stringProp("focusId", card.doingFocusId);
+    props13[props13.length] = numberProp("actionPayload", card.id);
+    props13[props13.length] = boundActionProp("onClick", 2, {});
+    let children13: ViewNode[] = [];
+    children6[children6.length] = node("ui.Button", "" + identityPrefix + "/0/4/item/0/0/5", numberKey(card.id), props13, children13);
+    let props14: Prop[] = [];
+    props14[props14.length] = stringProp("text", (("Move " + card.title) + " to done"));
+    props14[props14.length] = stringProp("accessibilityLabel", (("Move " + card.title) + " to done"));
+    props14[props14.length] = stringProp("focusId", card.doneFocusId);
+    props14[props14.length] = numberProp("actionPayload", card.id);
+    props14[props14.length] = boundActionProp("onClick", 3, {});
+    let children14: ViewNode[] = [];
+    children6[children6.length] = node("ui.Button", "" + identityPrefix + "/0/4/item/0/0/6", numberKey(card.id), props14, children14);
+    let props15: Prop[] = [];
+    props15[props15.length] = stringProp("text", ("Try denied archive move for " + card.title));
+    props15[props15.length] = stringProp("accessibilityLabel", ("Try denied archive move for " + card.title));
+    props15[props15.length] = stringProp("focusId", card.archiveFocusId);
+    props15[props15.length] = numberProp("actionPayload", card.id);
+    props15[props15.length] = boundActionProp("onClick", 4, {});
+    let children15: ViewNode[] = [];
+    children6[children6.length] = node("ui.Button", "" + identityPrefix + "/0/4/item/0/0/7", numberKey(card.id), props15, children15);
+    children5[children5.length] = node("ui.Column", "" + identityPrefix + "/0/4/item/0/0", numberKey(card.id), props6, children6);
+    children0[children0.length] = node("ui.Card", "" + identityPrefix + "/0/4/item/0", numberKey(card.id), props5, children5);
+  }
+  let props16: Prop[] = [];
+  props16[props16.length] = stringProp("text", "Previous page");
+  props16[props16.length] = numberProp("actionPayload", 0.0);
+  props16[props16.length] = stringProp("accessibilityLabel", "Previous page");
+  props16[props16.length] = stringProp("focusId", "previous-page");
+  props16[props16.length] = boundActionProp("onClick", 5, {});
+  let children16: ViewNode[] = [];
+  children0[children0.length] = node("ui.Button", "" + identityPrefix + "/0/5", noKey(), props16, children16);
+  let props17: Prop[] = [];
+  props17[props17.length] = stringProp("text", "Next page");
+  props17[props17.length] = numberProp("actionPayload", 0.0);
+  props17[props17.length] = stringProp("accessibilityLabel", "Next page");
+  props17[props17.length] = stringProp("focusId", "next-page");
+  props17[props17.length] = boundActionProp("onClick", 6, {});
+  let children17: ViewNode[] = [];
+  children0[children0.length] = node("ui.Button", "" + identityPrefix + "/0/6", noKey(), props17, children17);
+  let props18: Prop[] = [];
+  props18[props18.length] = stringProp("value", state.message);
+  let children18: ViewNode[] = [];
+  children0[children0.length] = node("ui.Text", "" + identityPrefix + "/0/7", noKey(), props18, children18);
+  nodes[nodes.length] = node("ui.Root", "" + identityPrefix + "/0", noKey(), props0, children0);
+  return nodes[0];
+}
+
+export function action_0(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 0, nominal3: {id: payload} };
+}
+
+export function action_1(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 1, nominal0: {id: payload, destination: "todo"} };
+}
+
+export function action_2(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 2, nominal0: {id: payload, destination: "doing"} };
+}
+
+export function action_3(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 3, nominal0: {id: payload, destination: "done"} };
+}
+
+export function action_4(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 4, nominal0: {id: payload, destination: "archive"} };
+}
+
+export function action_5(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 5, nominal4: {} };
+}
+
+export function action_6(bindings: Record<string, unknown>, payload: number): UiAction {
+  return { slot: 6, nominal2: {} };
+}
+
+export function payloadType_0(): string { return "number"; }
+export function payloadType_1(): string { return "number"; }
+export function payloadType_2(): string { return "number"; }
+export function payloadType_3(): string { return "number"; }
+export function payloadType_4(): string { return "number"; }
+export function payloadType_5(): string { return "number"; }
+export function payloadType_6(): string { return "number"; }
+
+export function initialStore(): UiStore { return {lifecycle: {disposed: false, draining: false, revision: 0}, queue: []}; }
+export function initial(state: app.BoardState, current: UiStore): Transition { let tree: ViewNode = view_Kanban("Kanban", state); return { tree: tree, plan: plan(null, tree), store: current, effect: none() }; }
+export function enqueue(current: UiStore, action: UiAction): EnqueueResult { let decision: QueueDecision = enqueueDecision(current.lifecycle); if (!decision.accepted) { return { store: current, accepted: false, startDrain: false }; } let queue: UiAction[] = []; for (let queued of current.queue) { queue[queue.length] = queued; } queue[queue.length] = action; return { store: { lifecycle: beginDrain(current.lifecycle), queue: queue }, accepted: true, startDrain: decision.startDrain }; }
+export function dequeue(current: UiStore): DequeueResult { if (current.queue.length === 0) { return { store: current, action: {slot: -1}, present: false }; } let action: UiAction = current.queue[0]; let queue: UiAction[] = []; let i: number = 1; while (i < current.queue.length) { queue[queue.length] = current.queue[i]; i = i + 1; } return { store: { lifecycle: current.lifecycle, queue: queue }, action: action, present: true }; }
+export function complete(current: UiStore, action: UiAction): EnqueueResult { let descriptor: CompletionDescriptor = completion(current.lifecycle.disposed, action.slot); if (!descriptor.accepted) { return { store: current, accepted: false, startDrain: false }; } return enqueue(current, action); }
+export function finish(current: UiStore): UiStore { return { lifecycle: lifecycleFinish(current.lifecycle), queue: current.queue }; }
+export function reject(current: UiStore): UiStore { return { lifecycle: lifecycleReject(current.lifecycle), queue: current.queue }; }
+export function dispose(current: UiStore): UiStore { let queue: UiAction[] = []; return { lifecycle: lifecycleDispose(current.lifecycle), queue: queue }; }
+
+export function route(action: UiAction): Route {
+  let nominal0: app.Move | undefined = action.nominal0; if (nominal0 !== undefined) { return actionRoute(0, 0, 0, 1); }
+  let nominal1: app.MoveCompleted | undefined = action.nominal1; if (nominal1 !== undefined) { return actionRoute(1, 1, -1, -1); }
+  let nominal2: app.NextPage | undefined = action.nominal2; if (nominal2 !== undefined) { return actionRoute(2, 2, -1, -1); }
+  let nominal3: app.Select | undefined = action.nominal3; if (nominal3 !== undefined) { return actionRoute(3, 3, -1, -1); }
+  let nominal4: app.PreviousPage | undefined = action.nominal4; if (nominal4 !== undefined) { return actionRoute(4, 4, -1, -1); }
+  return noRoute();
+}
+
+export function validateAction(action: UiAction): Route { let matches: number = 0;
+  let valid0: app.Move | undefined = action.nominal0; if (valid0 !== undefined) { matches = matches + 1; }
+  let valid1: app.MoveCompleted | undefined = action.nominal1; if (valid1 !== undefined) { matches = matches + 1; }
+  let valid2: app.NextPage | undefined = action.nominal2; if (valid2 !== undefined) { matches = matches + 1; }
+  let valid3: app.Select | undefined = action.nominal3; if (valid3 !== undefined) { matches = matches + 1; }
+  let valid4: app.PreviousPage | undefined = action.nominal4; if (valid4 !== undefined) { matches = matches + 1; }
+  let routeValue: Route = route(action); if (matches !== 1 || routeValue.actionId < 0) { throw { code: "UI3004", message: "Malformed nominal action" }; } return routeValue;
+}
+
+export function nextState(state: app.BoardState, action: UiAction): app.BoardState {
+  let routeValue: Route = validateAction(action);
+  let candidate: app.BoardState = state;
+  if (routeValue.updateId === 0) { let value: app.Move | undefined = action.nominal0; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { candidate = app.move(state, value); } }
+  else if (routeValue.updateId === 1) { let value: app.MoveCompleted | undefined = action.nominal1; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { candidate = app.completeMove(state, value); } }
+  else if (routeValue.updateId === 2) { let value: app.NextPage | undefined = action.nominal2; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { candidate = app.nextPage(state, value); } }
+  else if (routeValue.updateId === 3) { let value: app.Select | undefined = action.nominal3; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { candidate = app.select(state, value); } }
+  else if (routeValue.updateId === 4) { let value: app.PreviousPage | undefined = action.nominal4; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { candidate = app.previousPage(state, value); } }
+  else { throw { code: "UI3001", message: "Unknown closed action" }; }
+  return candidate;
+}
+
+export function transitionFromCandidate(candidate: app.BoardState, previous: ViewNode | null, current: UiStore, action: UiAction): Transition {
+  let routeValue: Route = validateAction(action);
+  let nextStore: UiStore = { lifecycle: commit(current.lifecycle), queue: current.queue };
+  let tree: ViewNode = view_Kanban("Kanban", candidate);
+  let planValue: Plan = plan(previous, tree);
+  let effect: EffectDescriptor = none();
+  if (hasEffect(routeValue)) { effect = start(routeValue.effectId, action.slot, nextStore.lifecycle.revision); }
+  return { tree: tree, plan: planValue, store: nextStore, effect: effect };
+}
+
+export function effectCommand(state: app.BoardState, action: UiAction): EffectCommand {
+  let routeValue: Route = validateAction(action);
+  if (routeValue.actionId === 0) { let value: app.Move | undefined = action.nominal0; if (value === undefined) { throw { code: "UI3002", message: "Missing nominal action" }; } else { let command: app.EffectCommand = app.movePolicy(state, value); return { operation: command.operation, key: command.key, delayMillis: command.delayMillis, cancellationMode: command.cancellationMode }; } }
+  return startCommand("", 0, "none");
+}
+
+export function bridgeSessionStatus(): SessionStatus { return {inFlight: 0, version: 1, fault: ""}; }
+export function bridgeSessionCommitted(current: SessionStatus): SessionStatus { return sessionCommitted(current); }
+export function bridgeSessionStarted(current: SessionStatus): SessionStatus { return sessionStarted(current); }
+export function bridgeSessionExited(current: SessionStatus): SessionStatus { return sessionExited(current); }
+export function bridgeSessionFailed(current: SessionStatus, message: string, effect: boolean): SessionStatus { return sessionFailed(current, message, effect); }
+export function bridgeReplacementReady(current: SessionStatus): boolean { return sessionReplacementReady(current); }
+export function bridgeInitialState(): app.BoardState { return app.initialState(); }
+export function bridgeProp(name: string, kind: string, text: string, numeric: number, flag: boolean, slot: number): Prop { return { name: name, kind: kind, stringValue: text, numberValue: numeric, booleanValue: flag, actionSlot: slot, actionBindings: {} }; }
+export function bridgeNode(component: string, structural: string, keyKind: string, keyNumber: number, keyString: string, props: Prop[], children: ViewNode[]): ViewNode { return { component: component, structural: structural, keyKind: keyKind, keyNumber: keyNumber, keyString: keyString, props: props, children: children }; }
+export async function bridgeEffect0(state: app.BoardState, action: UiAction): Promise<UiAction> { let value: app.Move | undefined = action.nominal0; if (value === undefined) { throw { code: "UI3002", message: "Missing action" }; } else { let result: app.MoveCompleted = await app.validateMove(state, value); return { slot: -1, nominal1: result }; } }
+export function bridgeEffectFailure0(state: app.BoardState, action: UiAction, message: string): UiAction { let value: app.Move | undefined = action.nominal0; if (value === undefined) { throw { code: "UI3002", message: "Missing action" }; } else { let result: app.MoveCompleted = app.moveFailure(state, value, message); return { slot: -1, nominal1: result }; } }
+export function main(): null { return null; }
+==AUGMENTATION==
+
+export function uiItems11(state: BoardState): Card[] { return state.visibleCards; }
+==CHECKED==
+title=Kanban
+rootStateType=BoardState
+reachableInputActions=[Move, NextPage, PreviousPage, Select]
+effectCompletionActions=[MoveCompleted]
+usedComponents=[ui.Button, ui.Card, ui.Column, ui.IntText, ui.Root, ui.Text]
+componentCapabilities={ui.Root=renderer.swing.column, ui.Text=renderer.swing.text, ui.IntText=renderer.swing.intText, ui.Card=renderer.swing.card, ui.Column=renderer.swing.column, ui.Button=renderer.swing.button}
+packVersions={./platform-ui.dealui-pack=unversioned}
+packDigests={./platform-ui.dealui-pack=04a14308f775e95aeaf30348b98c8e09646de929201e623d3bd7d1787df4481a}
+==DIAGNOSTICS==
+0

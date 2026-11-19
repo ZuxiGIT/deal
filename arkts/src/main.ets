@@ -8,6 +8,7 @@
 import { CompileOptions, emptyCompileOptions } from './options';
 import { compile, lexDump, parseDump, checkDump, checkSourceJson } from './compiler';
 import { compileProjectSource, compileProjectJson } from './project/compile';
+import { generateUiDump } from './dealui/generate-ui';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -99,6 +100,20 @@ export function runCommand(argv: string[]): string {
     }
     return compileProjectJson(argv[2]);
   }
+  if (argv[0] === 'generate-ui') {
+    if (argv.length < 3) {
+      throw new Error('usage: generate-ui <name> <projectJson>');
+    }
+    const descriptor = JSON.parse(argv[2]) as UiDescriptor;
+    const framework = new Map<string, string>();
+    const fwKeys = Object.keys(descriptor.framework);
+    for (let i = 0; i < fwKeys.length; i++) {
+      framework.set(fwKeys[i], descriptor.framework[fwKeys[i]]);
+    }
+    return generateUiDump(descriptor.viewPath, descriptor.viewSource,
+      descriptor.dealPath, descriptor.dealSource, descriptor.packSpecifier,
+      descriptor.packSource, framework);
+  }
   throw new Error('deal: unsupported command ' + argv[0]);
 }
 
@@ -140,4 +155,14 @@ export function compileMain(argv: string[]): number {
 // after '--' as a FixedArray<string>.
 export function main(argv: string[]): void {
   compileMain(argv);
+}
+
+class UiDescriptor {
+  viewPath: string = '';
+  viewSource: string = '';
+  dealPath: string = '';
+  dealSource: string = '';
+  packSpecifier: string = '';
+  packSource: string = '';
+  framework: Record<string, string> = {};
 }
