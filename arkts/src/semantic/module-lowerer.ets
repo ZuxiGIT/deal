@@ -580,7 +580,6 @@ export class ModuleLowerer {
   private readonly moduleFunctionIdentities: Map<string, ValueId> =
     new Map<string, ValueId>();
   private currentFunctionName: string = '<module>';
-  onStageName: string = '';
   private calleeExternalEntries: Map<string, Map<string, OpId>> =
     new Map<string, Map<string, OpId>>();
   private declaredParameterAnnotations: Map<string, Map<string, (Span | null)[]>> =
