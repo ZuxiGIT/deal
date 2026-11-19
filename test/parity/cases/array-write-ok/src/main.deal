@@ -1,0 +1,13 @@
+// @spec: Parity — Array index write
+// @description: Array index assignment
+// @expected: compile-ok
+// @features: arrays, index
+
+export function setFirst(items: number[], value: number): number[] {
+  items[0] = value;
+  return items;
+}
+
+export function main(): null {
+  return null;
+}

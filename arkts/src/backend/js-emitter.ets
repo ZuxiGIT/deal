@@ -1975,7 +1975,51 @@ export class JsEmitterSession {
   }
 
   private emitBuiltinErrorConstruction(op: SemanticOp, payload: ClassNewPayload): void {
-    throw new SharedEmissionFailure('builtin Error construction not ported yet');
+    for (let i = 0; i < payload.fieldBoundaries.length; i++) {
+      const fieldBoundary = payload.fieldBoundaries[i];
+      const boundary = this.opsById.get(fieldBoundary.boundaryOpId);
+      const value = this.providedValue(payload, fieldBoundary.field);
+      if (value === null || boundary === undefined) {
+        continue;
+      }
+      this.emitBoundaryCheck(boundary, JsEmitterSession.slot(value),
+        this.descriptorOf(boundary));
+    }
+    let provided = '{';
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      const field = payload.providedFields[i];
+      if (i > 0) {
+        provided += ', ';
+      }
+      provided += '[' + JsEmitterSession.jsString(field.name) + ']: '
+        + JsEmitterSession.slot(field.valueOpId);
+    }
+    provided += '}';
+    let plan = '[';
+    const fields = payload.layout.fields;
+    for (let i = 0; i < fields.length; i++) {
+      if (i > 0) {
+        plan += ', ';
+      }
+      plan += '{name: ' + JsEmitterSession.jsString(fields[i].name)
+        + ', descriptor: '
+        + JsEmitterSession.jsString(fields[i].descriptor.canonicalSpecText())
+        + ', optional: ' + (!fields[i].required) + '}';
+    }
+    plan += ']';
+    this.emitLine(this.slotOf(op) + ' = $rt.classPlan('
+      + JsEmitterSession.jsString(payload.classId.text()) + ', ' + plan + ', ' + provided
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private providedValue(payload: ClassNewPayload, field: string): ValueId | null {
+    for (let i = 0; i < payload.providedFields.length; i++) {
+      const provided = payload.providedFields[i];
+      if (provided.name === field) {
+        return provided.valueOpId;
+      }
+    }
+    return null;
   }
 
   private emitFieldRead(op: SemanticOp): void {
@@ -2016,9 +2060,20 @@ export class JsEmitterSession {
 
   private emitFieldWrite(op: SemanticOp): void {
     const payload = op.payload as FieldWritePayload;
-    this.emitLine('$rt.fieldSet(' + JsEmitterSession.slot(payload.classValue) + ', '
-      + JsEmitterSession.jsString(payload.field) + ', ' + JsEmitterSession.slot(payload.value)
-      + ');');
+    const receiver = this.boundaryChildOfKind(op, BoundaryKind.UNTYPED_CLASS_INPUT);
+    const fieldBoundary = this.boundaryChildOfKind(op, BoundaryKind.CLASS_FIELD_ASSIGNMENT);
+    if (receiver === null || fieldBoundary === null) {
+      throw new Error('FIELD_WRITE ' + op.opId + ' lacks its receiver/field boundary children');
+    }
+    const instance = '$w' + op.opId.id;
+    this.emitLine('const ' + instance + ' = $rt.checkType('
+      + JsEmitterSession.jsString(this.descriptorOf(receiver).canonicalSpecText()) + ', '
+      + JsEmitterSession.slot(payload.classValue) + ', '
+      + JsEmitterSession.spanArgs(receiver) + ');');
+    this.emitBoundaryCheck(fieldBoundary, JsEmitterSession.slot(payload.value),
+      this.descriptorOf(fieldBoundary));
+    this.emitLine('$rt.setProp(' + instance + ', ' + JsEmitterSession.jsString(payload.field)
+      + ', ' + JsEmitterSession.slot(payload.value) + ');');
   }
 
   private emitFieldDelete(op: SemanticOp): void {

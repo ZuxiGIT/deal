@@ -13,6 +13,7 @@ import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLa
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
+import { ModuleIdentityBuiltin } from '../identity/identity';
 import {
   ClassBindingFacts, ExportPlan, ModuleInitPlan, StructuredBodyTable,
   SemanticProfile, InitializationMode, ExportInterface
@@ -31,6 +32,7 @@ import {
   AssignPayload,
   ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
+  FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
   FieldBoundary, ClassNewPayload
 } from './ir/kind-payload';
@@ -1667,7 +1669,12 @@ export class ModuleLowerer {
                             classType: TypeClass): ValueId {
     const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
       classType.name);
-    const layout = this.layoutOfClassText(classId.text());
+    let layout = this.layoutOfClassText(classId.text());
+    let constructionProvider = ConstructionProvider.LOCAL;
+    if (layout === null && classType.identity.moduleIdentity instanceof ModuleIdentityBuiltin) {
+      layout = ClassLayout.BUILTIN_ERROR;
+      constructionProvider = ConstructionProvider.BUILTIN_ERROR;
+    }
     if (layout === null) {
       throw new Error('class literal of ' + classId
         + ' is attributed to this module\'s own declared class, but the unit carries'
@@ -1704,7 +1711,7 @@ export class ModuleLowerer {
       SourceOriginKind.USER, anchor, this.currentParent());
     this.emit(this.buildOpWith(opId, SemanticOpKind.CLASS_NEW,
       new ClassNewPayload(classId, layout, providedFields,
-        ConstructionProvider.LOCAL, null, boundaries),
+        constructionProvider, null, boundaries),
       result, ContainerPayloadDescriptors.resultDescriptorOf(classType), [], [],
       FailurePolicyId.CLASS_CONSTRUCTION, origin));
     for (let i = 0; i < children.length; i++) {
@@ -2203,6 +2210,10 @@ export class ModuleLowerer {
       if (objectType instanceof TypeTable) {
         return this.lowerTableMemberAssign(assignment, target as MemberAccessExpr, slot);
       }
+      if (objectType instanceof TypeClass) {
+        return this.lowerClassFieldAssign(assignment, target as MemberAccessExpr,
+          objectType as TypeClass, slot);
+      }
       throw new Error('assignment target \'' + (target as MemberAccessExpr).field
         + '\' on a non-table receiver shape (no closed chain shape)');
     }
@@ -2211,9 +2222,128 @@ export class ModuleLowerer {
       if (containerType instanceof TypeTable) {
         return this.lowerTableIndexAssign(assignment, target as IndexExpr, slot);
       }
+      if (containerType instanceof TypeArray) {
+        return this.lowerArrayIndexAssign(assignment, target as IndexExpr,
+          containerType as TypeArray, slot);
+      }
       throw new Error('assignment target index on a non-table container (no closed chain shape)');
     }
     throw new Error('assignment target chain outside the ported window (table/index/class arms)');
+  }
+
+  private lowerClassFieldAssign(assignment: AssignmentExpr, access: MemberAccessExpr,
+                                classType: TypeClass, slot: ValueId | null): ValueId {
+    const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
+      classType.name);
+    const fieldDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(
+      this.checkedType(access));
+    const layout = this.layoutOfClassText(classId.text());
+    if (layout === null) {
+      throw new Error('class field write \'' + access.field + '\' on ' + classId
+        + ' without a resolvable provider layout');
+    }
+    let declaredDescriptor: RuntimeDescriptor | null = null;
+    for (let i = 0; i < layout.fields.length; i++) {
+      if (layout.fields[i].name === access.field) {
+        declaredDescriptor = layout.fields[i].descriptor;
+        break;
+      }
+    }
+    if (declaredDescriptor === null) {
+      throw new Error('class field write \'' + access.field + '\' on ' + classId
+        + ' names an undeclared field');
+    }
+    const classDescriptor = DescriptorService.describe(classType);
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let value: ValueId;
+    let containerOp: OpId;
+    let valueOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerExpressionCore(access.obj, null);
+      containerOp = this.chainChildOp(container);
+      value = this.lowerExpressionCore(assignment.value, slot);
+      valueOp = this.chainChildOp(value);
+      commitOp = this.emitNullOp(SemanticOpKind.FIELD_WRITE,
+        new FieldWritePayload(container, classId, access.field, value, null),
+        access.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+      this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.UNTYPED_CLASS_INPUT, classDescriptor, container,
+          new RuntimeValidation('runtime-validation')),
+        access.span, ModuleLowerer.descriptorKindPolicy(classDescriptor),
+        SourceOriginKind.SYNTHETIC, commitOp);
+      this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.CLASS_FIELD_ASSIGNMENT,
+          declaredDescriptor as RuntimeDescriptor, value,
+          new RuntimeValidation('runtime-validation')),
+        access.span, ModuleLowerer.descriptorKindPolicy(declaredDescriptor as RuntimeDescriptor),
+        SourceOriginKind.SYNTHETIC, commitOp);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.CLASS_FIELD, [containerOp, valueOp, commitOp]),
+      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return value;
+  }
+
+  private lowerArrayIndexAssign(assignment: AssignmentExpr, index: IndexExpr,
+                                arrayType: TypeArray, slot: ValueId | null): ValueId {
+    const elementDescriptor = this.containerElementDescriptor(arrayType.element);
+    const chainOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    this.chainParents.push(chainOpId);
+    let value: ValueId;
+    let containerOp: OpId;
+    let keyOp: OpId;
+    let valueOp: OpId;
+    let lengthOp: OpId;
+    let normalizeOp: OpId;
+    let boundaryOp: OpId;
+    let commitOp: OpId;
+    try {
+      const container = this.lowerOperand(index.array, null);
+      containerOp = this.chainChildOp(container);
+      const key = this.lowerOperand(index.index, null);
+      keyOp = this.chainChildOp(key);
+      value = this.lowerExpressionCore(assignment.value, slot);
+      valueOp = this.chainChildOp(value);
+      const length = this.emitChainChildOp(SemanticOpKind.ARRAY_LENGTH,
+        new ArrayLengthPayload(container), index.span,
+        ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      lengthOp = this.producerOpId(length);
+      const normalizedSlot = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+        new IndexNormalizePayload(IndexMode.ARRAY_WRITE, key, length),
+        index.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      normalizeOp = this.producerOpId(normalizedSlot);
+      boundaryOp = this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.ARRAY_ELEMENT_ASSIGNMENT, elementDescriptor, value,
+          new RuntimeValidation('runtime-validation')),
+        index.span, FailurePolicyId.ARRAY_WRITE_BOUNDS_THEN_ELEMENT,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+      commitOp = this.emitNullOp(SemanticOpKind.INDEX_WRITE,
+        new IndexWritePayload(container, normalizedSlot, value),
+        index.span, FailurePolicyId.NO_DEAL_FAILURE,
+        SourceOriginKind.SYNTHETIC, chainOpId);
+    } finally {
+      this.chainParents.pop();
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.ARRAY_SLOT,
+        [containerOp, keyOp, valueOp, lengthOp, normalizeOp, boundaryOp, commitOp]),
+      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    return value;
   }
 
   private lowerTableMemberAssign(assignment: AssignmentExpr, access: MemberAccessExpr,
