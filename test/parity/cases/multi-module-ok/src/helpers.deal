@@ -1,0 +1,8 @@
+// @spec: Parity — Multi-module helpers
+// @description: The imported helper module
+// @expected: compile-ok
+// @features: modules
+
+export function double(value: number): number {
+  return value * 2;
+}

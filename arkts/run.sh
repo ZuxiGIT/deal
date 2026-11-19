@@ -25,6 +25,20 @@ TARGET="${DEAL_TARGET:-5SM0125606000469}"
 BUNDLE="dev.deal.harness"
 SANDBOX="/data/storage/el2/base/haps/entry/files"
 OUTPUT="$SANDBOX/output.txt"
+
+# Reassembles the chunked DEAL| log transport: a DEAL| line starts a new
+# output line, a DEAL+| line continues the previous chunk.
+capture_deal_text() {
+  "$HDC" "${SER[@]}" shell hilog -x 2>/dev/null \
+    | grep -E 'DEAL\+?\|' \
+    | sed -e 's/^.*DEAL+|/\x01/' -e 's/^.*DEAL|/\x02/' \
+    | awk 'BEGIN{started=0}
+        {
+          if (substr($0,1,1) == "\x01") { printf "%s", substr($0,2); next }
+          if (substr($0,1,1) == "\x02") { if (started) printf "\n"; printf "%s", substr($0,2); started=1 }
+        }'
+}
+
 SER=(-p -s "$SERVER" -t "$TARGET")
 
 usage() { echo "usage: $0 compile <file> --backend js --output <out> --diagnostics-json <diag>" >&2; exit 2; }
@@ -50,17 +64,84 @@ done
 
 code64="$(base64 -w0 < "$file")"
 
+# Multi-module project: bundle every src/*.deal of the case directory into
+# the project descriptor and run the compile-project seam.
+siblings="$(find "$(dirname "$file")" -maxdepth 1 -name '*.deal' ! -name 'main.deal' 2>/dev/null | sort)"
+if [ -n "$siblings" ]; then
+  descriptor="{\"moduleRootText\":\"src\",\"outputRoot\":\"$out\",\"modules\":{"
+  descriptor="$descriptor\"main\":$(python3 -c "import json,sys; print(json.dumps(open('$file').read()))"),"
+  sf="{\"main\":$(python3 -c "import json,sys; print(json.dumps('$file'))")"
+  first=1
+  for f in $siblings; do
+    [ "$first" = 0 ] && descriptor="$descriptor,"
+    first=0
+    modpath="$(basename "$f" .deal)"
+    descriptor="$descriptor\"$modpath\":$(python3 -c "import json,sys; print(json.dumps(open('$f').read()))")"
+    sf="$sf,\"$modpath\":$(python3 -c "import json,sys; print(json.dumps('$f'))")"
+  done
+  descriptor="$descriptor},\"sourceFiles\":$sf}}"
+  project64="$(printf '%s' "$descriptor" | base64 -w0)"
+  "$HDC" "${SER[@]}" shell hilog -r >/dev/null 2>&1 || true
+  "$HDC" "${SER[@]}" shell aa start -b "$BUNDLE" -a EntryAbility \
+    --ps cmd compile-project --ps code64 "$project64" >/dev/null 2>&1
+  sleep 6
+  result="$(capture_deal_text)"
+  if [ -z "$result" ]; then
+    sleep 3
+    result="$(capture_deal_text)"
+  fi
+  if [ -z "$result" ]; then
+    echo "compile failed: no harness output captured" >&2
+    exit 1
+  fi
+  mkdir -p "$out" "$out/deal"
+  printf '%s' "$result" > /tmp/deal-project-result.json
+  python3 - "$out" "$diag" <<'EOF'
+import json, os, sys
+out, diag = sys.argv[1], sys.argv[2]
+raw = open('/tmp/deal-project-result.json').read()
+start = raw.index('"diagnostics":') + len('"diagnostics":')
+depth = 0
+end = start
+for idx in range(start, len(raw)):
+    c = raw[idx]
+    if c == '{': depth += 1
+    elif c == '}':
+        depth -= 1
+        if depth == 0:
+            end = idx + 1
+            break
+doc = json.loads(raw)
+diag_doc = json.loads(raw[start:end])
+errs = [d for d in diag_doc.get('diagnostics', []) if d.get('severity') == 'error']
+with open(diag, 'w') as f:
+    f.write(raw[start:end])
+if doc.get('internalError') is not None:
+    sys.stderr.write(doc['internalError'] + '\n')
+    sys.exit(2)
+if errs or doc.get('modules') is None:
+    sys.exit(1)
+for m in doc['modules']:
+    path = os.path.join(out, m['modulePath'].replace('.', '/') + '.js')
+    with open(path, 'w') as f:
+        f.write(m['js'])
+    with open(path[:-3] + '.deal.map.json', 'w') as f:
+        f.write(m.get('mapJson') or '')
+EOF
+  code=$?
+  if [ "$code" = 2 ]; then exit 1; fi
+  exit "$code"
+fi
+
 "$HDC" "${SER[@]}" shell hilog -r >/dev/null 2>&1 || true
 "$HDC" "${SER[@]}" shell aa start -b "$BUNDLE" -a EntryAbility \
   --ps cmd compile-js --ps code64 "$code64" \
   --ps source "$file" --ps root "$out" >/dev/null 2>&1
 sleep 6
-result="$("$HDC" "${SER[@]}" shell hilog -x 2>/dev/null \
-  | grep 'DEAL|' | sed 's/^.*DEAL|//' | paste -sd '\n' -)"
+result="$(capture_deal_text)"
 if [ -z "$result" ]; then
   sleep 3
-  result="$("$HDC" "${SER[@]}" shell hilog -x 2>/dev/null \
-    | grep 'DEAL|' | sed 's/^.*DEAL|//' | paste -sd '\n' -)"
+  result="$(capture_deal_text)"
 fi
 if [ -z "$result" ]; then
   echo "compile failed: no harness output captured" >&2

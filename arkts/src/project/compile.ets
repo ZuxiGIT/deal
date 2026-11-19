@@ -6,11 +6,13 @@ import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import { checkProgram, checkProgramIdentified } from '../checker/checker-driver';
 import { ModuleClassification } from '../checker/name-resolver';
+import { StdlibStubResolver } from '../checker/checker-driver';
+import { ModuleRegistry, ProjectModuleInput, CheckFailed } from './registry';
 import {
-  ProgramNode, ImportDeclaration, ExportDeclaration, FunctionDeclaration,
+  ProgramNode, ImportDeclaration, ExportDeclaration, FunctionDeclaration, Span,
   ClassDeclaration, StatementNode, TypeNode
 } from '../ast/nodes';
-import { ModuleId } from '../semantic/ir/ids';
+import { ModuleId, OpId } from '../semantic/ir/ids';
 import {
   ExternalModuleKind, ResolvedImport, ExportInterface, SemanticProfile
 } from '../semantic/ir/module-tail';
@@ -21,6 +23,7 @@ import {
 import { CheckedModuleInput, CheckedModuleKind } from '../semantic/checked-input';
 import { SemanticIdAllocator } from '../semantic/ir/id-allocator';
 import { lowerModule } from '../semantic/lowerer';
+import { ModuleLowerer } from '../semantic/module-lowerer';
 import { LoweredModuleUnit, ClassFactoryRegistry } from '../semantic/ir/lowered-module-unit';
 import { StructuredBodyTable } from '../semantic/ir/module-tail';
 import {
@@ -79,6 +82,9 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
         resolved = new ModuleId('std.' + raw.substring('std/'.length));
       } else {
         let spec = raw;
+        if (spec.startsWith('./')) {
+          spec = spec.substring(2);
+        }
         if (spec.endsWith('.deal')) {
           spec = spec.substring(0, spec.length - '.deal'.length);
         }
@@ -174,4 +180,201 @@ export function compileProjectSource(sourceText: string, sourceFile: string,
     outputRoot.length > 0 && !outputRoot.endsWith('/') ? outputRoot + '/main.js' : 'main.js');
   const sourceMapJson = mapGenerator.toJson(displayName, generatedDisplay);
   return new CompileProjectResult(emission, [], 0, '', sourceMapJson);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-module lowering: one allocator, one callee-entry index, one
+// declared-parameter index across the checked project closure.
+// ---------------------------------------------------------------------------
+
+class ProjectLowering {
+  readonly units: Map<ModuleId, LoweredModuleUnit> | null;
+  readonly tables: Map<ModuleId, StructuredBodyTable>;
+  readonly registries: Map<ModuleId, ClassFactoryRegistry>;
+  readonly message: string;
+
+  constructor(units: Map<ModuleId, LoweredModuleUnit> | null,
+              tables: Map<ModuleId, StructuredBodyTable>,
+              registries: Map<ModuleId, ClassFactoryRegistry>, message: string) {
+    this.units = units;
+    this.tables = tables;
+    this.registries = registries;
+    this.message = message;
+  }
+}
+
+function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
+                             profile: SemanticProfile, interfaceHash: string,
+                             capabilityRegistryHash: string,
+                             allocator: SemanticIdAllocator): ProjectLowering {
+  const tables = new Map<ModuleId, StructuredBodyTable>();
+  const registries = new Map<ModuleId, ClassFactoryRegistry>();
+  const units = new Map<ModuleId, LoweredModuleUnit>();
+  const calleeEntries = new Map<string, Map<string, OpId>>();
+  const paramIndex = new Map<string, Map<string, (Span | null)[]>>();
+  for (let i = 0; i < ordered.length; i++) {
+    paramIndex.set(ordered[i], registry.declaredParameterIndex(ordered[i]));
+  }
+  try {
+    for (let i = 0; i < ordered.length; i++) {
+      const path = ordered[i];
+      const moduleId = new ModuleId(path);
+      const checks = registry.checkedResultOf(path);
+      const program = registry.programOf(path);
+      const facts = collectModuleFacts(program, registry.sourceFileOf(path), moduleId);
+      const lowerer = new ModuleLowerer(moduleId, registry.sourceFileOf(path),
+        checks as never, allocator, true, true, true, false, false, false,
+        program.span, true, true);
+      lowerer.setModuleImports(facts.imports);
+      lowerer.setModuleExports(facts.exports);
+      lowerer.setCalleeExternalEntries(calleeEntries);
+      lowerer.setDeclaredParameterAnnotations(paramIndex);
+      lowerer.lowerModuleBody(program.statements);
+      calleeEntries.set(path, lowerer.recordedEntriesOf());
+      const imports: ModuleId[] = [];
+      for (let j = 0; j < facts.imports.length; j++) {
+        imports.push(facts.imports[j].resolvedModuleId);
+      }
+      const unit = lowerer.buildUnit(imports, profile, interfaceHash,
+        capabilityRegistryHash);
+      units.set(moduleId, unit);
+      tables.set(moduleId, lowerer.bodyTableOf());
+      registries.set(moduleId, unit.classFactories);
+    }
+  } catch (error) {
+    return new ProjectLowering(null, tables, registries,
+      'lowering failed: ' + (error instanceof Error ? error.message : String(error)));
+  }
+  return new ProjectLowering(units, tables, registries, '');
+}
+
+export function compileProjectJson(projectJson: string): string {
+  let descriptor: ProjectDescriptor;
+  try {
+    descriptor = JSON.parse(projectJson) as ProjectDescriptor;
+  } catch (error) {
+    return '{"profile":null,"diagnostics":' + DiagnosticStructuredOutput.toJson([])
+      + ',"modules":null,"internalError":'
+      + JSON.stringify('bad project descriptor: '
+        + (error instanceof Error ? error.message : String(error))) + '}';
+  }
+  try {
+    return compileDescriptor(descriptor);
+  } catch (error) {
+    return '{"profile":null,"diagnostics":' + DiagnosticStructuredOutput.toJson([])
+      + ',"modules":null,"internalError":'
+      + JSON.stringify('compile failed: '
+        + (error instanceof Error ? error.message : String(error))) + '}';
+  }
+}
+
+class ProjectDescriptor {
+  readonly moduleRootText: string;
+  readonly outputRoot: string;
+  readonly modules: Record<string, string>;
+  readonly sourceFiles: Record<string, string>;
+
+  constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
+              sourceFiles: Record<string, string>) {
+    this.moduleRootText = moduleRootText;
+    this.outputRoot = outputRoot;
+    this.modules = modules;
+    this.sourceFiles = sourceFiles;
+  }
+}
+
+function compileDescriptor(descriptor: ProjectDescriptor): string {
+  const profile = SemanticProfile.DEAL_V1_5_BINARY64;
+  const interfaceHash = '0000000000000000000000000000000000000000000000000000000000000000';
+  const capabilityRegistryHash = '0000000000000000000000000000000000000000000000000000000000000000';
+  const inputs: ProjectModuleInput[] = [];
+  const paths: string[] = [];
+  const moduleKeys = Object.keys(descriptor.modules);
+  for (let i = 0; i < moduleKeys.length; i++) {
+    paths.push(moduleKeys[i]);
+    const file = descriptor.sourceFiles === undefined
+      ? '' : (descriptor.sourceFiles[moduleKeys[i]] === undefined
+        ? '' : descriptor.sourceFiles[moduleKeys[i]]);
+    inputs.push(new ProjectModuleInput(moduleKeys[i], descriptor.modules[moduleKeys[i]], file));
+  }
+  const registry = new ModuleRegistry(inputs, descriptor.moduleRootText,
+    new StdlibStubResolver());
+  const ordered: string[] = [];
+  const diagnostics: CompilerDiagnostic[] = [];
+  try {
+    for (let i = 0; i < paths.length; i++) {
+      const checked = registry.checkModule(paths[i]);
+      for (let j = 0; j < checked.diagnostics.length; j++) {
+        diagnostics.push(checked.diagnostics[j]);
+      }
+    }
+    ordered.push(...registry.checkedOrder());
+  } catch (error) {
+    if (error instanceof CheckFailed) {
+      const failed = error as CheckFailed;
+      const doc = DiagnosticStructuredOutput.toJson(failed.diagnostics);
+      return '{"profile":"DEAL_V1_5","diagnostics":' + doc + ',"modules":null,'
+        + '"internalError":null}';
+    }
+    throw new Error(error instanceof Error ? error.message : String(error));
+  }
+  if (diagnostics.length > 0) {
+    const doc = DiagnosticStructuredOutput.toJson(diagnostics);
+    return '{"profile":"DEAL_V1_5","diagnostics":' + doc + ',"modules":null,'
+      + '"internalError":null}';
+  }
+  const emptyDoc = DiagnosticStructuredOutput.toJson([]);
+  const allocator = SemanticIdAllocator.over(ordered.map((p: string) => new ModuleId(p)));
+  const units = new Map<ModuleId, LoweredModuleUnit>();
+  const tables = new Map<ModuleId, StructuredBodyTable>();
+  const registries = new Map<ModuleId, ClassFactoryRegistry>();
+  const sourceFiles = new Map<ModuleId, JsSourceFile>();
+  const lowered = lowerProjectModules(registry, ordered, profile, interfaceHash,
+    capabilityRegistryHash, allocator);
+  if (lowered.units === null) {
+    return '{"profile":"DEAL_V1_5","diagnostics":'
+      + DiagnosticStructuredOutput.toJson([]) + ',"modules":null,"internalError":'
+      + JSON.stringify(lowered.message) + '}';
+  }
+  lowered.units.forEach((unit: LoweredModuleUnit, moduleId: ModuleId) => {
+    units.set(moduleId, unit);
+    const path = moduleId.path;
+    tables.set(moduleId, lowered.tables.get(moduleId) as StructuredBodyTable);
+    registries.set(moduleId, lowered.registries.get(moduleId) as ClassFactoryRegistry);
+    const sourceId = registry.sourceFileOf(path);
+    const root = descriptor.outputRoot.length > 0 ? descriptor.outputRoot : 'out';
+    sourceFiles.set(moduleId, new JsSourceFile(sourceId,
+      SourceMapPaths.sourceDisplay(sourceId, root)));
+  });
+  const emission = emitProductionProject(new JsEmissionInput(units, tables, registries,
+    sourceFiles, new ModuleId(ordered[ordered.length - 1]), true));
+  let modulesJson = '[';
+  for (let i = 0; i < emission.modules.length; i++) {
+    const artifact = emission.modules[i];
+    const moduleSourceFile = sourceFiles.get(artifact.moduleId);
+    const displayName = moduleSourceFile === undefined
+      ? artifact.moduleId.path : SourceMapPaths.sourceDisplay(moduleSourceFile.sourceId,
+        descriptor.outputRoot.length > 0 ? descriptor.outputRoot : 'out');
+    const mapGenerator = new SourceMapGenerator();
+    for (let j = 0; j < artifact.mappings.length; j++) {
+      const m = artifact.mappings[j];
+      mapGenerator.emitStatement(m.generatedLine, m.generatedColumn, m.sourceLine,
+        m.sourceColumn);
+    }
+    const root = descriptor.outputRoot.length > 0 ? descriptor.outputRoot : 'out';
+    const generatedPath = root.endsWith('/')
+      ? root + artifact.artifactRelativePath : root + '/' + artifact.artifactRelativePath;
+    const mapJson = mapGenerator.toJson(displayName,
+      SourceMapPaths.generatedDisplay(root, generatedPath));
+    if (i > 0) {
+      modulesJson += ',';
+    }
+    modulesJson += '{"modulePath":' + JSON.stringify(artifact.moduleId.path)
+      + ',"sourcePath":' + JSON.stringify(artifact.artifactRelativePath)
+      + ',"js":' + JSON.stringify(artifact.source)
+      + ',"mapJson":' + JSON.stringify(mapJson) + '}';
+  }
+  modulesJson += ']';
+  return '{"profile":"DEAL_V1_5","diagnostics":' + emptyDoc + ','
+    + '"modules":' + modulesJson + ',"internalError":null}';
 }

@@ -7,7 +7,7 @@
 
 import { CompileOptions, emptyCompileOptions } from './options';
 import { compile, lexDump, parseDump, checkDump, checkSourceJson } from './compiler';
-import { compileProjectSource } from './project/compile';
+import { compileProjectSource, compileProjectJson } from './project/compile';
 
 export function parseArgs(argv: string[]): CompileOptions {
   const options = emptyCompileOptions();
@@ -92,6 +92,12 @@ export function runCommand(argv: string[]): string {
     }
     return result.emission.modules[0].source
       + '\n==MAP==\n' + result.sourceMapJson;
+  }
+  if (argv[0] === 'compile-project') {
+    if (argv.length < 3) {
+      throw new Error('usage: compile-project <name> <projectJson>');
+    }
+    return compileProjectJson(argv[2]);
   }
   throw new Error('deal: unsupported command ' + argv[0]);
 }

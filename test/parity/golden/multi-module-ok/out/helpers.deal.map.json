@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "source": "multi-module-ok/src/helpers.deal",
+  "generated": "multi-module-ok/out/helpers.js",
+  "mappings": [
+    { "generatedLine": 10, "generatedColumn": 1, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 14, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 8 },
+    { "generatedLine": 16, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 8 },
+    { "generatedLine": 19, "generatedColumn": 5, "sourceLine": 2, "sourceColumn": 24 },
+    { "generatedLine": 20, "generatedColumn": 5, "sourceLine": 3, "sourceColumn": 10 },
+    { "generatedLine": 22, "generatedColumn": 5, "sourceLine": 3, "sourceColumn": 18 },
+    { "generatedLine": 24, "generatedColumn": 5, "sourceLine": 3, "sourceColumn": 10 },
+    { "generatedLine": 26, "generatedColumn": 5, "sourceLine": 3, "sourceColumn": 3 },
+    { "generatedLine": 30, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 8 },
+    { "generatedLine": 32, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 }
+  ]
+}

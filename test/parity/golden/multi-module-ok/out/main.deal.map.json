@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source": "multi-module-ok/src/main.deal",
+  "generated": "multi-module-ok/out/main.js",
+  "mappings": [
+    { "generatedLine": 10, "generatedColumn": 1, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 14, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 16, "generatedColumn": 3, "sourceLine": 4, "sourceColumn": 8 },
+    { "generatedLine": 18, "generatedColumn": 3, "sourceLine": 8, "sourceColumn": 8 },
+    { "generatedLine": 20, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 23, "generatedColumn": 3, "sourceLine": 4, "sourceColumn": 8 },
+    { "generatedLine": 26, "generatedColumn": 5, "sourceLine": 5, "sourceColumn": 10 },
+    { "generatedLine": 28, "generatedColumn": 5, "sourceLine": 5, "sourceColumn": 25 },
+    { "generatedLine": 30, "generatedColumn": 5, "sourceLine": 5, "sourceColumn": 10 },
+    { "generatedLine": 33, "generatedColumn": 5, "sourceLine": 5, "sourceColumn": 3 },
+    { "generatedLine": 37, "generatedColumn": 3, "sourceLine": 4, "sourceColumn": 8 },
+    { "generatedLine": 39, "generatedColumn": 3, "sourceLine": 8, "sourceColumn": 8 },
+    { "generatedLine": 42, "generatedColumn": 5, "sourceLine": 9, "sourceColumn": 10 },
+    { "generatedLine": 44, "generatedColumn": 5, "sourceLine": 9, "sourceColumn": 3 },
+    { "generatedLine": 48, "generatedColumn": 3, "sourceLine": 8, "sourceColumn": 8 },
+    { "generatedLine": 50, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 53, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 },
+    { "generatedLine": 56, "generatedColumn": 3, "sourceLine": 2, "sourceColumn": 1 }
+  ]
+}

@@ -73,7 +73,15 @@ export default class EntryAbility extends UIAbility {
     }
     const lines = text.split('\n');
     for (let i = 0; i < lines.length; i++) {
-      console.log('DEAL|' + lines[i]);
+      const line = lines[i];
+      if (line.length <= 1500) {
+        console.log('DEAL|' + line);
+        continue;
+      }
+      console.log('DEAL|' + line.substring(0, 1500));
+      for (let off = 1500; off < line.length; off += 1500) {
+        console.log('DEAL+|' + line.substring(off, Math.min(off + 1500, line.length)));
+      }
     }
 
     this.context.terminateSelf();

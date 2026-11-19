@@ -9,7 +9,7 @@ import {
   BindingGeneration, BindingCellKind
 } from './ir/selectors';
 import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout,
-  ExternalFunctionBinding, ExternalExecutionOwner } from './ir/execution-binding';
+  ExternalFunctionBinding, ExternalExecutionOwner, HostFunctionBinding } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -62,7 +62,7 @@ import {
   TypeUndefined, TypeNull, TypeUnknown, TypeVoid, TypeFunc, TypeClass, Types
 } from '../types/types';
 import {
-  DescFunc, DescUndefined, DescVoid, DescNull, RuntimeDescriptor
+  DescFunc, DescUndefined, DescVoid, DescNull, DescClass, RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
@@ -74,7 +74,7 @@ import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
 import { SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol, ClassSymbol } from '../checker/symbols';
 import { NameResolver } from '../checker/name-resolver';
-import { StdlibCallRecognition, StdlibCatalogEntry } from './stdlib-function-catalog';
+import { StdlibCallRecognition, StdlibCatalogEntry, StdlibFunctionCatalog } from './stdlib-function-catalog';
 import { ExternalModuleKind, ResolvedImport } from './ir/module-tail';
 import { LoweringContextHash } from './ir/lowering-context-hash';
 
@@ -371,6 +371,29 @@ export class BindingSite {
   }
 }
 
+export class ImportMaterialization {
+  readonly binding: FunctionExecutionBinding | null;
+  readonly descriptor: RuntimeDescriptor;
+  readonly value: ValueId;
+
+  constructor(binding: FunctionExecutionBinding | null, descriptor: RuntimeDescriptor,
+              value: ValueId) {
+    this.binding = binding;
+    this.descriptor = descriptor;
+    this.value = value;
+  }
+}
+
+export class DeclaredParameterOrigin {
+  readonly sourceId: string;
+  readonly span: Span;
+
+  constructor(sourceId: string, span: Span) {
+    this.sourceId = sourceId;
+    this.span = span;
+  }
+}
+
 export class FrameResolution {
   readonly entry: FrameEntry;
   readonly frameIndex: number;
@@ -538,6 +561,10 @@ export class ModuleLowerer {
     new Set<ClassDeclaration>();
   private readonly moduleFunctionIdentities: Map<string, ValueId> =
     new Map<string, ValueId>();
+  private calleeExternalEntries: Map<string, Map<string, OpId>> =
+    new Map<string, Map<string, OpId>>();
+  private declaredParameterAnnotations: Map<string, Map<string, (Span | null)[]>> =
+    new Map<string, Map<string, (Span | null)[]>>();
   private readonly exportedClassIds: Set<ClassId> = new Set<ClassId>();
   private readonly jsonableClassTexts: Set<string> = new Set<string>();
   private readonly contextsByBindingId: Map<BindingId, FunctionContext> =
@@ -1838,6 +1865,10 @@ export class ModuleLowerer {
   }
 
   private lowerMemberAccess(access: MemberAccessExpr, slot: ValueId | null): ValueId {
+    if (access.obj instanceof IdentifierExpr
+        && this.isModuleSymbol((access.obj as IdentifierExpr).name)) {
+      return this.materializeImportRead(access, access.obj as IdentifierExpr, slot).value;
+    }
     const objectType = this.checkedType(access.obj);
     if (objectType instanceof TypeArray && access.field === 'length') {
       return this.lowerArrayLength(access, slot);
@@ -1850,6 +1881,210 @@ export class ModuleLowerer {
       return this.lowerFieldRead(access, objectType as TypeClass, slot);
     }
     throw new Error('module member access not ported yet (E10 arm)');
+  }
+
+  private isModuleSymbol(name: string): boolean {
+    const scope = this.currentCheckerScope();
+    return scope !== null && scope.resolve(name) instanceof ModuleSymbol;
+  }
+
+  private materializeImportRead(access: MemberAccessExpr, alias: IdentifierExpr,
+                                slot: ValueId | null): ImportMaterialization {
+    const scope = this.currentCheckerScope();
+    const aliasSymbol = scope === null ? null : scope.resolve(alias.name);
+    if (!(aliasSymbol instanceof ModuleSymbol)) {
+      throw new Error("member read '" + alias.name + '.' + access.field
+        + "' has a non-module base '" + alias.name + "'");
+    }
+    const moduleSymbol = aliasSymbol as ModuleSymbol;
+    const importFact = this.importByAlias(alias.name);
+    if (importFact === null) {
+      throw new Error("import alias '" + alias.name + "' of '" + alias.name + '.'
+        + access.field + "' without a resolved import fact (a producer defect)");
+    }
+    if (!moduleSymbol.exports.has(access.field)) {
+      throw new Error("module member '" + alias.name + '.' + access.field
+        + "' is not a declared export of module '" + importFact.resolvedModuleId.path
+        + "'");
+    }
+    const checked = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(access));
+    if (checked instanceof DescClass) {
+      throw new Error("module member '" + alias.name + '.' + access.field
+        + "' of module '" + importFact.resolvedModuleId.path
+        + "' is a class-descriptor read (outside the closed runtime value domain)");
+    }
+    const kind = ModuleLowerer.moduleImportKindOf(importFact);
+    if (kind === ModuleImportKind.STDLIB) {
+      const row = StdlibFunctionCatalog.lookup(importFact.resolvedModuleId.path,
+        access.field);
+      if (row === null) {
+        throw new Error("stdlib member '" + alias.name + '.' + access.field
+          + "' of module '" + importFact.resolvedModuleId.path
+          + "' is outside the closed stdlib catalog");
+      }
+    }
+    const exportValue = slot !== null
+      ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const exportAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const exportOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const exportOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(access.span),
+      SourceOriginKind.USER, exportAnchor, this.currentParent());
+    const descriptor = checked instanceof DescFunc ? checked : checked;
+    const exportPayload = new ExportReadPayload(importFact.resolvedModuleId, access.field,
+      descriptor, exportValue);
+    this.emit(this.buildOpWith(exportOpId, SemanticOpKind.EXPORT_READ, exportPayload,
+      exportValue, descriptor, [], [], FailurePolicyId.NO_DEAL_FAILURE, exportOrigin));
+    if (!(descriptor instanceof DescFunc)) {
+      return new ImportMaterialization(null, descriptor, exportValue);
+    }
+    const functionDescriptor = descriptor as DescFunc;
+    if (kind === ModuleImportKind.STDLIB) {
+      this.registry.registerHostOrExternalImport(
+        new FunctionAllocationIdentity(exportValue.id), exportPayload,
+        importFact.resolvedModuleId, access.field, functionDescriptor, null);
+    } else if (kind === ModuleImportKind.HOST) {
+      const importCell = this.importAliasCells.get(alias.name);
+      if (importCell === undefined) {
+        throw new Error("import alias '" + alias.name + "' of '" + alias.name + '.'
+          + access.field + ' without a hoisted alias cell (a producer defect)');
+      }
+      this.registry.registerHostOrExternalImport(
+        new FunctionAllocationIdentity(exportValue.id), exportPayload,
+        importFact.resolvedModuleId, access.field, functionDescriptor, importCell);
+    } else {
+      this.registry.registerExternalImport(
+        new FunctionAllocationIdentity(exportValue.id), importFact.resolvedModuleId,
+        access.field, functionDescriptor);
+    }
+    const binding = this.registry.bindingOf(new FunctionAllocationIdentity(exportValue.id));
+    if (binding === null) {
+      throw new Error("the import materialization of '" + alias.name + '.' + access.field
+        + "' registered no binding (producer defect)");
+    }
+    return new ImportMaterialization(binding, descriptor, exportValue);
+  }
+
+  private lowerUserCallImport(call: CallExpr, slot: ValueId | null,
+                              access: MemberAccessExpr, alias: IdentifierExpr): ValueId {
+    const materialization = this.materializeImportRead(access, alias, null);
+    if (!(materialization.descriptor instanceof DescFunc)
+        || materialization.binding === null) {
+      throw new Error("import call callee '" + alias.name + '.' + access.field
+        + "' is not a function-typed export");
+    }
+    return this.lowerImportCall(call, slot, materialization.binding,
+      materialization.descriptor as DescFunc);
+  }
+
+  private lowerImportCall(call: CallExpr, slot: ValueId | null,
+                          binding: FunctionExecutionBinding,
+                          descriptor: DescFunc): ValueId {
+    if (descriptor.isAsync) {
+      throw new Error('async import call outside await (the await arm owns async starts)');
+    }
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
+        this.checkedType(call.args[i])));
+    }
+    if (args.length !== descriptor.paramTypes.length) {
+      throw new Error('import call with ' + args.length + ' arguments for '
+        + descriptor.paramTypes.length + ' parameters (the checker admits exact arity only)');
+    }
+    const resultType = descriptor.returnType;
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const callOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    let host = binding instanceof HostFunctionBinding;
+    if (binding instanceof ExternalFunctionBinding) {
+      const external = binding as ExternalFunctionBinding;
+      for (let i = 0; i < args.length; i++) {
+        const declared = this.declaredParameterSpan(external.moduleId, external.exportName,
+          args.length, i);
+        const boundary = this.buildChildBoundaryFrom(
+          BoundaryKind.EXTERNAL_PARAMETER, descriptor.paramTypes[i], args[i],
+          declared === null ? call.span : declared.span,
+          declared === null ? this.sourceId : declared.sourceId, callOpId);
+        parameterBoundaryOps.push(boundary);
+        parameterBoundaryIds.push(boundary.opId);
+      }
+    } else if (host) {
+      for (let i = 0; i < args.length; i++) {
+        const boundary = this.buildChildBoundary(BoundaryKind.EXTERNAL_PARAMETER,
+          descriptor.paramTypes[i], args[i], call.span, callOpId);
+        parameterBoundaryOps.push(boundary);
+        parameterBoundaryIds.push(boundary.opId);
+      }
+    } else {
+      throw new Error('import call binding shape (producer defect)');
+    }
+    let returnBoundaryOpId: OpId | null = null;
+    let externalEntryRef: OpId | null = null;
+    if (binding instanceof ExternalFunctionBinding) {
+      const external = binding as ExternalFunctionBinding;
+      if (external.executionOwner === ExternalExecutionOwner.SHARED_BODY) {
+        externalEntryRef = this.externalEntryRefOf(external);
+      }
+    }
+    const mode = host ? CallMode.HOST : CallMode.EXTERNAL;
+    this.emit(this.buildOpWith(callOpId, SemanticOpKind.CALL,
+      new CallPayload(mode, new CallCalleeStatic(binding), descriptor, parameterBoundaryIds,
+        returnBoundaryOpId, null, null, externalEntryRef),
+      result, resultType, args, argTypes, FailurePolicyId.NO_DEAL_FAILURE, origin));
+    for (let i = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    this.registerDynamicMaterialization(result, callOpId, resultType);
+    return result;
+  }
+
+  private externalEntryRefOf(external: ExternalFunctionBinding): OpId {
+    const moduleEntries = this.calleeExternalEntries.get(external.moduleId.path);
+    if (moduleEntries === undefined) {
+      throw new Error('the imported callee ' + external.moduleId.path + '.'
+        + external.exportName + ' has no recorded external entries of its module');
+    }
+    const entry = moduleEntries.get(external.exportName);
+    if (entry === undefined) {
+      throw new Error('the imported callee ' + external.moduleId.path + '.'
+        + external.exportName + ' has no recorded EXTERNAL_ENTRY');
+    }
+    return entry;
+  }
+
+  private declaredParameterSpan(calleeModule: ModuleId, functionName: string, arity: number,
+                                parameterIndex: number): DeclaredParameterOrigin | null {
+    const moduleIndex = this.declaredParameterAnnotations.get(calleeModule.path);
+    if (moduleIndex === undefined) {
+      return null;
+    }
+    const spans = moduleIndex.get(functionName);
+    if (spans === undefined) {
+      throw new Error("the declared callee '" + functionName + "' of module '"
+        + calleeModule.path + "' has no recorded parameter annotation");
+    }
+    if (spans.length !== arity || parameterIndex >= spans.length) {
+      throw new Error("the declared callee '" + functionName + "' of module '"
+        + calleeModule.path + "' arity mismatch");
+    }
+    const span = spans[parameterIndex];
+    if (span === null) {
+      throw new Error("the declared parameter " + (parameterIndex + 1) + " of '"
+        + functionName + "' of module '" + calleeModule.path
+        + "' has no recorded type annotation");
+    }
+    const sourceFile = this.sourceFileOfModule(calleeModule);
+    return new DeclaredParameterOrigin(sourceFile, span);
+  }
+
+  private sourceFileOfModule(calleeModule: ModuleId): string {
+    return 'src/' + calleeModule.path.replace(/\./g, '/') + '.deal';
   }
 
   private ensureReturnBoundary(context: FunctionContext, value: ValueId, span: Span,
@@ -1900,6 +2135,21 @@ export class ModuleLowerer {
       null, null, [], [], policy, origin);
   }
 
+  private buildChildBoundaryFrom(kind: BoundaryKind, descriptor: RuntimeDescriptor,
+                                 input: ValueId, span: Span, sourceId: string,
+                                 parent: OpId): SemanticOp {
+    const policy = ModuleLowerer.descriptorKindPolicy(descriptor);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(sourceId, new SourceSpan(span.file, span.startLine,
+      span.startColumn, span.endLine, span.endColumn, span.startScalarOffset,
+      span.endScalarOffset), SourceOriginKind.SYNTHETIC, anchor, parent);
+    return this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(kind, descriptor, input,
+        new RuntimeValidation('runtime-validation')),
+      null, null, [], [], policy, origin);
+  }
+
   private emitChildBoundary(kind: BoundaryKind, descriptor: RuntimeDescriptor,
                             input: ValueId, span: Span, parent: OpId): void {
     this.emit(this.buildChildBoundary(kind, descriptor, input, span, parent));
@@ -1917,6 +2167,14 @@ export class ModuleLowerer {
     }
     if (call.callee instanceof IdentifierExpr) {
       return this.lowerUserCall(call, slot, call.callee as IdentifierExpr);
+    }
+    if (call.callee instanceof MemberAccessExpr) {
+      const access = call.callee as MemberAccessExpr;
+      if (access.obj instanceof IdentifierExpr
+          && this.isModuleSymbol((access.obj as IdentifierExpr).name)) {
+        return this.lowerUserCallImport(call, slot, access,
+          access.obj as IdentifierExpr);
+      }
     }
     throw new Error('call callee shape ' + call.callee.constructor.name
       + ' (the carrier slice lowers direct calls of declared function bindings; '
@@ -3663,6 +3921,35 @@ export class ModuleLowerer {
     this.finalizeCellKinds();
   }
 
+  hoistOnly(statements: StatementNode[]): void {
+    this.hoistModuleLevelAllocs(statements);
+  }
+
+  lowerBodies(statements: StatementNode[]): void {
+    this.lowerFullStatements(statements, true);
+    this.emitE7Terminals();
+    this.finalizeCellKinds();
+  }
+
+  setCalleeExternalEntries(entries: Map<string, Map<string, OpId>>): void {
+    this.calleeExternalEntries = entries;
+  }
+
+  setDeclaredParameterAnnotations(index: Map<string, Map<string, (Span | null)[]>>): void {
+    this.declaredParameterAnnotations = index;
+  }
+
+  recordedEntriesOf(): Map<string, OpId> {
+    const recorded = new Map<string, OpId>();
+    this.moduleFunctionContexts.forEach((context: FunctionContext, name: string) => {
+      if (this.isExported(name) && context.shapeOpId !== null
+          && context.shape === InvocationShape.EXTERNAL_ENTRY_SHAPE) {
+        recorded.set(name, context.shapeOpId as OpId);
+      }
+    });
+    return recorded;
+  }
+
   private emitExportPublish(name: string, context: FunctionContext): void {
     const functionValue = this.moduleFunctionIdentities.get(name);
     if (functionValue === undefined) {
@@ -3729,6 +4016,15 @@ export class ModuleLowerer {
       this.emitExternalEntry(name, context);
     });
     this.emitEntryInvokeDelegation();
+  }
+
+  private lastBuiltUnit: LoweredModuleUnit | null = null;
+
+  get lastUnit(): LoweredModuleUnit {
+    if (this.lastBuiltUnit === null) {
+      throw new Error('buildUnit was not called');
+    }
+    return this.lastBuiltUnit;
   }
 
   buildUnit(imports: ModuleId[], profile: SemanticProfile, interfaceHash: string,
@@ -3806,13 +4102,15 @@ export class ModuleLowerer {
     this.jsonableClassTexts.forEach((text: string) => {
       jsonableTexts.push(text);
     });
-    return new LoweredModuleUnit(
+    const unit = new LoweredModuleUnit(
       LoweredModuleUnit.FORMAT_VERSION, profile, this.module, interfaceHash,
       LoweringContextHash.of(profile, capabilityRegistryHash), claims, coverage,
       classLayoutsMap, functionsMap,
       new ModuleInitPlan(imports, this.moduleInitBlock),
       ExportPlan.empty(), registryBindings, this.ops.slice(), bodyTable,
       factoryRegistry, bindingFacts, exportedTexts, jsonableTexts);
+    this.lastBuiltUnit = unit;
+    return unit;
   }
 
   opsList(): SemanticOp[] {

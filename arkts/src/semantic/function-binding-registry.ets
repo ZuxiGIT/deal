@@ -9,7 +9,8 @@ import {
 import { DescFunc, RuntimeDescriptor } from './ir/runtime-descriptor';
 import {
   FunctionExecutionBinding, LoweredBodyBinding, AdapterBinding,
-  DynamicFunctionValueBinding, HostFunctionBinding, AdaptSourceRef
+  DynamicFunctionValueBinding, HostFunctionBinding, AdaptSourceRef,
+  ExternalFunctionBinding, ExternalExecutionOwner
 } from './ir/execution-binding';
 import { FunctionAllocationIdentity } from './ir/id-allocator';
 import { KindPayload } from './ir/kind-payload';
@@ -92,6 +93,30 @@ export class FunctionBindingRegistry {
     }
     this.register(identity,
       new HostFunctionBinding(hostModuleId, exportName, descriptor, importCell));
+  }
+
+  registerExternalImport(identity: FunctionAllocationIdentity, moduleId: ModuleId,
+                         exportName: string, descriptor: DescFunc): void {
+    if (identity === null) {
+      throw new Error('identity must not be null');
+    }
+    if (moduleId === null) {
+      throw new Error('moduleId must not be null');
+    }
+    if (exportName === null) {
+      throw new Error('exportName must not be null');
+    }
+    if (descriptor === null) {
+      throw new Error('descriptor must not be null');
+    }
+    this.register(identity,
+      new ExternalFunctionBinding(moduleId, exportName, descriptor,
+        ExternalExecutionOwner.SHARED_BODY));
+  }
+
+  bindingOf(identity: FunctionAllocationIdentity): FunctionExecutionBinding | null {
+    const binding = this.registrations.get(identity.id);
+    return binding === undefined ? null : binding;
   }
 
   private register(identity: FunctionAllocationIdentity,
