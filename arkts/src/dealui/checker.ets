@@ -91,7 +91,7 @@ export class UiChecker {
     const scope = new Map<string, TypeRef>();
     scope.set(rootRef.parameters[0].name, new TypeRef(stateType, false, false));
     const nodes = this.lower(rootRef.nodes, rootRef.name, scope, views, components,
-      packClasses, tokens, deal, aliases, reachableActions, new Set<string>());
+      packClasses, tokens, deal, aliases, reachableActions, new Set<string>(), effects);
     this.validateParentContracts(nodes, null, components);
     reachableActions.forEach((action: string) => {
       if (!updates.has(action)) {
@@ -401,7 +401,8 @@ export class UiChecker {
                 views: Map<string, View>, components: Map<string, Component>,
                 packClasses: Map<string, PackClass>, tokens: Map<string, Token>,
                 deal: DealModule, aliases: Map<string, string>,
-                actions: Set<string>, viewStack: Set<string>): RenderNode[] {
+                actions: Set<string>, viewStack: Set<string>,
+                effects: Map<string, Handler>): RenderNode[] {
     const result: RenderNode[] = [];
     let index = 0;
     for (let i = 0; i < source.length; i++) {
@@ -435,7 +436,7 @@ export class UiChecker {
           }
           result.push(new RenderScope(bindings, this.lower(view.nodes,
             nodeIdentity + '/' + view.name, nested, views, components, packClasses,
-            tokens, deal, aliases, actions, viewStack)));
+            tokens, deal, aliases, actions, viewStack, effects)));
           viewStack.delete(view.name);
           continue;
         }
@@ -530,6 +531,16 @@ export class UiChecker {
           this.checkAssignable(this.typeOf(argument, scope, deal, packClasses, tokens,
             aliases, actions, event === undefined ? null : event), (field as UiField).type,
             argument.span);
+          if (event !== undefined && argument instanceof Action) {
+            const boundAction = argument as Action;
+            const actionName = UiChecker.simple(boundAction.name);
+            if ((event.prop === 'onChange' || event.prop === 'onSelect')
+                && effects.has(actionName)) {
+              this.error('UI2053', 'Effect-carrying action \'' + actionName
+                + '\' must be bound to an explicit button event (onClick/onRetry), '
+                + 'not an input \'' + event.prop + '\'', boundAction.span);
+            }
+          }
           if (event !== undefined && event.payload !== null
               && this.hasHostCapability(componentRef)
               && argument instanceof Action
@@ -550,7 +561,7 @@ export class UiChecker {
           }
         });
         const loweredChildren = this.lower(call.children, nodeIdentity, scope, views,
-          components, packClasses, tokens, deal, aliases, actions, viewStack);
+          components, packClasses, tokens, deal, aliases, actions, viewStack, effects);
         let childPolicy: ChildrenContract | null = null;
         for (let j = 0; j < componentRef.contracts.length; j++) {
           if (componentRef.contracts[j] instanceof ChildrenContract) {
@@ -569,9 +580,9 @@ export class UiChecker {
           aliases, actions, null), 'boolean', when.condition.span);
         result.push(new RenderWhen(when.condition,
           this.lower(when.thenNodes, nodeIdentity + '/then', scope, views, components,
-            packClasses, tokens, deal, aliases, actions, viewStack),
+            packClasses, tokens, deal, aliases, actions, viewStack, effects),
           this.lower(when.elseNodes, nodeIdentity + '/else', scope, views, components,
-            packClasses, tokens, deal, aliases, actions, viewStack),
+            packClasses, tokens, deal, aliases, actions, viewStack, effects),
           nodeIdentity, when.span));
       } else {
         const each = node as ForEach;
@@ -595,7 +606,7 @@ export class UiChecker {
         }
         result.push(new RenderForEach(each.source, each.item, each.key,
           this.lower(each.children, nodeIdentity + '/item', nested, views, components,
-            packClasses, tokens, deal, aliases, actions, viewStack),
+            packClasses, tokens, deal, aliases, actions, viewStack, effects),
           nodeIdentity, each.span));
       }
     }
