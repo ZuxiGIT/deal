@@ -94,16 +94,16 @@ export class CanonicalObj extends CanonicalValue {
       throw new Error('entries must not be null');
     }
     const copy = entries.slice();
+    const seen = new Set<string>();
     for (let i = 0; i < copy.length; i++) {
       const entry = copy[i];
       if (entry === null) {
         throw new Error('entries must not contain null');
       }
-      for (let j = i + 1; j < copy.length; j++) {
-        if (entry.key === copy[j].key) {
-          throw new Error('duplicate object key "' + entry.key + '" in canonical JSON object');
-        }
+      if (seen.has(entry.key)) {
+        throw new Error('duplicate object key "' + entry.key + '" in canonical JSON object');
       }
+      seen.add(entry.key);
     }
     this.entries = copy;
   }
@@ -269,28 +269,37 @@ export class CanonicalJson {
 
   private static appendString(out: string[], s: string): void {
     out.push('"');
+    let runStart = 0;
     for (let i = 0; i < s.length; i++) {
-      const ch = s.charAt(i);
-      const cp = ch.charCodeAt(0);
+      const cp = s.charCodeAt(i);
+      let esc: string | null = null;
       if (cp === 0x22) {
-        out.push('\\"');
+        esc = '\\"';
       } else if (cp === 0x5c) {
-        out.push('\\\\');
+        esc = '\\\\';
       } else if (cp === 0x08) {
-        out.push('\\b');
+        esc = '\\b';
       } else if (cp === 0x0c) {
-        out.push('\\f');
+        esc = '\\f';
       } else if (cp === 0x0a) {
-        out.push('\\n');
+        esc = '\\n';
       } else if (cp === 0x0d) {
-        out.push('\\r');
+        esc = '\\r';
       } else if (cp === 0x09) {
-        out.push('\\t');
+        esc = '\\t';
       } else if (cp < 0x20) {
-        out.push('\\u' + ('000' + cp.toString(16)).slice(-4));
-      } else {
-        out.push(ch);
+        esc = '\\u' + ('000' + cp.toString(16)).slice(-4);
       }
+      if (esc !== null) {
+        if (i > runStart) {
+          out.push(s.substring(runStart, i));
+        }
+        out.push(esc);
+        runStart = i + 1;
+      }
+    }
+    if (runStart < s.length) {
+      out.push(s.substring(runStart));
     }
     out.push('"');
   }
@@ -312,65 +321,78 @@ export class CanonicalJson {
   }
 
   // Compact SHA-256 (FIPS 180-4) over UTF-8 bytes; hex digest lowercase.
+  // The byte stream is assembled once into a preallocated buffer (no per-byte
+  // JS number boxing) and the round constants are shared across calls; the
+  // emitted hex digest is unchanged.
+  private static readonly K: number[] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
   static sha256Hex(bytes: string): string {
     if (bytes === null) {
       throw new Error('bytes must not be null');
     }
-    const data = CanonicalJson.utf8Bytes(bytes);
-    return CanonicalJson.sha256Of(data);
-  }
-
-  private static utf8Bytes(s: string): number[] {
-    const out: number[] = [];
-    for (let i = 0; i < s.length; i++) {
-      let cp = s.charCodeAt(i);
-      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
-        const lo = s.charCodeAt(i + 1);
+    // One pass over the code units to size the UTF-8 byte stream, then a
+    // single preallocated padded buffer (zero-filled) replaces the previous
+    // number[] assembly plus slice/push padding.
+    let byteLen = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const cp = bytes.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < bytes.length) {
+        const lo = bytes.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          byteLen += 4;
+          i++;
+          continue;
+        }
+      }
+      byteLen += cp < 0x80 ? 1 : (cp < 0x800 ? 2 : 3);
+    }
+    const bitLen = byteLen * 8;
+    const total = byteLen + 1 + ((55 - (byteLen % 64) + 64) % 64) + 8;
+    const padded = new Uint8Array(total);
+    let pos = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      let cp = bytes.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < bytes.length) {
+        const lo = bytes.charCodeAt(i + 1);
         if (lo >= 0xdc00 && lo <= 0xdfff) {
           cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
           i++;
+          padded[pos++] = 0xf0 | (cp >> 18);
+          padded[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+          padded[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+          padded[pos++] = 0x80 | (cp & 0x3f);
+          continue;
         }
       }
       if (cp < 0x80) {
-        out.push(cp);
+        padded[pos++] = cp;
       } else if (cp < 0x800) {
-        out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-      } else if (cp < 0x10000) {
-        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        padded[pos++] = 0xc0 | (cp >> 6);
+        padded[pos++] = 0x80 | (cp & 0x3f);
       } else {
-        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f),
-          0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        padded[pos++] = 0xe0 | (cp >> 12);
+        padded[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+        padded[pos++] = 0x80 | (cp & 0x3f);
       }
     }
-    return out;
-  }
-
-  private static sha256Of(data: number[]): string {
-    const k: number[] = [
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-    ];
-    const h: number[] = [
-      0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    ];
-    const len = data.length;
-    const bitLen = len * 8;
-    const padded: number[] = data.slice();
-    padded.push(0x80);
-    while ((padded.length % 64) !== 56) {
-      padded.push(0);
-    }
+    padded[pos++] = 0x80;
     for (let i = 7; i >= 0; i--) {
-      padded.push(Math.floor(bitLen / Math.pow(2, i * 8)) % 256);
+      padded[total - 8 + (7 - i)] = Math.floor(bitLen / Math.pow(2, i * 8)) % 256;
     }
+    const k = CanonicalJson.K;
     const w: number[] = new Array<number>(64);
-    for (let off = 0; off < padded.length; off += 64) {
+    let h0 = 0x6a09e667; let h1 = 0xbb67ae85; let h2 = 0x3c6ef372; let h3 = 0xa54ff53a;
+    let h4 = 0x510e527f; let h5 = 0x9b05688c; let h6 = 0x1f83d9ab; let h7 = 0x5be0cd19;
+    for (let off = 0; off < total; off += 64) {
       for (let i = 0; i < 16; i++) {
         w[i] = (padded[off + i * 4] * 16777216) + (padded[off + i * 4 + 1] * 65536)
           + (padded[off + i * 4 + 2] * 256) + padded[off + i * 4 + 3];
@@ -380,8 +402,8 @@ export class CanonicalJson {
         const s1 = CanonicalJson.rotr(w[i - 2], 17) ^ CanonicalJson.rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
         w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
       }
-      let a = h[0]; let b = h[1]; let c = h[2]; let d = h[3];
-      let e = h[4]; let f = h[5]; let g = h[6]; let hh = h[7];
+      let a = h0; let b = h1; let c = h2; let d = h3;
+      let e = h4; let f = h5; let g = h6; let hh = h7;
       for (let i = 0; i < 64; i++) {
         const s1 = CanonicalJson.rotr(e, 6) ^ CanonicalJson.rotr(e, 11) ^ CanonicalJson.rotr(e, 25);
         const ch = (e & f) ^ (~e & g);
@@ -392,14 +414,17 @@ export class CanonicalJson {
         hh = g; g = f; f = e; e = (d + t1) | 0;
         d = c; c = b; b = a; a = (t1 + t2) | 0;
       }
-      h[0] = (h[0] + a) | 0; h[1] = (h[1] + b) | 0; h[2] = (h[2] + c) | 0; h[3] = (h[3] + d) | 0;
-      h[4] = (h[4] + e) | 0; h[5] = (h[5] + f) | 0; h[6] = (h[6] + g) | 0; h[7] = (h[7] + hh) | 0;
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + hh) | 0;
     }
-    let out = '';
-    for (let i = 0; i < 8; i++) {
-      out += ('0000000' + (h[i] >>> 0).toString(16)).slice(-8);
-    }
-    return out;
+    return ('0000000' + (h0 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h1 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h2 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h3 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h4 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h5 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h6 >>> 0).toString(16)).slice(-8)
+      + ('0000000' + (h7 >>> 0).toString(16)).slice(-8);
   }
 
   private static rotr(x: number, n: number): number {

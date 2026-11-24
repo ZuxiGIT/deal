@@ -8,6 +8,7 @@ import { RuntimeDescriptor } from './runtime-descriptor';
 import { SemanticOpKind } from './semantic-op-kind';
 import { KindPayload, StdlibCallPayload, UnaryPayload, BinaryPayload } from './kind-payload';
 import { ClosedSelector } from './selectors';
+import { ContractSnapshotCanonicalizer } from './contract-canonicalizer';
 
 export class InternalResultType {
   readonly name: string;
@@ -35,13 +36,13 @@ export class OperationContractSnapshot {
   readonly payload: KindPayload;
   readonly failurePolicy: FailurePolicyId;
   readonly referencedSemanticIds: SemanticId[];
-  readonly canonicalDigest: string;
+  private digestCache: string | null = null;
 
   constructor(version: number, opKind: SemanticOpKind,
               resultType: RuntimeDescriptor | InternalResultType | null,
               operandTypes: RuntimeDescriptor[], selector: ClosedSelector | null,
               payload: KindPayload, failurePolicy: FailurePolicyId,
-              referencedSemanticIds: SemanticId[], canonicalDigest: string) {
+              referencedSemanticIds: SemanticId[]) {
     if (version !== OperationContractSnapshot.VERSION) {
       throw new Error('version must be ' + OperationContractSnapshot.VERSION
         + ' in deal.semantic-ir/2, got ' + version);
@@ -55,9 +56,6 @@ export class OperationContractSnapshot {
     if (failurePolicy === null) {
       throw new Error('failurePolicy must not be null');
     }
-    if (canonicalDigest === null) {
-      throw new Error('canonicalDigest must not be null');
-    }
     this.version = version;
     this.opKind = opKind;
     this.resultType = resultType;
@@ -66,11 +64,19 @@ export class OperationContractSnapshot {
     this.payload = payload;
     this.failurePolicy = failurePolicy;
     this.referencedSemanticIds = referencedSemanticIds.slice();
-    this.canonicalDigest = canonicalDigest;
   }
 
-  static of(op: SemanticOp, referencedSemanticIds: SemanticId[],
-            canonicalDigest: string): OperationContractSnapshot {
+  // Lazily computed: the digest is a pure function of the snapshot's other
+  // fields, so it is computed only on first access and cached. The JS backend
+  // never reads it, so it is normally never computed at all.
+  get canonicalDigest(): string {
+    if (this.digestCache === null) {
+      this.digestCache = ContractSnapshotCanonicalizer.digest(this);
+    }
+    return this.digestCache;
+  }
+
+  static of(op: SemanticOp, referencedSemanticIds: SemanticId[]): OperationContractSnapshot {
     if (op === null) {
       throw new Error('op must not be null');
     }
@@ -84,7 +90,7 @@ export class OperationContractSnapshot {
       selector = payload.selector;
     }
     return new OperationContractSnapshot(OperationContractSnapshot.VERSION, op.kind, op.resultType,
-      op.operandTypes, selector, payload, op.failurePolicy, referencedSemanticIds, canonicalDigest);
+      op.operandTypes, selector, payload, op.failurePolicy, referencedSemanticIds);
   }
 }
 

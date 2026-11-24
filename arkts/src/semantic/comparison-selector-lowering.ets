@@ -18,7 +18,6 @@ import { SourceOrigin } from './ir/source-origin';
 import { SemanticOpKind } from './ir/semantic-op-kind';
 import { SemanticOp, OperationContractSnapshot } from './ir/semantic-op';
 import { FailurePolicyId } from './ir/ir-enums';
-import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
 import { SemanticIdAllocator } from './ir/id-allocator';
 import { DescriptorService } from './checked-input';
 
@@ -228,11 +227,8 @@ export class ComparisonSelectorLowering {
     const opId = allocator.nextOpId(module, sourceOrdinal, syntheticOrdinal);
     const operands = [leftOperand, rightOperand];
     const operandTypes = [leftDescriptor, rightDescriptor];
-    let contract = ComparisonSelectorLowering.contractFor(SemanticOpKind.BINARY, payload,
-      booleanDescriptor, operandTypes, FailurePolicyId.NO_DEAL_FAILURE, 'placeholder');
-    const digest = ContractSnapshotCanonicalizer.digest(contract);
-    contract = ComparisonSelectorLowering.contractFor(SemanticOpKind.BINARY, payload,
-      booleanDescriptor, operandTypes, FailurePolicyId.NO_DEAL_FAILURE, digest);
+    const contract = ComparisonSelectorLowering.contractFor(SemanticOpKind.BINARY, payload,
+      booleanDescriptor, operandTypes, FailurePolicyId.NO_DEAL_FAILURE);
     return new SemanticOp(opId, SemanticOpKind.BINARY, origin, result, booleanDescriptor,
       operands, operandTypes, payload, FailurePolicyId.NO_DEAL_FAILURE, contract);
   }
@@ -248,12 +244,12 @@ export class ComparisonSelectorLowering {
 
   private static contractFor(kind: SemanticOpKind, payload: KindPayload,
                              resultType: RuntimeDescriptor, operandTypes: RuntimeDescriptor[],
-                             policy: FailurePolicyId, digest: string): OperationContractSnapshot {
+                             policy: FailurePolicyId): OperationContractSnapshot {
     let selector: ClosedSelector | null = null;
     if (payload instanceof BinaryPayload) {
       selector = payload.selector;
     }
     return new OperationContractSnapshot(OperationContractSnapshot.VERSION, kind, resultType,
-      operandTypes, selector, payload, policy, [], digest);
+      operandTypes, selector, payload, policy, []);
   }
 }

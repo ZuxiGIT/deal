@@ -77,7 +77,6 @@ import {
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
 } from './ir/scalar-value';
-import { ContractSnapshotCanonicalizer } from './ir/contract-canonicalizer';
 import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
@@ -821,11 +820,7 @@ export class ModuleLowerer {
                             resultType: RuntimeDescriptor | InternalResultType | null,
                             operands: ValueId[], operandTypes: RuntimeDescriptor[],
                             failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
-    const placeholder = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
-      'placeholder');
-    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
-    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
-      digest);
+    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy);
     return new SemanticOp(opId, kind, origin, result, resultType, operands,
       operandTypes, payload, failurePolicy, contract);
   }
@@ -835,19 +830,14 @@ export class ModuleLowerer {
                       resultType: RuntimeDescriptor | InternalResultType | null,
                       operands: ValueId[], operandTypes: RuntimeDescriptor[],
                       failurePolicy: FailurePolicyId, origin: SourceOrigin): SemanticOp {
-    const placeholder = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
-      'placeholder');
-    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
-    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy,
-      digest);
+    const contract = this.contractOf(kind, payload, resultType, operandTypes, failurePolicy);
     return new SemanticOp(opId, kind, origin, result, resultType, operands,
       operandTypes, payload, failurePolicy, contract);
   }
 
   private contractOf(kind: SemanticOpKind, payload: KindPayload,
                      resultType: RuntimeDescriptor | InternalResultType | null,
-                     operandTypes: RuntimeDescriptor[], failurePolicy: FailurePolicyId,
-                     digest: string): OperationContractSnapshot {
+                     operandTypes: RuntimeDescriptor[], failurePolicy: FailurePolicyId): OperationContractSnapshot {
     let selector: ClosedSelector | null = null;
     if (payload instanceof StdlibCallPayload) {
       selector = payload.selector();
@@ -857,7 +847,7 @@ export class ModuleLowerer {
       selector = payload.selector;
     }
     return new OperationContractSnapshot(OperationContractSnapshot.VERSION, kind, resultType,
-      operandTypes, selector, payload, failurePolicy, [], digest);
+      operandTypes, selector, payload, failurePolicy, []);
   }
 
   private toSourceSpan(span: Span): SourceSpan {
@@ -3979,11 +3969,8 @@ export class ModuleLowerer {
     const alloc = op.payload as BindingAllocPayload;
     const rebuilt = new BindingAllocPayload(alloc.binding, alloc.scope, alloc.mutable, finalKind,
       alloc.generation);
-    const placeholder = this.contractOf(op.kind, rebuilt, op.resultType, op.operandTypes,
-      op.failurePolicy, 'placeholder');
-    const digest = ContractSnapshotCanonicalizer.digest(placeholder);
     const contract = this.contractOf(op.kind, rebuilt, op.resultType, op.operandTypes,
-      op.failurePolicy, digest);
+      op.failurePolicy);
     return new SemanticOp(op.opId, op.kind, op.origin, op.result, op.resultType, op.operands,
       op.operandTypes, rebuilt, op.failurePolicy, contract);
   }
