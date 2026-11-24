@@ -3,17 +3,18 @@
 // resolves the same surfaces by parsing their .d.deal declarations; these
 // hardcoded maps are byte-identical to those signatures.
 
-import { ProgramNode } from '../ast/nodes';
+import { ProgramNode, ExpressionNode, StatementNode, InstanceofExpr } from '../ast/nodes';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
   DealType, TypeBoolean, TypeNumber, TypeString, TypeTable, TypeUnknown, TypeVoid,
-  TypeFunc, TypeNullable, TypeNull, TypeUndefined, Types
+  TypeFunc, TypeNullable, TypeNull, TypeUndefined, TypeClass, Types
 } from '../types/types';
+import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { CheckResult } from './check-result';
 import { ModuleResolver, ModuleNotFoundException } from './module-resolver';
 import { NameResolver } from './name-resolver';
-import { ClassSymbol, FunctionSymbol } from './symbols';
+import { ClassSymbol, FunctionSymbol, SymbolTable } from './symbols';
 import { TypeChecker } from './type-checker';
 import { ModuleClassification } from './name-resolver';
 import { CanonicalModuleIdentity } from '../identity/identity';
@@ -110,6 +111,13 @@ export class StdlibStubResolver implements ModuleResolver {
   }
 }
 
+function syntaxFailure(diagnostics: CompilerDiagnostic[]): CheckResult {
+  return new CheckResult(new Map<ExpressionNode, DealType>(), new SymbolTable(null),
+    new Map<StatementNode, SymbolTable>(), diagnostics, new Map<ClassDeclaration, SymbolTable>(),
+    new Map<ExpressionNode, ClassDeclaration>(), new Map<ExpressionNode, ClassSymbol>(),
+    new Set<ExpressionNode>(), new Map<InstanceofExpr, TypeClass>());
+}
+
 // Runs the full frontend: lex → parse → resolve → check. Returns the checker's
 // result (typeMap + diagnostics) for a single source module.
 export function checkSource(source: string, file: string): CheckResult {
@@ -117,6 +125,8 @@ export function checkSource(source: string, file: string): CheckResult {
   const lexResult = lexer.tokenize();
   const parser = new Parser(lexResult.tokens, file, lexResult.directiveEvents);
   const parseResult = parser.parse();
+  const diagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+  if (diagnostics.length > 0) { return syntaxFailure(diagnostics); }
   return checkProgram(parseResult.program, file);
 }
 
@@ -144,6 +154,8 @@ export function checkSourceWithHostDecls(source: string, file: string,
   const lexResult = lexer.tokenize();
   const parser = new Parser(lexResult.tokens, file, lexResult.directiveEvents);
   const parseResult = parser.parse();
+  const diagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+  if (diagnostics.length > 0) { return syntaxFailure(diagnostics); }
   const resolver = new NameResolver(file, new HostDeclModuleResolver(decls), null, null);
   const symbols = resolver.resolve(parseResult.program);
   return TypeChecker.check(file, symbols, resolver, parseResult.program);

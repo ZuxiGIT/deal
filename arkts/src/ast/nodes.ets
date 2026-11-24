@@ -601,10 +601,10 @@ export class FunctionExpr extends ExpressionNode {
 
 export class HasExpr extends ExpressionNode {
   readonly obj: ExpressionNode;
-  readonly field: string;
+  readonly field: string | null;
   readonly key: ExpressionNode;
 
-  constructor(span: Span, obj: ExpressionNode, field: string, key: ExpressionNode) {
+  constructor(span: Span, obj: ExpressionNode, field: string | null, key: ExpressionNode) {
     super(span);
     this.obj = obj;
     this.field = field;

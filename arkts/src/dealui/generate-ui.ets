@@ -7,6 +7,42 @@ import { UiChecker } from './checker';
 import { UiDealGenerator, GeneratedOutput } from './generator';
 import { CheckedProgram, PackModule } from './model';
 import { UiDiagnostic } from './diagnostic';
+import { InspectionDiagnostics } from './inspection-diagnostics';
+
+export function inspectUiWire(viewPath: string, viewSource: string, dealPath: string,
+                              dealSource: string, packSpecifier: string, packSource: string,
+                              framework: Map<string, string>): string {
+  const diagnostics = new InspectionDiagnostics();
+  let internalError: string | null = null;
+  try {
+    const views = UiParser.inspectViews(viewPath, viewSource, diagnostics).module;
+    const checker = new UiChecker();
+    const deal = checker.inspectDeal(dealPath, dealSource, diagnostics);
+    let pack: PackModule | null = null;
+    try {
+      pack = UiParser.parsePack(dealPath + '.pack', packSource);
+    } catch (error) {
+      if (!(error instanceof UiDiagnostic)) {
+        throw error as Error;
+      }
+      diagnostics.ui(error.file === '<source>'
+        ? new UiDiagnostic(error.code, error.message, dealPath + '.pack', error.line,
+          error.column, error.expected, error.actual, error.endLine, error.endColumn,
+          error.repairArtifact) : error);
+    }
+    if (views !== null && deal !== null && pack !== null) {
+      const packs = new Map<string, PackModule>();
+      packs.set(packSpecifier, pack);
+      checker.diagnose(viewPath, views, dealPath, deal, packs, diagnostics,
+        diagnostics.diagnostics.length > 0);
+    }
+  } catch (error) {
+    internalError = error instanceof Error ? error.message : String(error);
+  }
+  return '{"diagnostics":' + JSON.stringify(diagnostics.diagnostics)
+    + ',"internalError":' + JSON.stringify(internalError)
+    + ',"truncated":' + diagnostics.truncated + '}';
+}
 
 export class GeneratedResult {
   readonly source: string;

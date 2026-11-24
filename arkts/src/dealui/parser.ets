@@ -9,6 +9,17 @@ import {
 } from './model';
 import { UiDiagnostic } from './diagnostic';
 import { CanonicalJson } from '../semantic/ir/canonical-json';
+import { InspectionDiagnostics } from './inspection-diagnostics';
+
+export class DamagedUiNode extends Node {}
+
+export class InspectedViews {
+  readonly module: ViewModule | null;
+
+  constructor(module: ViewModule | null) {
+    this.module = module;
+  }
+}
 
 enum TokenKind { ID, STRING, NUMBER, SYMBOL, EOF }
 
@@ -38,6 +49,25 @@ export class UiParser {
   private readonly file: string;
   private readonly tokens: TokenT[];
   private position: number = 0;
+  private inspection: InspectionDiagnostics | null = null;
+
+  static inspectViews(file: string, source: string,
+                      diagnostics: InspectionDiagnostics): InspectedViews {
+    try {
+      const parser = new UiParser(file, source);
+      parser.inspection = diagnostics;
+      return new InspectedViews(parser.views(source));
+    } catch (error) {
+      if (!(error instanceof UiDiagnostic)) {
+        throw error as Error;
+      }
+      diagnostics.ui(error.file === '<source>'
+        ? new UiDiagnostic(error.code, error.message, file, error.line, error.column,
+          error.expected, error.actual, error.endLine, error.endColumn,
+          error.repairArtifact) : error);
+      return new InspectedViews(null);
+    }
+  }
 
   private constructor(file: string, source: string) {
     this.file = file;
@@ -203,9 +233,74 @@ export class UiParser {
     this.requireText('{');
     const result: Node[] = [];
     while (!this.matchText('}')) {
-      result.push(this.node());
+      if (this.inspection !== null && this.at(TokenKind.EOF)) {
+        this.requireText('}');
+      }
+      const start = this.position;
+      try {
+        result.push(this.node());
+      } catch (error) {
+        const inspection = this.inspection;
+        if (inspection === null || !(error instanceof UiDiagnostic)) {
+          throw error as Error;
+        }
+        inspection.ui(error);
+        result.push(new DamagedUiNode(new UiSpan(this.file,
+          this.tokens[start].line, this.tokens[start].column)));
+        this.recoverNode(start);
+        if (this.at(TokenKind.EOF)) {
+          return result.slice();
+        }
+      }
     }
     return result.slice();
+  }
+
+  private recoverNode(start: number): void {
+    this.position = start;
+    const stack: string[] = [];
+    let headerClosed = false;
+    while (!this.at(TokenKind.EOF)) {
+      const text = this.peek().kind === TokenKind.SYMBOL ? this.peek().text : '';
+      if (stack.length === 0 && text === '}') {
+        return;
+      }
+      if (headerClosed && stack.length === 0 && text !== '{') {
+        if (this.matchText('Else')) {
+          headerClosed = false;
+          continue;
+        }
+        this.matchText(';');
+        return;
+      }
+      if (text === '(' || text === '[' || text === '{') {
+        stack.push(text === '(' ? ')' : text === '[' ? ']' : '}');
+      } else if (text === ')' || text === ']' || text === '}') {
+        if (stack.length === 0 || stack[stack.length - 1] !== text) {
+          let braces: number = 0;
+          for (let i: number = 0; i < stack.length; i++) {
+            if (stack[i] === '}') {
+              braces++;
+            }
+          }
+          while (!this.at(TokenKind.EOF)) {
+            if (this.atText('}')) {
+              if (braces === 0) {
+                return;
+              }
+              braces--;
+            } else if (this.atText('{')) {
+              braces++;
+            }
+            this.take();
+          }
+          return;
+        }
+        stack.pop();
+        headerClosed = stack.length === 0;
+      }
+      this.take();
+    }
   }
 
   private node(): Node {

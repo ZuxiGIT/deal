@@ -1308,7 +1308,7 @@ export class Parser {
           if (key instanceof LiteralExpr && key.value instanceof StringLiteral) {
             literal = (key.value as StringLiteral).value;
           }
-          expr = new HasExpr(sp, args[0], literal === null ? '' : literal, key);
+          expr = new HasExpr(sp, args[0], literal, key);
         } else {
           expr = new CallExpr(sp, expr, args.slice());
         }

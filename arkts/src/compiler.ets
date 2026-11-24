@@ -263,7 +263,7 @@ function dumpExpr(expr: ExpressionNode): string {
   }
   if (expr instanceof HasExpr) {
     return '(Has' + spanText(expr.span) + ' ' + dumpExpr(expr.obj) + ' "'
-      + escapeSexpr(expr.field) + '" ' + dumpExpr(expr.key) + ')';
+      + escapeSexpr(expr.field as string) + '" ' + dumpExpr(expr.key) + ')';
   }
   if (expr instanceof AssignmentExpr) {
     return '(Assign' + spanText(expr.span) + ' ' + dumpExpr(expr.target) + ' ' + dumpExpr(expr.value) + ')';

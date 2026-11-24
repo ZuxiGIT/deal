@@ -548,6 +548,7 @@ export class ModuleLowerer {
   private readonly classCore: boolean;
   private readonly classLayouts: Map<ClassId, ClassLayout> = new Map<ClassId, ClassLayout>();
   private readonly functions: Map<FunctionId, LoweredFunction> = new Map<FunctionId, LoweredFunction>();
+  private constructionEntries: Map<string, number> | null = null;
   private readonly factoryRegistry: Map<number, OpId> = new Map<number, OpId>();
   private readonly parameterBindings: Set<BindingId> = new Set<BindingId>();
   private readonly importAliasBindings: Set<BindingId> = new Set<BindingId>();
@@ -1323,9 +1324,9 @@ export class ModuleLowerer {
     if (expr instanceof HasExpr) {
       const has = expr as HasExpr;
       const receiver = this.lowerOperand(has.obj, null);
-      const key = has.field === '' ? this.lowerExpressionCore(has.key, null) : null;
+      const key = has.field === null ? this.lowerExpressionCore(has.key, null) : null;
       return this.emitValueOpSlot(SemanticOpKind.HAS_FIELD,
-        new HasFieldPayload(receiver, has.field === '' ? null : has.field, key),
+        new HasFieldPayload(receiver, has.field === null ? null : has.field, key),
         has.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeBoolean.INSTANCE),
         FailurePolicyId.NO_DEAL_FAILURE, slot);
     }
@@ -4635,6 +4636,22 @@ export class ModuleLowerer {
         context.functionId, context.bodyBlock);
     });
     this.hoistJsonHelperAllocs(statements);
+    if (this.fullProgram && this.classCore) {
+      let nextEntry: number = 0;
+      for (let i = 0; i < statements.length; i++) {
+        let declaration = statements[i];
+        let exported: boolean = false;
+        if (declaration instanceof ExportDeclaration) {
+          declaration = (declaration as ExportDeclaration).declaration;
+          exported = true;
+        }
+        if (!(declaration instanceof ClassDeclaration)) { continue; }
+        const cls = declaration as ClassDeclaration;
+        this.lowerClassDeclaration(cls, exported, nextEntry);
+        if (exported) { nextEntry++; }
+        this.hoistedClassDeclarations.add(cls);
+      }
+    }
   }
 
   private hoistJsonHelperAllocs(statements: StatementNode[]): void {
@@ -4884,6 +4901,10 @@ export class ModuleLowerer {
 
   setDeclaredParameterAnnotations(index: Map<string, Map<string, (Span | null)[]>>): void {
     this.declaredParameterAnnotations = index;
+  }
+
+  setConstructionEntries(entries: Map<string, number>): void {
+    this.constructionEntries = entries;
   }
 
   setProjectClassFacts(facts: Map<string, ProjectClassFact>): void {
@@ -5251,7 +5272,9 @@ export class ModuleLowerer {
       new ClassFactoryPayload(classId, callerOpRef),
       result, this.classDescriptorOf(declaration.name), [], [],
       FailurePolicyId.CLASS_CONSTRUCTION, origin));
-    this.factoryRegistry.set(sourceOrdinal, opId);
+    const entry = this.constructionEntries === null ? sourceOrdinal : this.constructionEntries.get(declaration.name);
+    if (entry === undefined) { throw new Error('Missing construction entry: ' + declaration.name); }
+    this.factoryRegistry.set(entry, opId);
   }
 
   private lowerJsonFunctions(declaration: ClassDeclaration, layout: ClassLayout): void {

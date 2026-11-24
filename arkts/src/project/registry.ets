@@ -7,7 +7,8 @@ import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
   ProgramNode, ExportDeclaration, FunctionDeclaration, ClassDeclaration, StatementNode,
-  TypeNode, Span, NamedType, ArrayTypeNode, NullableType, ClassField, QualifiedType
+  TypeNode, Span, NamedType, ArrayTypeNode, NullableType, ClassField, QualifiedType,
+  ImportDeclaration, FunctionTypeNode
 } from '../ast/nodes';
 import {
   DealType, TypeFunc, TypeClass, Types, TypeNull, TypeBoolean, TypeNumber, TypeString,
@@ -17,7 +18,7 @@ import {
 import { CheckResult } from '../checker/check-result';
 import { checkProgramIdentified } from '../checker/checker-driver';
 import { NameResolver, ModuleClassification } from '../checker/name-resolver';
-import { ModuleResolver } from '../checker/module-resolver';
+import { ModuleResolver, ModuleNotFoundException } from '../checker/module-resolver';
 import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
 import { DescriptorService } from '../semantic/checked-input';
@@ -72,6 +73,7 @@ export class ModuleRegistry implements ModuleResolver {
   private readonly exportFunctions: Map<string, Map<string, FunctionSymbol>> =
     new Map<string, Map<string, FunctionSymbol>>();
   private readonly checking: Set<string> = new Set<string>();
+  private readonly externalPrograms: Map<string, ProgramNode> = new Map<string, ProgramNode>();
   private readonly moduleRootText: string;
   private readonly stdlibResolver: ModuleResolver;
 
@@ -89,6 +91,9 @@ export class ModuleRegistry implements ModuleResolver {
       externalDecls.forEach((decl: string, specifier: string) => {
         this.externalDecls.set(specifier, decl);
         this.indexExternalDecl(specifier, decl);
+      });
+      externalDecls.forEach((decl: string, specifier: string) => {
+        this.indexExternalFunctions(specifier);
       });
     }
   }
@@ -125,7 +130,7 @@ export class ModuleRegistry implements ModuleResolver {
     for (let i = 0; i < symbol.fields.length; i++) {
       const field = symbol.fields[i];
       const type = this.resolveDeclType(field.type,
-        this.externalClassNames(specifier));
+        this.externalClassNames(specifier), specifier);
       fields.push(new ExternalDeclaredField(field.name,
         ContainerPayloadDescriptors.resultDescriptorOf(type), !field.optional));
     }
@@ -143,9 +148,10 @@ export class ModuleRegistry implements ModuleResolver {
     const parser = new Parser(lexResult.tokens, specifier + '.d.deal',
       lexResult.directiveEvents);
     const parseResult = parser.parse();
-    const types = new Map<string, DealType>();
+    const diagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+    if (diagnostics.length > 0) { throw new CheckFailed(specifier, diagnostics); }
+    this.externalPrograms.set(specifier, parseResult.program);
     const classes = new Map<string, ClassSymbol>();
-    const functions = new Map<string, FunctionSymbol>();
     const externalIdentity = new ModuleIdentityExternal(specifier);
     const classNames = new Map<string, ClassSymbol>();
     for (let i = 0; i < parseResult.program.statements.length; i++) {
@@ -166,8 +172,17 @@ export class ModuleRegistry implements ModuleResolver {
         classNames.set(cd.name, symbol);
       }
     }
-    for (let i = 0; i < parseResult.program.statements.length; i++) {
-      const stmt = parseResult.program.statements[i];
+    this.externalExportClasses.set(specifier, classNames);
+  }
+
+  private indexExternalFunctions(specifier: string): void {
+    const program = this.externalPrograms.get(specifier) as ProgramNode;
+    const classNames = this.externalClassNames(specifier);
+    const types = new Map<string, DealType>();
+    const classes = new Map<string, ClassSymbol>();
+    const functions = new Map<string, FunctionSymbol>();
+    for (let i = 0; i < program.statements.length; i++) {
+      const stmt = program.statements[i];
       if (!(stmt instanceof ExportDeclaration)) {
         continue;
       }
@@ -176,9 +191,9 @@ export class ModuleRegistry implements ModuleResolver {
         const fd = declared as FunctionDeclaration;
         const paramTypes: DealType[] = [];
         for (let j = 0; j < fd.params.length; j++) {
-          paramTypes.push(this.resolveDeclType(fd.params[j].type, classNames));
+          paramTypes.push(this.resolveDeclType(fd.params[j].type, classNames, specifier));
         }
-        const returnType = this.resolveDeclType(fd.returnType, classNames);
+        const returnType = this.resolveDeclType(fd.returnType, classNames, specifier);
         const funcType = new TypeFunc(paramTypes, returnType, fd.isAsync);
         types.set(fd.name, funcType);
         functions.set(fd.name, new FunctionSymbol(fd.name, funcType, null, null));
@@ -198,7 +213,7 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   private resolveDeclType(typeNode: TypeNode | null,
-                          classes: Map<string, ClassSymbol>): DealType {
+                          classes: Map<string, ClassSymbol>, specifier: string): DealType {
     if (typeNode === null) {
       return TypeUnknown.INSTANCE;
     }
@@ -238,12 +253,47 @@ export class ModuleRegistry implements ModuleResolver {
       throw new Error('unknown declaration type ' + name);
     }
     if (typeNode instanceof ArrayTypeNode) {
-      const element = this.resolveDeclType((typeNode as ArrayTypeNode).elementType, classes);
+      const element = this.resolveDeclType((typeNode as ArrayTypeNode).elementType, classes, specifier);
       return Types.array(element);
     }
     if (typeNode instanceof NullableType) {
-      const inner = this.resolveDeclType((typeNode as NullableType).innerType, classes);
+      const inner = this.resolveDeclType((typeNode as NullableType).innerType, classes, specifier);
       return Types.withNullish(inner, (typeNode as NullableType).undefinedMember, true);
+    }
+    if (typeNode instanceof QualifiedType) {
+      const qualified = typeNode as QualifiedType;
+      const program = this.externalPrograms.get(specifier) as ProgramNode;
+      for (let i = 0; i < program.statements.length; i++) {
+        const statement = program.statements[i];
+        if (!(statement instanceof ImportDeclaration)) { continue; }
+        const imported = statement as ImportDeclaration;
+        if (imported.alias !== qualified.moduleName) { continue; }
+        let target = imported.modulePath;
+        while (target.startsWith('./')) { target = target.substring(2); }
+        if (target.endsWith('.deal')) { target = target.substring(0, target.length - 5); }
+        if (!this.externalDecls.has(target)) {
+          const parent = specifier.substring(0, specifier.lastIndexOf('/') + 1);
+          if (this.externalDecls.has(parent + target)) { target = parent + target; }
+        }
+        let symbol: ClassSymbol | undefined;
+        if (this.externalDecls.has(target)) {
+          symbol = this.externalClassNames(target).get(qualified.typeName);
+        } else {
+          const modulePath = target.replace(/\//g, '.');
+          this.requireChecked(modulePath);
+          symbol = this.exportClasses.get(modulePath)?.get(qualified.typeName);
+        }
+        if (symbol !== undefined) { return symbol.classType(); }
+        throw new Error('unknown declaration type ' + qualified.moduleName + '.' + qualified.typeName);
+      }
+    }
+    if (typeNode instanceof FunctionTypeNode) {
+      const fn = typeNode as FunctionTypeNode;
+      const parameters: DealType[] = [];
+      for (let i = 0; i < fn.params.length; i++) {
+        parameters.push(this.resolveDeclType(fn.params[i].type, classes, specifier));
+      }
+      return new TypeFunc(parameters, this.resolveDeclType(fn.returnType, classes, specifier), fn.isAsync);
     }
     throw new Error('unsupported declaration type node');
   }
@@ -274,18 +324,27 @@ export class ModuleRegistry implements ModuleResolver {
   // Import resolution
   // ---------------------------------------------------------------------------
 
-  private resolveSpecifier(raw: string, importingModule: string): string | null {
+  resolveSpecifier(raw: string, importingModule: string): string | null {
     let spec = raw;
-    while (spec.startsWith('../')) {
-      spec = spec.substring(3);
+    if (spec.endsWith('.deal')) { spec = spec.substring(0, spec.length - 5); }
+    const parts: string[] = [];
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+      const input = this.sourceFileOf(importingModule).replace(/\\/g, '/');
+      const file = input.substring(input.lastIndexOf('/') + 1);
+      // Dotted module names can originate from a dotted filename rather than
+      // a directory; remove the complete basename before resolving siblings.
+      const basename = file.endsWith('.deal') ? file.substring(0, file.length - 5) : file;
+      const prefix = importingModule.substring(0, importingModule.length - basename.length);
+      if (prefix.length > 0) { parts.push(...prefix.substring(0, prefix.length - 1).split('.')); }
     }
-    while (spec.startsWith('./')) {
-      spec = spec.substring(2);
+    const segments = spec.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i];
+      if (segment === '.' || segment === '') { continue; }
+      if (segment === '..') { if (parts.length === 0) { return null; } parts.pop(); }
+      else { parts.push(segment); }
     }
-    if (spec.endsWith('.deal')) {
-      spec = spec.substring(0, spec.length - '.deal'.length);
-    }
-    const path = spec.replace(/\//g, '.');
+    const path = parts.join('.');
     return this.modules.has(path) ? path : null;
   }
 
@@ -299,8 +358,12 @@ export class ModuleRegistry implements ModuleResolver {
 
   private classificationOf(modulePath: string): ModuleClassification {
     const fileOf = this.sourceFileOf(modulePath);
-    const projectIdentity = new ProjectModuleIdentity(this.moduleRootText, '',
-      [fileOf.substring(fileOf.lastIndexOf('/') + 1)]);
+    const filename = fileOf.substring(fileOf.lastIndexOf('/') + 1);
+    const basename = filename.substring(0, filename.length - '.deal'.length);
+    const prefix = modulePath.substring(0, modulePath.length - basename.length);
+    const components: string[] = prefix.length === 0 ? [] : prefix.substring(0, prefix.length - 1).split('.');
+    components.push(filename);
+    const projectIdentity = new ProjectModuleIdentity(this.moduleRootText, '', components);
     return (path: string): CanonicalModuleIdentity | null => {
       if (path.length === 0) {
         return ModuleIdentityBuiltin.INSTANCE;
@@ -318,8 +381,7 @@ export class ModuleRegistry implements ModuleResolver {
       return existing;
     }
     if (this.checking.has(modulePath)) {
-      throw new Error('import cycle over ' + modulePath + ' (the multi-module slice '
-        + 'is acyclic; cyclic policies stay on the TeaVM lane)');
+      throw new Error('import cycle over ' + modulePath);
     }
     this.checking.add(modulePath);
     try {
@@ -332,8 +394,9 @@ export class ModuleRegistry implements ModuleResolver {
       const parser = new Parser(lexResult.tokens, this.sourceFileOf(modulePath),
         lexResult.directiveEvents);
       const parseResult = parser.parse();
-      if (parseResult.diagnostics.length > 0) {
-        throw new CheckFailed(modulePath, parseResult.diagnostics);
+      const syntaxDiagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+      if (syntaxDiagnostics.length > 0) {
+        throw new CheckFailed(modulePath, syntaxDiagnostics);
       }
       this.parsed.set(modulePath, parseResult.program);
       const resolver = new NameResolver(modulePath, this, null,
@@ -464,7 +527,7 @@ export class ModuleRegistry implements ModuleResolver {
     }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {
-      throw new Error('module-not-found: ' + modulePath);
+      throw new ModuleNotFoundException('module-not-found: ' + modulePath);
     }
     return this.exportTypesOf(resolved);
   }
@@ -481,7 +544,7 @@ export class ModuleRegistry implements ModuleResolver {
     }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {
-      throw new Error('module-not-found: ' + modulePath);
+      throw new ModuleNotFoundException('module-not-found: ' + modulePath);
     }
     this.requireChecked(resolved);
     const map = this.exportClasses.get(resolved);
@@ -500,7 +563,7 @@ export class ModuleRegistry implements ModuleResolver {
     }
     const resolved = this.resolveSpecifier(modulePath, importingModule);
     if (resolved === null) {
-      throw new Error('module-not-found: ' + modulePath);
+      throw new ModuleNotFoundException('module-not-found: ' + modulePath);
     }
     this.requireChecked(resolved);
     const map = this.exportFunctions.get(resolved);
@@ -509,6 +572,11 @@ export class ModuleRegistry implements ModuleResolver {
 
   resolveClassSymbol(className: string, modulePath: string,
                      importingModule: string): ClassSymbol | null {
+    const external = this.externalExportClasses.get(modulePath);
+    if (external !== undefined) {
+      const symbol = external.get(className);
+      return symbol === undefined ? null : symbol;
+    }
     if (modulePath.length === 0 || modulePath === importingModule
         || !this.modules.has(modulePath)) {
       return null;
@@ -524,12 +592,16 @@ export class ModuleRegistry implements ModuleResolver {
 
   resolveClassSymbolByIdentity(className: string, declaringModule: CanonicalModuleIdentity,
                                importingModule: string): ClassSymbol | null {
+    if (declaringModule instanceof ModuleIdentityExternal) {
+      const classes = this.externalExportClasses.get((declaringModule as ModuleIdentityExternal).rawImportSpecifier);
+      const symbol = classes === undefined ? undefined : classes.get(className);
+      return symbol === undefined ? null : symbol;
+    }
     for (const entry of this.exportClasses.entries()) {
       const path = entry[0];
       const symbols = entry[1];
       const symbol = symbols.get(className);
-      if (symbol !== undefined && symbol.identity.moduleIdentity.kind
-          === declaringModule.kind) {
+      if (symbol !== undefined && symbol.identity.moduleIdentity.equals(declaringModule)) {
         return symbol;
       }
     }
@@ -607,36 +679,18 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   private resolveExternalTypeNode(typeNode: TypeNode, specifier: string): DealType | null {
-    const types = this.externalExportTypes.get(specifier);
-    if (types === undefined) {
-      return null;
-    }
-    if (typeNode instanceof NamedType) {
-      const resolved = types.get((typeNode as NamedType).name);
-      return resolved === undefined ? null : resolved;
-    }
-    if (typeNode instanceof QualifiedType) {
-      const resolved = types.get((typeNode as QualifiedType).typeName);
-      return resolved === undefined ? null : resolved;
-    }
-    return null;
+    return this.resolveDeclType(typeNode, this.externalClassNames(specifier), specifier);
   }
 
   private resolveExternalClassSymbol(typeNode: TypeNode, specifier: string): ClassSymbol | null {
-    const classes = this.externalExportClasses.get(specifier);
-    if (classes === undefined) {
-      return null;
-    }
-    if (typeNode instanceof NamedType) {
-      const resolved = classes.get((typeNode as NamedType).name);
-      return resolved === undefined ? null : resolved;
-    }
-    if (typeNode instanceof QualifiedType) {
-      const resolved = classes.get((typeNode as QualifiedType).typeName);
-      return resolved === undefined ? null : resolved;
-    }
-    return null;
+    const type = this.resolveDeclType(typeNode, this.externalClassNames(specifier), specifier);
+    const inner = TypeChecker.innermostElementType(type);
+    if (!(inner instanceof TypeClass)) { return null; }
+    const cls = inner as TypeClass;
+    if (cls.identity === null) { return null; }
+    return this.resolveClassSymbolByIdentity(cls.name, cls.identity.moduleIdentity, specifier);
   }
+
 }
 
 export class CheckFailed extends Error {

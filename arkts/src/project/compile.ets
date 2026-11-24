@@ -76,7 +76,8 @@ function typeTextOf(node: TypeNode | null): string {
 
 function collectModuleFacts(program: ProgramNode, sourceFile: string,
                             moduleId: ModuleId,
-                            isExternal?: (raw: string) => boolean): ModuleFacts {
+                            isExternal?: (raw: string) => boolean,
+                            resolveModule?: (raw: string) => string | null): ModuleFacts {
   const imports: ResolvedImport[] = [];
   const exports: ExportInterface[] = [];
   for (let i = 0; i < program.statements.length; i++) {
@@ -91,17 +92,11 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
         resolved = new ModuleId('std.' + raw.substring('std/'.length));
       } else if (isExternal !== undefined && isExternal(raw)) {
         kind = ExternalModuleKind.HOST;
-        let spec = raw;
-        while (spec.startsWith('../')) {
-          spec = spec.substring(3);
-        }
-        while (spec.startsWith('./')) {
-          spec = spec.substring(2);
-        }
-        if (spec.endsWith('.deal')) {
-          spec = spec.substring(0, spec.length - '.deal'.length);
-        }
-        resolved = new ModuleId(spec.replace(/\//g, '.'));
+        resolved = new ModuleId(raw);
+      } else if (resolveModule !== undefined) {
+        const target = resolveModule(raw);
+        if (target === null) { throw new Error('Unresolved implementation import: ' + raw); }
+        resolved = new ModuleId(target);
       } else {
         let spec = raw;
         while (spec.startsWith('../')) {
@@ -146,8 +141,9 @@ export function compileProjectSource(sourceText: string, sourceFile: string,
   const lexResult = lexer.tokenize();
   const parser = new Parser(lexResult.tokens, sourceFile, lexResult.directiveEvents);
   const parseResult = parser.parse();
-  if (parseResult.diagnostics.length > 0) {
-    return new CompileProjectResult(null, parseResult.diagnostics, 1);
+  const syntaxDiagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+  if (syntaxDiagnostics.length > 0) {
+    return new CompileProjectResult(null, syntaxDiagnostics, 1);
   }
   const checks = checkProgram(parseResult.program, sourceFile);
   if (checks.diagnostics.length > 0) {
@@ -244,6 +240,21 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
   }
   let currentStage = '';
   const projectClassFacts = new Map<string, ProjectClassFact>();
+  const constructionEntries = new Map<string, Map<string, number>>();
+  let nextConstructionEntry: number = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const entries = new Map<string, number>();
+    const statements = registry.programOf(ordered[i]).statements;
+    for (let j = 0; j < statements.length; j++) {
+      const statement = statements[j];
+      if (!(statement instanceof ExportDeclaration)) { continue; }
+      const declaration = (statement as ExportDeclaration).declaration;
+      if (declaration instanceof ClassDeclaration) {
+        entries.set((declaration as ClassDeclaration).name, nextConstructionEntry++);
+      }
+    }
+    constructionEntries.set(ordered[i], entries);
+  }
   try {
     for (let i = 0; i < ordered.length; i++) {
       const probe = registry.checkedResultOf(ordered[i]);
@@ -264,10 +275,12 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       const checks = registry.checkedResultOf(path);
       const program = registry.programOf(path);
       const facts = collectModuleFacts(program, registry.sourceFileOf(path), moduleId,
-        (raw: string): boolean => externalsMap.has(raw));
+        (raw: string): boolean => externalsMap.has(raw),
+        (raw: string): string | null => registry.resolveSpecifier(raw, path));
       const lowerer = new ModuleLowerer(moduleId, registry.sourceFileOf(path),
         checks as never, allocator, true, true, true, false, false, false,
         program.span, true, true);
+      lowerer.setConstructionEntries(constructionEntries.get(path) as Map<string, number>);
       lowerer.setModuleImports(facts.imports);
       lowerer.setModuleExports(facts.exports);
       lowerer.setCalleeExternalEntries(calleeEntries);
@@ -284,6 +297,14 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       units.set(moduleId, builtUnit);
       tables.set(moduleId, lowerer.bodyTableOf());
       registries.set(moduleId, builtUnit.classFactories);
+      const factoryClassById = new Map<OpId, string>();
+      for (let k = 0; k < builtUnit.ops.length; k++) {
+        const candidate = builtUnit.ops[k];
+        if (candidate.payload instanceof ClassFactoryPayload) {
+          factoryClassById.set(candidate.opId,
+            (candidate.payload as ClassFactoryPayload).classId.text());
+        }
+      }
       builtUnit.classLayouts.forEach((layout: ClassLayout, text: string) => {
         if (!projectClassFacts.has(text)) {
           let factoryEntry = -1;
@@ -292,12 +313,8 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
             if (factoryEntry >= 0) {
               return;
             }
-            for (let k = 0; k < builtUnit.ops.length; k++) {
-              const candidate = builtUnit.ops[k];
-              if (candidate.opId === factoryOpId && candidate.payload instanceof ClassFactoryPayload
-                  && (candidate.payload as ClassFactoryPayload).classId.text() === text) {
-                factoryEntry = entryId.id;
-              }
+            if (factoryClassById.get(factoryOpId) === text) {
+              factoryEntry = entryId.id;
             }
           });
           if (factoryEntry >= 0) {
@@ -336,6 +353,26 @@ export function compileProjectJson(projectJson: string): string {
   }
 }
 
+export function inspectProjectJson(descriptorJson: string): string {
+  let descriptor: ProjectDescriptor;
+  try {
+    descriptor = JSON.parse(descriptorJson) as ProjectDescriptor;
+  } catch (error) {
+    return '{"profile":null,"diagnostics":' + DiagnosticStructuredOutput.toJson([])
+      + ',"modules":null,"internalError":'
+      + JSON.stringify('bad project descriptor: '
+        + (error instanceof Error ? error.message : String(error))) + '}';
+  }
+  try {
+    return compileDescriptor(descriptor, true);
+  } catch (error) {
+    return '{"profile":null,"diagnostics":' + DiagnosticStructuredOutput.toJson([])
+      + ',"modules":null,"internalError":'
+      + JSON.stringify('compile failed: '
+        + (error instanceof Error ? error.message : String(error))) + '}';
+  }
+}
+
 class ProjectDescriptor {
   readonly moduleRootText: string;
   readonly outputRoot: string;
@@ -353,7 +390,7 @@ class ProjectDescriptor {
   }
 }
 
-function compileDescriptor(descriptor: ProjectDescriptor): string {
+function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boolean = false): string {
   const profile = SemanticProfile.DEAL_V1_5_BINARY64;
   const interfaceHash = '0000000000000000000000000000000000000000000000000000000000000000';
   const capabilityRegistryHash = '0000000000000000000000000000000000000000000000000000000000000000';
@@ -395,6 +432,10 @@ function compileDescriptor(descriptor: ProjectDescriptor): string {
       + '"internalError":null}';
   }
   const emptyDoc = DiagnosticStructuredOutput.toJson([]);
+  if (diagnosticsOnly) {
+    return '{"profile":"DEAL_V1_5","diagnostics":' + emptyDoc + ',"modules":null,'
+      + '"internalError":null}';
+  }
   const allocator = SemanticIdAllocator.over(ordered.map((p: string) => new ModuleId(p)));
   const units = new Map<ModuleId, LoweredModuleUnit>();
   const tables = new Map<ModuleId, StructuredBodyTable>();

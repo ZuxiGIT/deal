@@ -11,6 +11,9 @@ import {
 } from './model';
 import { UiDiagnostic } from './diagnostic';
 import { UiBorrowedValueChecker } from './borrow-checker';
+import { DamagedUiNode } from './parser';
+import { InspectionDiagnostics } from './inspection-diagnostics';
+import { inspectDealSyntax } from './inspect-deal-syntax';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
@@ -21,8 +24,50 @@ import {
   Property, LiteralExpr, LiteralValue, StringLiteral
 } from '../ast/nodes';
 
+class InspectionBlocked extends Error {}
+
 export class UiChecker {
-  private collectedDiagnostics: UiDiagnostic[] | null = null;
+  private collectedDiagnostics: InspectionDiagnostics | null = null;
+  private unavailableTypes: Set<string> = new Set<string>();
+  private unavailableViews: Set<string> = new Set<string>();
+
+  diagnose(viewFile: string, viewModule: ViewModule, dealFile: string,
+           deal: DealModule, packs: Map<string, PackModule>,
+           diagnostics: InspectionDiagnostics, partial: boolean = false): void {
+    if (this.collectedDiagnostics !== null) {
+      throw new Error('Nested diagnostic collection');
+    }
+    if (partial) {
+      const aliases = UiChecker.aliases(viewModule.imports);
+      for (let i: number = 0; i < viewModule.views.length; i++) {
+        const view = viewModule.views[i];
+        if (view.root && view.parameters.length === 1) {
+          const stateType = this.localType(view.parameters[0].type.name,
+            aliases, dealFile, deal);
+          if (!deal.classes.has(stateType) || this.unavailableTypes.has(stateType)) {
+            return;
+          }
+        }
+      }
+    }
+    this.unavailableViews.clear();
+    this.collectedDiagnostics = diagnostics;
+    try {
+      try {
+        this.checkAllow(viewFile, viewModule, dealFile, deal, packs, partial);
+      } catch (error) {
+        if (error instanceof InspectionBlocked) {
+          return;
+        }
+        if (!(error instanceof UiDiagnostic)) {
+          throw error as Error;
+        }
+        diagnostics.ui(error);
+      }
+    } finally {
+      this.collectedDiagnostics = null;
+    }
+  }
 
   check(viewFile: string, viewModule: ViewModule, dealFile: string,
         deal: DealModule, packs: Map<string, PackModule>): CheckedProgram {
@@ -31,13 +76,25 @@ export class UiChecker {
 
   checkAllow(viewFile: string, viewModule: ViewModule, dealFile: string,
              deal: DealModule, packs: Map<string, PackModule>,
-             allowUnreachableUpdates: boolean): CheckedProgram {
+                           allowUnreachableUpdates: boolean): CheckedProgram {
+    let incompleteInspection = this.collectedDiagnostics !== null && allowUnreachableUpdates;
     const aliases = UiChecker.aliases(viewModule.imports);
     let root: View | null = null;
     const views = new Map<string, View>();
     for (let i = 0; i < viewModule.views.length; i++) {
       const view = viewModule.views[i];
-      UiChecker.requireSingleRoot(view.nodes, view.span);
+      if (this.collectedDiagnostics === null || !UiChecker.damagedNodes(view.nodes)) {
+        try {
+          UiChecker.requireSingleRoot(view.nodes, view.span);
+        } catch (error) {
+          const collected = this.collectedDiagnostics;
+          if (collected === null || !(error instanceof UiDiagnostic)) {
+            throw error as Error;
+          }
+          collected.ui(error);
+          this.unavailableViews.add(view.name);
+        }
+      }
       if (views.has(view.name)) {
         this.error('UI2001', 'Duplicate view \'' + view.name + '\'', view.span);
       }
@@ -90,11 +147,18 @@ export class UiChecker {
     const reachableActions = new Set<string>();
     const scope = new Map<string, TypeRef>();
     scope.set(rootRef.parameters[0].name, new TypeRef(stateType, false, false));
+    if (this.collectedDiagnostics !== null && this.unavailableViews.has(rootRef.name)) {
+      throw new InspectionBlocked();
+    }
     const nodes = this.lower(rootRef.nodes, rootRef.name, scope, views, components,
       packClasses, tokens, deal, aliases, reachableActions, new Set<string>(), effects);
     this.validateParentContracts(nodes, null, components);
+    if (this.collectedDiagnostics !== null
+        && this.collectedDiagnostics.diagnostics.length > 0) {
+      incompleteInspection = true;
+    }
     reachableActions.forEach((action: string) => {
-      if (!updates.has(action)) {
+      if (!incompleteInspection && !updates.has(action)) {
         this.error('UI2005', 'Reachable action \'' + action
           + '\' requires exactly one @ui-update', rootRef.span);
       }
@@ -108,7 +172,7 @@ export class UiChecker {
     });
     const unreachableActions: string[] = [];
     updates.forEach((handler: Handler, action: string) => {
-      if (!allowUnreachableUpdates && !reachableActions.has(action)
+      if (!allowUnreachableUpdates && !incompleteInspection && !reachableActions.has(action)
           && !completionActions.has(action)) {
         unreachableActions.push(action);
       }
@@ -121,10 +185,10 @@ export class UiChecker {
           + 'view graph', unreachableActions.join(', '));
     }
     effects.forEach((effect: Handler, key: string) => {
-      if (!updates.has(key)) {
+      if (!incompleteInspection && !updates.has(key)) {
         this.error('UI2007', 'Effect action requires an update', effect.span);
       }
-      if (!updates.has(effect.returnType)) {
+      if (!incompleteInspection && !updates.has(effect.returnType)) {
         this.error('UI2008', 'Effect completion action requires an update', effect.span);
       }
       const policy = effectPolicies.get(key);
@@ -135,7 +199,8 @@ export class UiChecker {
         this.error('UI2045', 'Effect policy state must match root state', policy.span);
       }
       const failure = effectFailures.get(key);
-      if (failure !== undefined && !updates.has(failure.returnType)) {
+      if (!incompleteInspection && failure !== undefined
+          && !updates.has(failure.returnType)) {
         this.error('UI2039', 'Effect failure mapper must return an update action',
           failure.span);
       }
@@ -151,12 +216,13 @@ export class UiChecker {
       if (policy.stateType !== stateType) {
         this.error('UI2045', 'Effect policy state must match root state', policy.span);
       }
-      if (policy.mayStartEffect && !effects.has(policy.actionType)) {
+      if (!incompleteInspection && policy.mayStartEffect
+          && !effects.has(policy.actionType)) {
         this.error('UI2040', 'Starting effect policy requires an effect', policy.span);
       }
     });
     effectFailures.forEach((failure: Handler, key: string) => {
-      if (!effects.has(key)) {
+      if (!incompleteInspection && !effects.has(key)) {
         this.error('UI2041', 'Effect failure mapper requires an effect', failure.span);
       }
     });
@@ -202,7 +268,20 @@ export class UiChecker {
     return this.dealModule(parseResult.program, file, source);
   }
 
-  private dealModule(program: ProgramNode, file: string, source: string): DealModule {
+  inspectDeal(file: string, source: string,
+              diagnostics: InspectionDiagnostics): DealModule | null {
+    const syntax = inspectDealSyntax(file, UiChecker.parserSource(source), diagnostics);
+    this.unavailableTypes = syntax.damagedClasses;
+    this.collectedDiagnostics = diagnostics;
+    try {
+      return this.dealModule(syntax.program, file, source, syntax.damaged);
+    } finally {
+      this.collectedDiagnostics = null;
+    }
+  }
+
+  private dealModule(program: ProgramNode, file: string, source: string,
+                     damaged: boolean = false): DealModule {
     const classes = new Map<string, DealClass>();
     const functionInfos = new Map<string, DealFunction>();
     const handlers: Handler[] = [];
@@ -247,6 +326,7 @@ export class UiChecker {
     }
     for (let i = 0; i < functions.length; i++) {
       const fn = functions[i];
+      try {
       const directive = UiChecker.directiveBefore(source, fn.span.startLine);
       if (directive === null) {
         continue;
@@ -282,13 +362,30 @@ export class UiChecker {
       handlers.push(new Handler(fn.name, state, action, returned, directive,
         directive === 'ui-effect-policy' && this.policyMayStart(fn.body),
         new UiSpan(file, fn.span.startLine, fn.span.startColumn)));
+      } catch (error) {
+        const collected = this.collectedDiagnostics;
+        if (collected === null || !(error instanceof UiDiagnostic)) {
+          throw error as Error;
+        }
+        collected.ui(error);
+      }
     }
     const handlerNames = new Set<string>();
     for (let i = 0; i < handlers.length; i++) {
       handlerNames.add(handlers[i].name);
     }
-    new UiBorrowedValueChecker(file, declaredClasses, declaredFunctions)
-      .check(handlerNames);
+    if (!damaged) {
+      try {
+        new UiBorrowedValueChecker(file, declaredClasses, declaredFunctions)
+          .check(handlerNames);
+      } catch (error) {
+        const collected = this.collectedDiagnostics;
+        if (collected === null || !(error instanceof UiDiagnostic)) {
+          throw error as Error;
+        }
+        collected.ui(error);
+      }
+    }
     return new DealModule(classes, functionInfos, handlers, file);
   }
 
@@ -408,10 +505,18 @@ export class UiChecker {
     for (let i = 0; i < source.length; i++) {
       const node = source[i];
       const nodeIdentity = identity + '/' + index++;
+      if (node instanceof DamagedUiNode) {
+        continue;
+      }
+      const stackBefore = new Set<string>(viewStack);
+      try {
       if (node instanceof Call) {
         const call = node as Call;
         const view = views.get(UiChecker.simple(call.name));
         if (view !== undefined && !components.has(call.name)) {
+          if (this.collectedDiagnostics !== null && this.unavailableViews.has(view.name)) {
+            throw new InspectionBlocked();
+          }
           if (call.children.length > 0) {
             this.error('UI2010', 'View calls reject children', call.span);
           }
@@ -449,8 +554,15 @@ export class UiChecker {
         const props = this.findPackClass(componentRef.propsType, call.name, packClasses);
         const propertyErrors = this.exactProps(call.arguments_, props, call.span);
         if (propertyErrors.length > 0) {
-          throw propertyErrors[0];
+          const collected = this.collectedDiagnostics;
+          if (collected === null) {
+            throw propertyErrors[0];
+          }
+          for (let j: number = 0; j < propertyErrors.length; j++) {
+            collected.ui(propertyErrors[j]);
+          }
         }
+        const unavailableProps = new Set<string>();
         const events = new Map<string, EventContract>();
         let children = false;
         for (let j = 0; j < componentRef.contracts.length; j++) {
@@ -478,6 +590,12 @@ export class UiChecker {
               this.error('UI2013', 'Event prop must have Action type', call.span);
             }
           }
+          const contractProp = contract instanceof AccessibilityContract
+            ? contract.prop : contract instanceof TokenPropContract ? contract.prop : null;
+          if (contractProp !== null && unavailableProps.has(contractProp)) {
+            continue;
+          }
+          try {
           if (contract instanceof AccessibilityContract) {
             const accessibility = contract as AccessibilityContract;
             if (call.arguments_.has(accessibility.prop)) {
@@ -513,17 +631,37 @@ export class UiChecker {
               }
             }
           }
+          } catch (error) {
+            const collected = this.collectedDiagnostics;
+            if (collected === null
+                || (!(error instanceof UiDiagnostic) && !(error instanceof InspectionBlocked))) {
+              throw error as Error;
+            }
+            if (contractProp !== null) {
+              unavailableProps.add(contractProp);
+            }
+            if (error instanceof UiDiagnostic) {
+              collected.ui(error);
+            }
+          }
         }
         if (!children && call.children.length > 0) {
           this.error('UI2013', 'Component rejects children', call.span);
         }
         call.arguments_.forEach((argument: Expr, key: string) => {
+          if (unavailableProps.has(key)) {
+            return;
+          }
           let field: UiField | null = null;
           for (let k = 0; k < props.fields.length; k++) {
             if (props.fields[k].name === key) {
               field = props.fields[k];
             }
           }
+          if (field === null && this.collectedDiagnostics !== null) {
+            return;
+          }
+          try {
           if (field === null) {
             this.error('UI2029', 'Unknown prop \'' + key + '\'', argument.span);
           }
@@ -557,6 +695,17 @@ export class UiChecker {
                 argument.span.file, argument.span.line, argument.span.column,
                 'At least one action field derived from payload or payload.<field>',
                 'Host payload ignored by constant or state-only action fields');
+            }
+          }
+          } catch (error) {
+            const collected = this.collectedDiagnostics;
+            if (collected === null
+                || (!(error instanceof UiDiagnostic) && !(error instanceof InspectionBlocked))) {
+              throw error as Error;
+            }
+            unavailableProps.add(key);
+            if (error instanceof UiDiagnostic) {
+              collected.ui(error);
             }
           }
         });
@@ -609,6 +758,19 @@ export class UiChecker {
             packClasses, tokens, deal, aliases, actions, viewStack, effects),
           nodeIdentity, each.span));
       }
+      } catch (error) {
+        const collected = this.collectedDiagnostics;
+        if (collected !== null && error instanceof InspectionBlocked) {
+          continue;
+        }
+        if (collected === null || !(error instanceof UiDiagnostic)) {
+          throw error as Error;
+        }
+        collected.ui(error);
+      } finally {
+        viewStack.clear();
+        stackBefore.forEach((name: string) => viewStack.add(name));
+      }
     }
     return result.slice();
   }
@@ -635,6 +797,9 @@ export class UiChecker {
     if (expression instanceof Action) {
       const action = expression as Action;
       const name = UiChecker.simple(action.name);
+      if (this.collectedDiagnostics !== null && this.unavailableTypes.has(name)) {
+        throw new InspectionBlocked();
+      }
       const declaration = deal.classes.get(name);
       if (declaration === undefined) {
         this.error('UI2018', 'Unknown nominal action \'' + name + '\'', action.span);
@@ -722,6 +887,10 @@ export class UiChecker {
           + 'collection source of ForEach; expose count or presence as an explicit '
           + 'DEAL field', path.span.file, path.span.line, path.span.column,
           'direct ForEach collection path or explicit scalar field', joined);
+      }
+      if (this.collectedDiagnostics !== null
+          && this.unavailableTypes.has(UiChecker.simple(current.name))) {
+        throw new InspectionBlocked();
       }
       const clazz = deal.classes.get(UiChecker.simple(current.name));
       const packClass = clazz === undefined
@@ -902,10 +1071,15 @@ export class UiChecker {
               expected.forEach((name: string) => {
                 names.push(name);
               });
-              throw new UiDiagnostic('UI2049',
+              const diagnostic = new UiDiagnostic('UI2049',
                 'Component is outside its compiler-declared parent contract',
                 call.span.file, call.span.line, call.span.column, names.join(' | '),
                 parent === null ? 'root' : parent);
+              const collected = this.collectedDiagnostics;
+              if (collected === null) {
+                throw diagnostic;
+              }
+              collected.ui(diagnostic);
             }
           }
         }
@@ -1076,15 +1250,26 @@ export class UiChecker {
 
   static handlers(source: Handler[], kind: string, checker: UiChecker): Map<string, Handler> {
     const result = new Map<string, Handler>();
+    const unavailable = new Set<string>();
     for (let i = 0; i < source.length; i++) {
       const handler = source[i];
-      if (handler.kind === kind && result.has(handler.actionType)) {
-        checker.error('UI2033', 'Duplicate ' + kind + ' handler for action \''
-          + handler.actionType + '\'', handler.span);
+      if (handler.kind !== kind) {
+        continue;
       }
-      if (handler.kind === kind) {
-        result.set(handler.actionType, handler);
+      if (result.has(handler.actionType) || unavailable.has(handler.actionType)) {
+        const diagnostic = new UiDiagnostic('UI2033', 'Duplicate ' + kind
+          + ' handler for action \'' + handler.actionType + '\'', handler.span.file,
+          handler.span.line, handler.span.column);
+        const collected = checker.collectedDiagnostics;
+        if (collected === null) {
+          throw diagnostic;
+        }
+        collected.ui(diagnostic);
+        unavailable.add(handler.actionType);
+        result.delete(handler.actionType);
+        continue;
       }
+      result.set(handler.actionType, handler);
     }
     return result;
   }
@@ -1171,7 +1356,31 @@ export class UiChecker {
     }
   }
 
+  private static damagedNodes(nodes: Node[]): boolean {
+    for (let i: number = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      if (node instanceof DamagedUiNode) {
+        return true;
+      }
+      if (node instanceof When
+          && (UiChecker.damagedNodes(node.thenNodes)
+            || UiChecker.damagedNodes(node.elseNodes))) {
+        return true;
+      }
+      if ((node instanceof Call || node instanceof ForEach)
+          && UiChecker.damagedNodes(node.children)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static requireSingleRoot(nodes: Node[], span: UiSpan): void {
+    for (let i: number = 0; i < nodes.length; i++) {
+      if (nodes[i] instanceof DamagedUiNode) {
+        return;
+      }
+    }
     if (nodes.length !== 1) {
       throw new UiDiagnostic('UI2037', 'View must produce exactly one root node',
         span.file, span.line, span.column, 'one root node',
