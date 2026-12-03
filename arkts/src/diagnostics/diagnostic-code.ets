@@ -2,6 +2,10 @@
 // slice: the codes the lexer and parser emit). Extended per phase as the port
 // grows; fromCode resolves the registered spelling or returns null.
 
+import {
+  DiagnosticCategory, DiagnosticClassification, DiagnosticResponsibility
+} from './diagnostic-classification';
+
 export class DiagnosticCode {
   readonly code: string;
   readonly phase: string;
@@ -256,5 +260,84 @@ export class DiagnosticCode {
       }
     }
     return null;
+  }
+
+  static classificationFor(code: string): DiagnosticClassification | null {
+    const registered = DiagnosticCode.fromCode(code);
+    return registered === null ? null : registered.classification();
+  }
+
+  classification(): DiagnosticClassification {
+    let category: string;
+    switch (this.code) {
+      case 'E1001': case 'E1002': case 'E1003': case 'E1004': case 'E1005':
+      case 'E1006': case 'E1007': case 'E1008': case 'E1009': case 'E1010':
+      case 'E1011': case 'E1012': case 'E1013': case 'E1014': case 'E1015':
+      case 'E1016': case 'E1017': case 'E1018': case 'E1019': case 'E1020':
+      case 'E1021': case 'E1022': case 'E1023': case 'E1024': case 'E1025':
+      case 'E1026': case 'E1027': case 'E1028': case 'E1029': case 'E1030':
+      case 'E1031': case 'E1032': case 'E1033': case 'E1034': case 'E1035':
+      case 'E1037': case 'E1038': case 'E1039': case 'E1040': case 'E1041':
+      case 'E1042': case 'E1043': case 'E1044': case 'E1045': case 'E1047':
+      case 'E1048': case 'E1049': case 'E1050': case 'E1051': case 'E1052':
+      case 'E1053': case 'E1054': case 'E1055': case 'E1056': case 'E1057':
+      case 'E1058': case 'E1059':
+        category = DiagnosticCategory.SYNTAX;
+        break;
+      case 'E2000': case 'E5002':
+        category = DiagnosticCategory.CONTROL_FLOW;
+        break;
+      case 'E2001': case 'E2002': case 'E2006': case 'E2007': case 'E2008': case 'E2013':
+        category = DiagnosticCategory.NAME_RESOLUTION;
+        break;
+      case 'E2003': case 'E2004': case 'E2005': case 'E2009':
+        category = DiagnosticCategory.MODULE_RESOLUTION;
+        break;
+      case 'E2010':
+        category = DiagnosticCategory.CONFIGURATION;
+        break;
+      case 'E2011': case 'E2012': case 'E3008': case 'E3009':
+      case 'E5001': case 'E5003': case 'E5004':
+        category = DiagnosticCategory.CALL;
+        break;
+      case 'E3001': case 'E3002': case 'E3003': case 'E3004': case 'E3005':
+      case 'E3006': case 'E3007': case 'E3010': case 'E3011': case 'E3012':
+      case 'E3013': case 'E3014': case 'E3015': case 'E3016': case 'E3017':
+      case 'E3018': case 'E3019':
+        category = DiagnosticCategory.TYPE_CHECKING;
+        break;
+      case 'E4001': case 'E4002': case 'E4003': case 'E4004': case 'E4005':
+      case 'E4006': case 'E4007': case 'E4008':
+        category = DiagnosticCategory.CONSTRUCTION;
+        break;
+      case 'E6000': case 'E6001': case 'E6002': case 'E6003': case 'E6004': case 'E6005':
+        category = DiagnosticCategory.LOWERING;
+        break;
+      case 'E7001':
+        category = DiagnosticCategory.DECLARATION_FILE;
+        break;
+      case 'E8001': case 'E8002': case 'E8003': case 'E8006': case 'E8007':
+      case 'E8010': case 'E8011':
+        category = DiagnosticCategory.RUNTIME_BOUNDARY;
+        break;
+      default:
+        category = DiagnosticCategory.PROTOCOL;
+        break;
+    }
+    let responsibility: string;
+    if (this.code === 'E2010') {
+      responsibility = DiagnosticResponsibility.CONFIGURATION_CONTRACT;
+    } else if (this.code === 'E8011') {
+      responsibility = DiagnosticResponsibility.HOST_CONTRACT;
+    } else if (this.phase === 'FRONTEND') {
+      responsibility = DiagnosticResponsibility.SOURCE_CONTRACT;
+    } else if (this.phase === 'BACKEND_LOWERING') {
+      responsibility = DiagnosticResponsibility.COMPILER_CONTRACT;
+    } else if (this.phase === 'RUNTIME') {
+      responsibility = DiagnosticResponsibility.RUNTIME_CONTRACT;
+    } else {
+      responsibility = DiagnosticResponsibility.PROTOCOL_CONTRACT;
+    }
+    return new DiagnosticClassification(this.phase, category, responsibility);
   }
 }

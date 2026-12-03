@@ -3,8 +3,18 @@
 
 import { CompilerDiagnostic } from './compiler-diagnostic';
 import { DiagnosticNote, DiagnosticRange } from './range';
+import { DiagnosticTransportV3 } from './diagnostic-transport-v3';
+import { OperationalDiagnostic } from './operational-diagnostic';
 
 export class DiagnosticStructuredOutput {
+  static toV3Json(diagnostics: CompilerDiagnostic[] | null,
+                  sources: Map<string, string> | null,
+                  failures: OperationalDiagnostic[] | null,
+                  published: boolean | null,
+                  projectRoot?: string | null): string {
+    return DiagnosticTransportV3.toCompilerJson(diagnostics, sources, failures, published, projectRoot);
+  }
+
   private static jsonString(s: string): string {
     let sb = '"';
     for (let i = 0; i < s.length; i++) {
