@@ -4,6 +4,7 @@
 
 import { ClassField, FunctionDeclaration, Span, TypeNode } from '../ast/nodes';
 import { CanonicalClassIdentity } from '../identity/identity';
+import { DiagnosticRange } from '../diagnostics/range';
 import { DealType, TypeClass, TypeFunc } from '../types/types';
 
 export abstract class Symbol {
@@ -16,15 +17,20 @@ export class VariableSymbol extends Symbol {
   readonly isParameter: boolean;
   readonly declaredClass: ClassSymbol | null;
   readonly declaredType: TypeNode | null;
+  readonly isConst: boolean;
+  readonly declarationRange: DiagnosticRange | null;
 
   constructor(symbolName: string, type: DealType | null, isParameter: boolean,
-              declaredClass: ClassSymbol | null, declaredType: TypeNode | null) {
+              declaredClass: ClassSymbol | null, declaredType: TypeNode | null,
+              isConst: boolean = false, declarationRange: DiagnosticRange | null = null) {
     super();
     this.symbolName = symbolName;
     this.type = type;
     this.isParameter = isParameter;
     this.declaredClass = declaredClass;
     this.declaredType = declaredType;
+    this.isConst = isConst;
+    this.declarationRange = declarationRange;
   }
 
   name(): string {

@@ -277,3 +277,20 @@ test('accepted source and dump bytes remain exact across inspection', () => {
   assert.equal(api.generateUiWire(...input), wire);
   assert.equal(api.generateUiDump(...input), dump);
 });
+
+test('conditional handler aliasing merges branch origins before borrowed writes', () => {
+  const logic = `export class Child {x:number;}
+export class State {child:Child;}
+export class Go {}
+// @ui-update
+export function update(state:State, action:Go):State {
+  let alias:State = state;
+  true ? (alias = state) : (alias = {child: {x: 0}});
+  alias.child.x = 2;
+  return state;
+}`;
+  const result = JSON.parse(api.generateUiWire(...args(view('ui.Text(value: "x")'), logic)));
+  assert.deepEqual(codes(result), ['UI2050']);
+  assert.equal(result.diagnostics[0].message,
+    "UI handler parameter 'state' is borrowed immutable: writes through a borrowed value");
+});

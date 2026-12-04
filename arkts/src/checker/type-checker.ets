@@ -9,11 +9,11 @@ import {
   ElseBlockBranch, WhileStatement, ForOfStatement, TryStatement, BreakStatement,
   ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, ThrowStatement, Parameter, FunctionExpr, LiteralExpr, IdentifierExpr,
-  BinaryExpr, UnaryExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr,
+  BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr,
   IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr, HasExpr, AssignmentExpr,
   TemplateLiteralExpr, AwaitExpression, NamedType, QualifiedType, ArrayTypeNode,
   NullableType, FunctionTypeNode, Property, ProgramNode, NullLiteral, BooleanLiteral,
-  NumberLiteral, StringLiteral, BinaryOp, UnaryOp
+  NumberLiteral, StringLiteral, BinaryOp, UnaryOp, AssignmentOperator
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
@@ -90,6 +90,7 @@ export class TypeChecker {
   private constructedDeclNodes: Map<ExpressionNode, ClassDeclaration> = new Map<ExpressionNode, ClassDeclaration>();
   private narrowedReads: Set<ExpressionNode> = new Set<ExpressionNode>();
   private readonly declaredPropertyTypes: Map<ExpressionNode, DealType> = new Map<ExpressionNode, DealType>();
+  private readonly assignmentReads: Map<AssignmentExpr, DealType> = new Map<AssignmentExpr, DealType>();
   private readonly lostRefinementReads: Map<ExpressionNode, LostBindingRefinement> = new Map<ExpressionNode, LostBindingRefinement>();
   private readonly propertyReadEpochs: Map<ExpressionNode, number> = new Map<ExpressionNode, number>();
   private instanceofTargets: Map<InstanceofExpr, TypeClass> = new Map<InstanceofExpr, TypeClass>();
@@ -152,7 +153,8 @@ export class TypeChecker {
       new Map<ExpressionNode, ClassSymbol>(checker.exactClassDecls),
       new Set<ExpressionNode>(checker.narrowedReads),
       new Map<InstanceofExpr, TypeClass>(checker.instanceofTargets),
-      new Map<ExpressionNode, DealType>(checker.declaredPropertyTypes));
+      new Map<ExpressionNode, DealType>(checker.declaredPropertyTypes),
+      new Map<AssignmentExpr, DealType>(checker.assignmentReads));
   }
 
   static hasErrors(diagnostics: CompilerDiagnostic[]): boolean {
@@ -646,7 +648,8 @@ export class TypeChecker {
           if (sym instanceof VariableSymbol && sym.type === null) {
             const provenance = sym.declaredClass !== null ? sym.declaredClass : initDeclaredClass;
             this.currentScope.defineReplace(vd.name,
-              new VariableSymbol(vd.name, targetType, false, provenance, sym.declaredType));
+              new VariableSymbol(vd.name, targetType, false, provenance, sym.declaredType,
+                sym.isConst, sym.declarationRange));
           }
         }
       }
@@ -901,7 +904,18 @@ export class TypeChecker {
     }
     elseNarrowing = this.narrowing;
 
-    if (branch === null) {
+    const thenStops = ReturnAnalysis.cannotCompleteNormally(is.thenBlock);
+    let elseStops = false;
+    if (branch !== null) {
+      elseStops = branch instanceof ElseIfBranch
+        ? ReturnAnalysis.cannotCompleteNormally(branch.value)
+        : ReturnAnalysis.cannotCompleteNormally((branch as ElseBlockBranch).value);
+    }
+    if (thenStops && !elseStops) {
+      this.narrowing = elseNarrowing;
+    } else if (elseStops && !thenStops) {
+      this.narrowing = thenNarrowing;
+    } else if (branch === null) {
       savedNarrowing.merge(thenNarrowing);
       this.narrowing = savedNarrowing;
     } else {
@@ -1152,6 +1166,11 @@ export class TypeChecker {
       const binary = expression as BinaryExpr;
       this.scanLoopExpression(binary.left, entry);
       this.scanLoopExpression(binary.right, entry);
+    } else if (expression instanceof ConditionalExpr) {
+      const conditional = expression as ConditionalExpr;
+      this.scanLoopExpression(conditional.condition, entry);
+      this.scanLoopExpression(conditional.consequent, entry);
+      this.scanLoopExpression(conditional.alternate, entry);
     } else if (expression instanceof UnaryExpr) {
       this.scanLoopExpression((expression as UnaryExpr).expr, entry);
     } else if (expression instanceof AssertionExpr) {
@@ -1208,7 +1227,8 @@ export class TypeChecker {
     if (bodyScope !== undefined) {
       const parent = bodyScope.parent();
       if (parent !== null) {
-        parent.defineReplace(fos.varName, new VariableSymbol(fos.varName, varType, false, null, null));
+        parent.defineReplace(fos.varName, new VariableSymbol(fos.varName, varType, false, null, null,
+          fos.isConst, fos.span.range()));
       }
     }
 
@@ -1507,6 +1527,9 @@ export class TypeChecker {
     if (expr instanceof BinaryExpr) {
       return this.checkBinary(expr);
     }
+    if (expr instanceof ConditionalExpr) {
+      return this.checkConditional(expr);
+    }
     if (expr instanceof UnaryExpr) {
       return this.checkUnary(expr);
     }
@@ -1779,6 +1802,111 @@ export class TypeChecker {
     this.binaryOperatorError(DiagnosticCode.E3007, "Invalid operand types for '" + TypeChecker.opSymbol(op)
       + "': " + TypeChecker.typeName(leftType) + ' and ' + TypeChecker.typeName(rightType),
       bin.span, bin, leftType, rightType, 'operator.arithmetic.operands', 'number operands', ['number, number']);
+    return TypeErrorType.INSTANCE;
+  }
+
+  private checkConditional(conditional: ConditionalExpr): DealType {
+    const context = this.expectedType;
+    const condition = this.checkWithoutContext(conditional.condition);
+    if (condition !== TypeErrorType.INSTANCE && !(condition instanceof TypeBoolean)) {
+      this.conditionError('Conditional', condition, conditional.condition.span);
+    }
+    const entry = this.narrowing.branch();
+    const declaration = this.contextualClassDecl;
+    const reverse = context === null
+      && (conditional.consequent instanceof ArrayLiteralExpr
+        || conditional.consequent instanceof ObjectLiteralExpr)
+      && (!(conditional.alternate instanceof ArrayLiteralExpr
+          || conditional.alternate instanceof ObjectLiteralExpr)
+        || TypeChecker.literalNeedsContext(conditional.consequent)
+          && !TypeChecker.literalNeedsContext(conditional.alternate));
+    const first = reverse ? conditional.alternate : conditional.consequent;
+    const second = reverse ? conditional.consequent : conditional.alternate;
+
+    this.narrowing = entry.branch();
+    this.narrowCondition(conditional.condition, !reverse);
+    this.expectedType = context;
+    const firstType = this.checkExpression(first);
+    const selected = this.narrowing;
+
+    this.narrowing = entry.branch();
+    this.narrowCondition(conditional.condition, reverse);
+    this.expectedType = context;
+    this.contextualClassDecl = declaration;
+    if (context === null
+        && (second instanceof ArrayLiteralExpr || second instanceof ObjectLiteralExpr)
+        && (firstType instanceof TypeArray || firstType instanceof TypeClass
+          || firstType instanceof TypeTable)) {
+      this.expectedType = firstType;
+      this.contextualClassDecl = this.exactClassDecls.get(first) ?? null;
+    }
+    const secondType = this.checkExpression(second);
+    selected.merge(this.narrowing);
+    this.narrowing = selected;
+    this.expectedType = context;
+    this.contextualClassDecl = declaration;
+    return reverse
+      ? this.conditionalResult(secondType, firstType, context, conditional.span)
+      : this.conditionalResult(firstType, secondType, context, conditional.span);
+  }
+
+  private static literalNeedsContext(expression: ExpressionNode): boolean {
+    if (expression instanceof ObjectLiteralExpr) {
+      return true;
+    }
+    return expression instanceof ArrayLiteralExpr
+      && (expression.elements.length === 0
+        || expression.elements.some((element: ExpressionNode): boolean =>
+          TypeChecker.literalNeedsContext(element)));
+  }
+
+  private conditionalResult(consequent: DealType, alternate: DealType,
+                            context: DealType | null, span: Span): DealType {
+    if (consequent === TypeErrorType.INSTANCE || alternate === TypeErrorType.INSTANCE) {
+      return TypeErrorType.INSTANCE;
+    }
+    if (Types.equals(consequent, alternate)) {
+      return consequent;
+    }
+    if (consequent instanceof TypeVoid || alternate instanceof TypeVoid) {
+      this.error(DiagnosticCode.E3006, 'Void conditional branches must both return void', span);
+      return TypeErrorType.INSTANCE;
+    }
+    if (consequent instanceof TypeUnknown || alternate instanceof TypeUnknown) {
+      return TypeUnknown.INSTANCE;
+    }
+    if (consequent instanceof TypeNull) {
+      return Types.withNullish(alternate, false, false);
+    }
+    if (alternate instanceof TypeNull) {
+      return Types.withNullish(consequent, false, false);
+    }
+    if (consequent instanceof TypeUndefined) {
+      return Types.withNullish(alternate, true, false);
+    }
+    if (alternate instanceof TypeUndefined) {
+      return Types.withNullish(consequent, true, false);
+    }
+    const leftBase = consequent instanceof TypeNullable ? consequent.inner : consequent;
+    const rightBase = alternate instanceof TypeNullable ? alternate.inner : alternate;
+    if (Types.equals(leftBase, rightBase)) {
+      let result = leftBase;
+      if ((consequent instanceof TypeNullable && consequent.admitsNull)
+          || (alternate instanceof TypeNullable && alternate.admitsNull)) {
+        result = Types.withNullish(result, false, false);
+      }
+      if ((consequent instanceof TypeNullable && consequent.admitsUndefined)
+          || (alternate instanceof TypeNullable && alternate.admitsUndefined)) {
+        result = Types.withNullish(result, true, false);
+      }
+      return result;
+    }
+    this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E3006,
+      'Incompatible conditional branches: ' + TypeChecker.typeName(consequent)
+        + ' and ' + TypeChecker.typeName(alternate), span.range())
+      .withFacts(new DiagnosticFacts('conditional.incompatible-branches',
+        'conditional', TypeChecker.typeName(consequent), TypeChecker.typeName(alternate),
+        ['Choose branches with identical or permitted nullish types, or supply an intentional compatible target type.'])));
     return TypeErrorType.INSTANCE;
   }
 
@@ -2169,8 +2297,28 @@ export class TypeChecker {
       const namespace = obj as IdentifierExpr;
       const builtinNamespaces = ['Object', 'Array', 'String', 'Number', 'JSON', 'Math', 'Date', 'console'];
       const binding = this.resolveVisibleBinding(namespace.name);
+      const numberPredicate = namespace.name === 'Number'
+        && (mae.field === 'isFinite' || mae.field === 'isNaN');
+      const mathFloor = namespace.name === 'Math' && mae.field === 'floor';
+      if (numberPredicate && (binding === null || binding instanceof IntrinsicSymbol)) {
+        if (this.directBuiltinCall === null || mae !== this.directBuiltinCall.callee) {
+          this.builtinDirectOnlyError(mae.span, 'Number.' + mae.field);
+          return TypeErrorType.INSTANCE;
+        }
+        this.typeMap.set(obj, TypeTable.INSTANCE);
+        return new TypeFunc([TypeUnknown.INSTANCE], TypeBoolean.INSTANCE, false);
+      }
+      if (mathFloor && (binding === null || binding instanceof IntrinsicSymbol)) {
+        if (this.directBuiltinCall === null || mae !== this.directBuiltinCall.callee) {
+          this.builtinDirectOnlyError(mae.span, 'Math.floor');
+          return TypeErrorType.INSTANCE;
+        }
+        this.typeMap.set(obj, TypeTable.INSTANCE);
+        return new TypeFunc([TypeNumber.INSTANCE], TypeNumber.INSTANCE, false);
+      }
       if (builtinNamespaces.indexOf(namespace.name) >= 0
           && (binding === null || binding instanceof IntrinsicSymbol)
+          && !numberPredicate && !mathFloor
           && !(namespace.name === 'console' && (mae.field === 'log' || mae.field === 'error'))) {
         const members = TypeChecker.builtinNamespaceMembers(namespace.name);
         const supported = members.length === 0 ? 'no namespace members' : members.join(', ');
@@ -2228,6 +2376,13 @@ export class TypeChecker {
 
     const field = mae.field;
 
+    if (objType instanceof TypeArray && field === 'push') {
+      if (this.directBuiltinCall === null || mae !== this.directBuiltinCall.callee) {
+        this.receiverDirectOnlyError(mae.span, 'Array.push');
+        return TypeErrorType.INSTANCE;
+      }
+      return new TypeFunc([objType.element], TypeNumber.INSTANCE, false);
+    }
     if ((objType instanceof TypeArray || objType instanceof TypeString) && field === 'length') {
       return TypeNumber.INSTANCE;
     }
@@ -2838,12 +2993,16 @@ export class TypeChecker {
 
   private checkAssignmentExpr(assign: AssignmentExpr): DealType {
     const target = assign.target;
+    const compound = assign.operator !== AssignmentOperator.ASSIGN;
     const savedMode = this.assignmentTargetMode;
-    this.assignmentTargetMode = true;
+    this.assignmentTargetMode = !compound;
     const targetType = this.checkExpression(target);
     this.assignmentTargetMode = savedMode;
 
     let declaredTarget = targetType;
+    if (compound) {
+      this.assignmentReads.set(assign, targetType);
+    }
     if (target instanceof IdentifierExpr) {
       const declared = this.declaredTypeOf(target.name);
       if (declared !== null && declared !== TypeErrorType.INSTANCE) {
@@ -2860,6 +3019,12 @@ export class TypeChecker {
         this.mutationError(DiagnosticCode.E3017, 'Assignment requires a variable binding', target.span,
           'mutation.non-variable', 'assignment', 'mutable variable binding', target.name,
           declaration === null ? null : declaration.range());
+        readOnlyTarget = true;
+      } else if (binding.isConst) {
+        this.mutationError(DiagnosticCode.E3017,
+          "Cannot reassign const binding '" + target.name + "'", target.span,
+          'mutation.const-reassignment', 'assignment', 'mutable variable binding',
+          'const ' + target.name, binding.declarationRange);
         readOnlyTarget = true;
       }
     }
@@ -2887,7 +3052,7 @@ export class TypeChecker {
 
     const savedExpected = this.expectedType;
     const savedContextualClass = this.contextualClassDecl;
-    if (declaredTarget !== null && declaredTarget !== TypeErrorType.INSTANCE
+    if (!compound && declaredTarget !== null && declaredTarget !== TypeErrorType.INSTANCE
         && !(declaredTarget instanceof TypeTable)) {
       this.expectedType = declaredTarget;
     }
@@ -2900,10 +3065,21 @@ export class TypeChecker {
           : TypeChecker.exactAnnotationClassSymbol(this.currentScope, targetSym.declaredType);
       }
     }
-    const valueType = this.checkContextualReadPosition(assign.value);
+    let valueType = this.checkContextualReadPosition(assign.value);
     this.expectedType = savedExpected;
     this.contextualClassDecl = savedContextualClass;
 
+    if (compound && valueType !== TypeErrorType.INSTANCE && targetType !== TypeErrorType.INSTANCE) {
+      const valid = Types.equals(targetType, valueType)
+        && targetType instanceof TypeNumber;
+      if (!valid) {
+        this.error(DiagnosticCode.E3010, "Invalid operand types for '" + assign.operator.text
+          + "': " + TypeChecker.typeName(targetType) + ' and ' + TypeChecker.typeName(valueType),
+          assign.span);
+        return TypeErrorType.INSTANCE;
+      }
+      valueType = targetType;
+    }
     if (valueType === TypeErrorType.INSTANCE || targetType === TypeErrorType.INSTANCE) {
       return TypeErrorType.INSTANCE;
     }
@@ -3442,6 +3618,20 @@ export class TypeChecker {
                                 facts: DiagnosticFacts | null): void {
     const diagnostic = CompilerDiagnostic.error(code, message, span.range());
     this.diagnostics.push(facts === null ? diagnostic : diagnostic.withFacts(facts));
+  }
+
+  private receiverDirectOnlyError(span: Span, selected: string): void {
+    const guidance = [
+      'This selected builtin/receiver operation is not a first-class function value. '
+        + 'If a callable value is intended, explicitly declare a wrapper with chosen '
+        + 'parameter/result annotations and invoke the operation directly inside it; '
+        + 'no wrapper signature or capture behavior is inferred. '
+        + 'See docs/spec-v1.6.md#function-values-calls-and-wrappers.'
+    ];
+    const facts = new DiagnosticFacts('call.receiver-direct-only', 'call.form',
+      'direct invocation', selected, guidance);
+    this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E3001,
+      'Receiver intrinsics support direct calls only', span.range()).withFacts(facts));
   }
 
   private builtinDirectOnlyError(span: Span, selected: string): void {

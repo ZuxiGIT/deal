@@ -10,6 +10,7 @@ export class TokenType {
 
   // -- Keywords --
   static readonly LET: TokenType = new TokenType('LET');
+  static readonly CONST: TokenType = new TokenType('CONST');
   static readonly CLASS: TokenType = new TokenType('CLASS');
   static readonly FUNCTION: TokenType = new TokenType('FUNCTION');
   static readonly ASYNC: TokenType = new TokenType('ASYNC');
@@ -47,6 +48,7 @@ export class TokenType {
   // -- Operators --
   static readonly PLUS: TokenType = new TokenType('PLUS');
   static readonly MINUS: TokenType = new TokenType('MINUS');
+  static readonly INCREMENT: TokenType = new TokenType('INCREMENT');
   static readonly DECREMENT: TokenType = new TokenType('DECREMENT');
   static readonly STAR: TokenType = new TokenType('STAR');
   static readonly SLASH: TokenType = new TokenType('SLASH');

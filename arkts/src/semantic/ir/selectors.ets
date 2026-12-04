@@ -80,6 +80,7 @@ export class ControlSelector {
   }
 
   static readonly IF: ControlSelector = new ControlSelector('IF');
+  static readonly CONDITIONAL: ControlSelector = new ControlSelector('CONDITIONAL');
   static readonly LOGICAL_AND: ControlSelector = new ControlSelector('LOGICAL_AND');
   static readonly LOGICAL_OR: ControlSelector = new ControlSelector('LOGICAL_OR');
   static readonly WHILE: ControlSelector = new ControlSelector('WHILE');
@@ -331,6 +332,8 @@ export class StdlibFunctionId implements ClosedSelector {
   static readonly MATH_CEIL: StdlibFunctionId = new StdlibFunctionId('MATH_CEIL');
   static readonly MATH_SQRT: StdlibFunctionId = new StdlibFunctionId('MATH_SQRT');
   static readonly MATH_ABS_NUMBER: StdlibFunctionId = new StdlibFunctionId('MATH_ABS_NUMBER');
+  static readonly NUMBER_IS_FINITE: StdlibFunctionId = new StdlibFunctionId('NUMBER_IS_FINITE');
+  static readonly NUMBER_IS_NAN: StdlibFunctionId = new StdlibFunctionId('NUMBER_IS_NAN');
   static readonly TIME_NOW_MILLIS: StdlibFunctionId = new StdlibFunctionId('TIME_NOW_MILLIS');
 
   static readonly RESERVED_NAMES: string[] = [];

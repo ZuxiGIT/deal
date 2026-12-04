@@ -26,6 +26,7 @@ export class Lexer {
   private static buildKeywords(): Map<string, TokenType> {
     const m = new Map<string, TokenType>();
     m.set('let', TokenType.LET);
+    m.set('const', TokenType.CONST);
     m.set('class', TokenType.CLASS);
     m.set('function', TokenType.FUNCTION);
     m.set('async', TokenType.ASYNC);
@@ -808,17 +809,17 @@ export class Lexer {
     }
     if (c === 0x2B) {
       this.bump();
+      if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x2B) {
+        this.bump();
+        return this.makeToken(TokenType.INCREMENT, '++');
+      }
       return this.makeToken(TokenType.PLUS, '+');
     }
     if (c === 0x2D) {
       this.bump();
       if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x2D) {
-        if (this.v16Syntax) {
-          this.bump();
-          return this.makeToken(TokenType.DECREMENT, '--');
-        }
-        this.error(DiagnosticCode.E1042, "Adjacent '-' tokens require whitespace or a comment",
-          this.tokenStartRange());
+        this.bump();
+        return this.makeToken(TokenType.DECREMENT, '--');
       }
       return this.makeToken(TokenType.MINUS, '-');
     }

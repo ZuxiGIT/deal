@@ -1048,7 +1048,7 @@ export class JsEmitterSession {
     } else {
       const length = this.normalizeLengthSlot(payload.slot);
       this.emitLine('if (!Number.isInteger(' + index + ') || ' + index + ' < 0 || ' + index
-        + ' >= ' + length + ') { $rt.fail("E8002", "array index out of bounds", '
+        + ' >= ' + length + ') { $rt.arrayReadFailure(' + index + ', ' + length + ', '
         + JsEmitterSession.spanArgs(boundary as SemanticOp) + '); }');
       this.emitLine(target + ' = $rt.arrayAt(' + container + ', ' + index + ', '
         + (this.isNumberDescriptor(op.resultType) ? 'true' : 'false') + ');');
@@ -1489,8 +1489,8 @@ export class JsEmitterSession {
       const index = this.chainIndexSlot(chain);
       const length = this.chainLengthSlot(chain);
       this.emitLine('if (!Number.isInteger(' + index + ') || ' + index + ' < 0 || ' + index
-        + ' > ' + length + ') { $rt.fail("E8002", "array index out of bounds", '
-        + JsEmitterSession.spanArgs(boundary) + '); }');
+        + ' > ' + length + ') { $rt.arrayPositionFailure(' + index + ', ' + length
+        + ', "write-range", ' + JsEmitterSession.spanArgs(boundary) + '); }');
       this.emitLine(input + ' = $rt.checkType('
         + JsEmitterSession.jsString(payload.descriptor.canonicalSpecText()) + ', ' + input + ', '
         + JsEmitterSession.spanArgs(boundary) + ');');
@@ -1498,8 +1498,8 @@ export class JsEmitterSession {
       const index = this.chainIndexSlot(chain);
       const length = this.chainLengthSlot(chain);
       this.emitLine('if (!Number.isInteger(' + index + ') || ' + index + ' < 0 || ' + index
-        + ' > ' + length + ') { $rt.fail("E8002", "array index out of bounds", '
-        + JsEmitterSession.spanArgs(boundary) + '); }');
+        + ' > ' + length + ') { $rt.arrayPositionFailure(' + index + ', ' + length
+        + ', "delete-range", ' + JsEmitterSession.spanArgs(boundary) + '); }');
     } else {
       const checked = '$rt.checkType('
         + JsEmitterSession.jsString(payload.descriptor.canonicalSpecText()) + ', ' + input + ', '
@@ -1879,6 +1879,24 @@ export class JsEmitterSession {
       this.emitLine('}');
       return;
     }
+    if (payload.selector === ControlSelector.CONDITIONAL) {
+      if (payload.selectedValue === null || payload.alternateValue === null
+          || payload.alternateBlock === null) {
+        throw new Error('conditional branch payload incomplete');
+      }
+      this.emitLine('if (' + condition + ') {');
+      this.indent++;
+      this.emitBlockContent(unit, payload.selectedBlock);
+      this.emitLine(this.slotOf(op) + ' = ' + JsEmitterSession.slot(payload.selectedValue) + ';');
+      this.indent--;
+      this.emitLine('} else {');
+      this.indent++;
+      this.emitBlockContent(unit, payload.alternateBlock);
+      this.emitLine(this.slotOf(op) + ' = ' + JsEmitterSession.slot(payload.alternateValue) + ';');
+      this.indent--;
+      this.emitLine('}');
+      return;
+    }
     const target = this.slotOf(op);
     this.emitLine(target + ' = ' + condition + ';');
     this.emitLine(payload.selector === ControlSelector.LOGICAL_AND
@@ -2148,6 +2166,12 @@ export class JsEmitterSession {
         || payload.function === StdlibFunctionId.CONSOLE_ERROR) {
       this.emitLine('console.' + row.exportName + '(' + callArguments[0] + ');');
       this.emitLine(this.slotOf(op) + ' = undefined;');
+    } else if (payload.function === StdlibFunctionId.NUMBER_IS_FINITE
+        || payload.function === StdlibFunctionId.NUMBER_IS_NAN) {
+      this.emitLine(this.slotOf(op) + ' = Number.' + row.exportName + '('
+        + callArguments[0] + ');');
+    } else if (payload.function === StdlibFunctionId.MATH_FLOOR) {
+      this.emitLine(this.slotOf(op) + ' = Math.floor(' + callArguments[0] + ');');
     } else if (payload.function === StdlibFunctionId.STRING_TO_NUMBER) {
       this.emitLine(this.slotOf(op) + ' = Number(' + callArguments[0] + ');');
     } else if (payload.function === StdlibFunctionId.STRING_LENGTH

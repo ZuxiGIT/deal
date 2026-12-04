@@ -48,7 +48,7 @@ import { AsyncTokenId, AsyncTokenCanonical, AsyncTokenAlias, AsyncTokenOwner, As
 import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind, IterationMode, ParameterBoundaryMode } from './ir/ir-enums';
 import {
   ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
-  UnaryExpr, BinaryExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
+  UnaryExpr, BinaryExpr, ConditionalExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
   ForOfStatement, DeleteStatement, VariableDeclaration, ArrayLiteralExpr, ObjectLiteralExpr,
@@ -56,7 +56,7 @@ import {
   IndexExpr, MemberAccessExpr, ReturnStatement, CallExpr, AssignmentExpr, FunctionDeclaration,
   ClassDeclaration, ExportDeclaration, ImportDeclaration, Parameter, ClassField, TypeNode,
   NamedType, QualifiedType, ArrayTypeNode, NullableType, FunctionTypeNode, InstanceofExpr,
-  HasExpr
+  HasExpr, AssignmentOperator
 } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { Span } from '../ast/nodes';
@@ -72,7 +72,7 @@ import {
   TypeUndefined, TypeNull, TypeUnknown, TypeVoid, TypeFunc, TypeClass, Types
 } from '../types/types';
 import {
-  DescFunc, DescUndefined, DescVoid, DescNull, DescBoolean, DescString, DescClass,
+  DescFunc, DescUndefined, DescVoid, DescNull, DescBoolean, DescString, DescClass, DescArray,
   RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import {
@@ -541,6 +541,8 @@ export class ModuleLowerer {
   private readonly chainParents: OpId[] = [];
   private hostClassLayouts: Map<string, ClassLayout> = new Map<string, ClassLayout>();
   private readonly variableBindings: Map<Object, BindingId> = new Map<Object, BindingId>();
+  private readonly syntheticTypes: Map<Object, DealType> = new Map<Object, DealType>();
+  private readonly optionalValues: Map<ExpressionNode, BindingId> = new Map<ExpressionNode, BindingId>();
   private readonly bindingCore: boolean;
   private readonly closureCore: boolean;
   private readonly groupCore: boolean;
@@ -862,6 +864,10 @@ export class ModuleLowerer {
   }
 
   private checkedType(expr: Object): DealType {
+    const synthetic = this.syntheticTypes.get(expr);
+    if (synthetic !== undefined) {
+      return synthetic;
+    }
     const type = this.checks.typeMap.get(expr as ExpressionNode);
     if (type === undefined || type === null) {
       throw new Error('checked type missing (a missing checker fact is a producer '
@@ -1128,7 +1134,36 @@ export class ModuleLowerer {
   }
 
   private lowerOperand(expr: ExpressionNode, slot: ValueId | null): ValueId {
-    return this.lowerExpressionCore(expr, slot);
+    const saved = this.optionalValues.get(expr);
+    const value = saved !== undefined
+      ? this.emitBuiltinLoad(saved, this.valueDescriptorOf(this.checkedType(expr)),
+        expr.span, slot)
+      : this.lowerExpressionCore(expr, slot);
+    return this.emitNarrowedReadCheck(expr, value, slot);
+  }
+
+  private emitNarrowedReadCheck(expr: ExpressionNode, value: ValueId,
+                                slot: ValueId | null): ValueId {
+    if (!this.checks.narrowedReads.has(expr)
+        || expr instanceof MemberAccessExpr || expr instanceof IndexExpr) {
+      return value;
+    }
+    const descriptor = this.valueDescriptorOf(this.checkedType(expr));
+    if (descriptor instanceof DescFunc) {
+      return this.emitNarrowedConditionCheck(expr, value);
+    }
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(expr.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const admitted = slot !== null ? slot
+      : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    this.emit(this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.NARROWED_READ, descriptor, value,
+        new RuntimeValidation('runtime-validation')),
+      admitted, descriptor, [value], [descriptor],
+      ModuleLowerer.descriptorKindPolicy(descriptor), origin));
+    return admitted;
   }
 
   private lowerConst(literal: LiteralExpr, slot: ValueId | null): ValueId {
@@ -1231,6 +1266,56 @@ export class ModuleLowerer {
       new StringConcatPayload([left, right]), [], [],
       binary.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeString.INSTANCE),
       FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerConditional(conditional: ConditionalExpr, slot: ValueId | null): ValueId {
+    const condition = this.lowerOperand(conditional.condition, null);
+    const selectedBlock = this.allocateBlock();
+    const alternateBlock = this.allocateBlock();
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const mark = this.emitTarget().length;
+    let left: ValueId;
+    let right: ValueId;
+    this.pushBlockParent(opId);
+    this.pushBlock(selectedBlock);
+    try {
+      left = this.lowerConditionalArm(conditional.consequent, this.checkedType(conditional), opId);
+    } finally {
+      this.popBlock();
+    }
+    this.pushBlock(alternateBlock);
+    try {
+      right = this.lowerConditionalArm(conditional.alternate, this.checkedType(conditional), opId);
+    } finally {
+      this.popBlock();
+      this.popBlockParent();
+    }
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(conditional.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const target = this.valueDescriptorOf(this.checkedType(conditional));
+    this.emitAt(mark, this.buildOpWith(opId, SemanticOpKind.BRANCH,
+      new BranchPayload(ControlSelector.CONDITIONAL, condition, selectedBlock,
+        alternateBlock, left, right),
+      result, target, [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.registerDynamicMaterialization(result, opId, target);
+    return result;
+  }
+
+  private lowerConditionalArm(arm: ExpressionNode, resultType: DealType,
+                              owner: OpId): ValueId {
+    const target = this.valueDescriptorOf(resultType);
+    if (!(target instanceof DescFunc)) {
+      return this.lowerOperand(arm, null);
+    }
+    const value = this.lowerOperand(arm, null);
+    this.emitNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.CONDITIONAL_BRANCH, target, value,
+        new RuntimeValidation('runtime-validation')),
+      arm.span, FailurePolicyId.FUNCTION_SIGNATURE,
+      SourceOriginKind.SYNTHETIC, owner);
+    return value;
   }
 
   private lowerLogicalBranch(binary: BinaryExpr, slot: ValueId | null): ValueId {
@@ -1362,6 +1447,9 @@ export class ModuleLowerer {
       }
       throw new Error('binary selector outside the closed rows (producer defect)');
     }
+    if (expr instanceof ConditionalExpr) {
+      return this.lowerConditional(expr as ConditionalExpr, slot);
+    }
     if (expr instanceof TemplateLiteralExpr) {
       return this.lowerTemplate(expr, slot);
     }
@@ -1430,7 +1518,8 @@ export class ModuleLowerer {
   }
 
   private emitNarrowedConditionCheck(expr: ExpressionNode, value: ValueId): ValueId {
-    if (!this.checks.narrowedReads.has(expr)) {
+    if (!this.checks.narrowedReads.has(expr)
+        || expr instanceof MemberAccessExpr || expr instanceof IndexExpr) {
       return value;
     }
     const descriptor = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(expr));
@@ -1850,6 +1939,31 @@ export class ModuleLowerer {
       FailurePolicyId.NO_DEAL_FAILURE, slot);
     this.registerDynamicMaterialization(value, this.producerOpId(value), descriptor);
     return value;
+  }
+
+  private emitBuiltinBinding(value: ValueId, descriptor: RuntimeDescriptor,
+                             span: Span): BindingId {
+    const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(binding, this.currentBlock(), true, BindingCellKind.DIRECT, 0),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitNullOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.VARIABLE_DECLARATION, descriptor, value,
+        new RuntimeValidation('runtime-validation')), span,
+      FailurePolicyId.TYPE_DESCRIPTOR, SourceOriginKind.SYNTHETIC, null);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(binding, 0, value), span, FailurePolicyId.NO_DEAL_FAILURE);
+    return binding;
+  }
+
+  private emitBuiltinBindingValue(value: ValueId, span: Span): BindingId {
+    const binding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(binding, this.currentBlock(), true, BindingCellKind.DIRECT, 0),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(binding, 0, value), span, FailurePolicyId.NO_DEAL_FAILURE);
+    return binding;
   }
 
   private saveRecordOperand(value: ValueId, descriptor: RuntimeDescriptor,
@@ -2797,6 +2911,19 @@ export class ModuleLowerer {
             && this.currentCheckerScope().resolve(namespace.name) === null) {
           return this.lowerBuiltinConsole(call, slot, access.field);
         }
+        const namespaceSymbol = this.currentCheckerScope().resolve(namespace.name);
+        if (namespace.name === 'Number'
+            && (access.field === 'isFinite' || access.field === 'isNaN')
+            && (namespaceSymbol === null || namespaceSymbol instanceof IntrinsicSymbol)) {
+          return this.lowerBuiltinNumberPredicate(call, slot, access.field);
+        }
+        if (namespace.name === 'Math' && access.field === 'floor'
+            && (namespaceSymbol === null || namespaceSymbol instanceof IntrinsicSymbol)) {
+          return this.lowerBuiltinSingleArgument(call, slot, StdlibFunctionId.MATH_FLOOR);
+        }
+      }
+      if (this.checkedType(access.obj) instanceof TypeArray && access.field === 'push') {
+        return this.lowerArrayPush(call, access, this.checkedType(access.obj) as TypeArray, slot);
       }
     }
     const dynamicCallee = this.lowerExpressionCore(call.callee, null);
@@ -3283,24 +3410,109 @@ export class ModuleLowerer {
     return this.emitStdlibAlgorithm(entry, args, call.span, slot);
   }
 
-  private lowerIntrinsicOperand(expr: ExpressionNode): ValueId {
-    const value = this.lowerOperand(expr, null);
-    if (!this.checks.narrowedReads.has(expr)
-        || expr instanceof MemberAccessExpr || expr instanceof IndexExpr) {
-      return value;
+  private lowerBuiltinNumberPredicate(call: CallExpr, slot: ValueId | null,
+                                      field: string): ValueId {
+    const entry = StdlibFunctionCatalog.forFunction(field === 'isFinite'
+      ? StdlibFunctionId.NUMBER_IS_FINITE : StdlibFunctionId.NUMBER_IS_NAN);
+    if (entry === null) {
+      throw new Error('the closed stdlib catalog does not carry Number.' + field);
     }
-    const descriptor = this.valueDescriptorOf(this.checkedType(expr));
+    const args: ValueId[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerOperand(call.args[i], null));
+    }
+    return this.emitStdlibAlgorithm(entry, args, call.span, slot);
+  }
+
+  private lowerBuiltinSingleArgument(call: CallExpr, slot: ValueId | null,
+                                      functionId: StdlibFunctionId): ValueId {
+    const entry = StdlibFunctionCatalog.forFunction(functionId);
+    if (entry === null) {
+      throw new Error('the closed stdlib catalog does not carry ' + functionId.name);
+    }
+    const args: ValueId[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerOperand(call.args[i], null));
+    }
+    return this.emitStdlibAlgorithm(entry, args, call.span, slot);
+  }
+
+  private lowerArrayPush(call: CallExpr, member: MemberAccessExpr, array: TypeArray,
+                         slot: ValueId | null): ValueId {
+    const span = call.span;
+    const descriptor = this.valueDescriptorOf(array);
+    if (!(descriptor instanceof DescArray)) {
+      throw new Error('array push receiver without an array descriptor (producer defect)');
+    }
+    const arrayDescriptor = descriptor as DescArray;
+    const receiver = this.lowerOperand(member.obj, null);
+    const argument = call.args[0];
+    const original = this.lowerOperand(argument, null);
+    const receiverBinding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    const valueBinding = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    const sourceDescriptor = this.valueDescriptorOf(this.checkedType(argument));
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(receiverBinding, this.currentBlock(), true,
+        BindingCellKind.DIRECT, 0), span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(valueBinding, this.currentBlock(), true,
+        BindingCellKind.DIRECT, 0), span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(receiverBinding, 0, receiver), span,
+      FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(valueBinding, 0, original), span,
+      FailurePolicyId.NO_DEAL_FAILURE);
+    const chain = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const children: OpId[] = [];
+    let container: ValueId;
+    let value: ValueId;
+    this.chainParents.push(chain);
+    try {
+      container = this.emitBuiltinLoad(receiverBinding, descriptor, span, null);
+      children.push(this.producerOpId(container));
+      const index = this.emitChainChildOp(SemanticOpKind.ARRAY_LENGTH,
+        new ArrayLengthPayload(container), span,
+        ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      children.push(this.producerOpId(index));
+      value = this.emitBuiltinLoad(valueBinding, sourceDescriptor, argument.span, null);
+      children.push(this.producerOpId(value));
+      const length = this.emitChainChildOp(SemanticOpKind.ARRAY_LENGTH,
+        new ArrayLengthPayload(container), span,
+        ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      children.push(this.producerOpId(length));
+      const position = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+        new IndexNormalizePayload(IndexMode.ARRAY_WRITE, index, length), span,
+        ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+        FailurePolicyId.NO_DEAL_FAILURE);
+      children.push(this.producerOpId(position));
+      children.push(this.emitNullOp(SemanticOpKind.BOUNDARY,
+        new BoundaryPayload(BoundaryKind.ARRAY_ELEMENT_ASSIGNMENT,
+          arrayDescriptor.element, value, new RuntimeValidation('runtime-validation')),
+        span, FailurePolicyId.ARRAY_WRITE_BOUNDS_THEN_ELEMENT,
+        SourceOriginKind.SYNTHETIC, chain));
+      children.push(this.emitNullOp(SemanticOpKind.INDEX_WRITE,
+        new IndexWritePayload(container, position, value), span,
+        FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC, chain));
+    } finally {
+      this.chainParents.pop();
+    }
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
-    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
-    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(expr.span),
-      SourceOriginKind.USER, anchor, this.currentParent());
-    const admitted = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
-    this.emit(this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
-      new BoundaryPayload(BoundaryKind.NARROWED_READ, descriptor, value,
-        new RuntimeValidation('runtime-validation')),
-      admitted, descriptor, [value], [descriptor],
-      ModuleLowerer.descriptorKindPolicy(descriptor), origin));
-    return admitted;
+    this.emit(this.buildOpWith(chain, SemanticOpKind.ASSIGN,
+      new AssignPayload(AssignTargetKind.ARRAY_SLOT, children), value,
+      sourceDescriptor, [], [], FailurePolicyId.NO_DEAL_FAILURE,
+      new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+        SourceOriginKind.SYNTHETIC, anchor, this.currentParent())));
+    return this.emitValueOpSlot(SemanticOpKind.ARRAY_LENGTH,
+      new ArrayLengthPayload(container), span,
+      ContainerPayloadDescriptors.resultDescriptorOf(TypeNumber.INSTANCE),
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerIntrinsicOperand(expr: ExpressionNode): ValueId {
+    return this.lowerOperand(expr, null);
   }
 
   private emitStdlibAlgorithm(entry: StdlibCatalogEntry, args: ValueId[], span: Span,
@@ -3436,9 +3648,80 @@ export class ModuleLowerer {
     return value;
   }
 
+  private lowerCompoundAssignment(assignment: AssignmentExpr, slot: ValueId | null): ValueId {
+    const target = assignment.target;
+    const readType = this.checks.assignmentReads.get(assignment);
+    if (readType === undefined) {
+      throw new Error('compound assignment without its checked read type');
+    }
+    const saved: Map<ExpressionNode, BindingId> = new Map<ExpressionNode, BindingId>();
+    const previous: Map<ExpressionNode, BindingId> = new Map<ExpressionNode, BindingId>();
+    try {
+      if (target instanceof MemberAccessExpr) {
+        const receiver = this.lowerOperand(target.obj, null);
+        saved.set(target.obj, this.emitBuiltinBindingValue(receiver, target.obj.span));
+      } else if (target instanceof IndexExpr) {
+        const receiver = this.lowerOperand(target.array, null);
+        saved.set(target.array, this.emitBuiltinBindingValue(receiver, target.array.span));
+        const key = this.lowerOperand(target.index, null);
+        saved.set(target.index, this.emitBuiltinBindingValue(key, target.index.span));
+      }
+      saved.forEach((binding: BindingId, expression: ExpressionNode): void => {
+        const prior = this.optionalValues.get(expression);
+        if (prior !== undefined) {
+          previous.set(expression, prior);
+        }
+        this.optionalValues.set(expression, binding);
+      });
+      try {
+        this.syntheticTypes.set(target, readType);
+        const old = this.lowerOperand(target, null);
+        this.syntheticTypes.delete(target);
+        const oldBinding = this.emitBuiltinBinding(old,
+          this.valueDescriptorOf(readType), target.span);
+        const oldExpr = new IdentifierExpr(target.span, '<compound-read>');
+        this.syntheticTypes.set(oldExpr, readType);
+        this.optionalValues.set(oldExpr, oldBinding);
+        const binary = new BinaryExpr(assignment.span, oldExpr,
+          assignment.operator.binary as BinaryOp, assignment.value);
+        this.syntheticTypes.set(binary, readType);
+        const store = new AssignmentExpr(assignment.span, target, binary);
+        this.syntheticTypes.set(store, readType);
+        try {
+          const updated = this.lowerAssignment(store,
+            assignment.operator.postfix() ? null : slot);
+          return assignment.operator.postfix()
+            ? this.emitBuiltinLoad(oldBinding, this.valueDescriptorOf(readType),
+              assignment.span, slot)
+            : updated;
+        } finally {
+          this.syntheticTypes.delete(store);
+          this.syntheticTypes.delete(binary);
+          this.syntheticTypes.delete(oldExpr);
+          this.optionalValues.delete(oldExpr);
+        }
+      } finally {
+        this.syntheticTypes.delete(target);
+        saved.forEach((binding: BindingId, expression: ExpressionNode): void => {
+          const prior = previous.get(expression);
+          if (prior !== undefined) {
+            this.optionalValues.set(expression, prior);
+          } else {
+            this.optionalValues.delete(expression);
+          }
+        });
+      }
+    } finally {
+      this.syntheticTypes.delete(target);
+    }
+  }
+
   private lowerAssignment(assignment: AssignmentExpr, slot: ValueId | null): ValueId {
     if (assignment === null) {
       throw new Error('assignment must not be null');
+    }
+    if (assignment.operator !== AssignmentOperator.ASSIGN) {
+      return this.lowerCompoundAssignment(assignment, slot);
     }
     const target = assignment.target;
     if (target instanceof IdentifierExpr) {
@@ -3500,7 +3783,7 @@ export class ModuleLowerer {
     let valueOp: OpId;
     let commitOp: OpId;
     try {
-      const container = this.lowerExpressionCore(access.obj, null);
+      const container = this.lowerOperand(access.obj, null);
       containerOp = this.chainChildOp(container);
       value = this.lowerExpressionCore(assignment.value, slot);
       valueOp = this.chainChildOp(value);
@@ -3765,7 +4048,7 @@ export class ModuleLowerer {
     let containerOp: OpId;
     let commitOp: OpId;
     try {
-      const container = this.lowerExpressionCore(access.obj, null);
+      const container = this.lowerOperand(access.obj, null);
       containerOp = this.chainChildOp(container);
       commitOp = this.emitNullOp(SemanticOpKind.FIELD_DELETE,
         new FieldDeletePayload(container, classId, access.field, null),
@@ -4126,6 +4409,11 @@ export class ModuleLowerer {
       ModuleLowerer.collectAssignedNamesExpr(b.right, assigned);
     } else if (expr instanceof UnaryExpr) {
       ModuleLowerer.collectAssignedNamesExpr((expr as UnaryExpr).expr, assigned);
+    } else if (expr instanceof ConditionalExpr) {
+      const conditional = expr as ConditionalExpr;
+      ModuleLowerer.collectAssignedNamesExpr(conditional.condition, assigned);
+      ModuleLowerer.collectAssignedNamesExpr(conditional.consequent, assigned);
+      ModuleLowerer.collectAssignedNamesExpr(conditional.alternate, assigned);
     } else if (expr instanceof CallExpr) {
       const c = expr as CallExpr;
       ModuleLowerer.collectAssignedNamesExpr(c.callee, assigned);
@@ -4755,6 +5043,11 @@ export class ModuleLowerer {
       ModuleLowerer.walkReferenceExpr(b.right, bound, references);
     } else if (expr instanceof UnaryExpr) {
       ModuleLowerer.walkReferenceExpr((expr as UnaryExpr).expr, bound, references);
+    } else if (expr instanceof ConditionalExpr) {
+      const conditional = expr as ConditionalExpr;
+      ModuleLowerer.walkReferenceExpr(conditional.condition, bound, references);
+      ModuleLowerer.walkReferenceExpr(conditional.consequent, bound, references);
+      ModuleLowerer.walkReferenceExpr(conditional.alternate, bound, references);
     } else if (expr instanceof CallExpr) {
       const c = expr as CallExpr;
       ModuleLowerer.walkReferenceExpr(c.callee, bound, references);

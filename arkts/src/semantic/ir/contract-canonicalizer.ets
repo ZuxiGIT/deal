@@ -16,7 +16,7 @@ import {
   DescBoolean, DescNumber, DescTable, DescClass, DescArray, DescNullable, DescFunc
 } from './runtime-descriptor';
 import {
-  ClosedSelector, UnarySelector, BinarySelector, StdlibFunctionId, BoundaryRealization,
+  ClosedSelector, UnarySelector, BinarySelector, ControlSelector, StdlibFunctionId, BoundaryRealization,
   RuntimeValidation, RepresentationProof, BindingGeneration, BindingImmutabilityProof,
   ExternalAsyncLink
 } from './selectors';
@@ -749,6 +749,16 @@ export class ContractSnapshotCanonicalizer {
     }
     if (payload instanceof BranchPayload) {
       const p = payload as BranchPayload;
+      if (p.selector === ControlSelector.CONDITIONAL) {
+        return obj([
+          e('alternateBlock', idJson(p.alternateBlock as BlockId)),
+          e('alternateValue', idJson(p.alternateValue as ValueId)),
+          e('condition', idJson(p.condition)),
+          e('selectedBlock', idJson(p.selectedBlock)),
+          e('selectedValue', idJson(p.selectedValue as ValueId)),
+          e('selector', str(p.selector.name))
+        ]);
+      }
       return obj([
         e('alternateBlock', p.alternateBlock === null ? nullv() : idJson(p.alternateBlock)),
         e('condition', idJson(p.condition)),

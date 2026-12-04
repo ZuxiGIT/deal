@@ -8,7 +8,7 @@ import {
   IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement, ForOfStatement,
   TryStatement, ExpressionNode, AssertionExpr, InstanceofExpr, FunctionExpr,
   CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
-  HasExpr, AssignmentExpr, BinaryExpr, UnaryExpr,
+  HasExpr, AssignmentExpr, BinaryExpr, UnaryExpr, ConditionalExpr,
   TemplateLiteralExpr, AwaitExpression
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
@@ -177,6 +177,11 @@ export class ModuleShapeValidator {
       ModuleShapeValidator.checkExpression(binary.right, diagnostics, isDeclarationFile);
     } else if (expression instanceof UnaryExpr) {
       ModuleShapeValidator.checkExpression((expression as UnaryExpr).expr, diagnostics, isDeclarationFile);
+    } else if (expression instanceof ConditionalExpr) {
+      const conditional = expression as ConditionalExpr;
+      ModuleShapeValidator.checkExpression(conditional.condition, diagnostics, isDeclarationFile);
+      ModuleShapeValidator.checkExpression(conditional.consequent, diagnostics, isDeclarationFile);
+      ModuleShapeValidator.checkExpression(conditional.alternate, diagnostics, isDeclarationFile);
     } else if (expression instanceof TemplateLiteralExpr) {
       const parts = (expression as TemplateLiteralExpr).parts;
       for (let i = 0; i < parts.length; i++) { ModuleShapeValidator.checkExpression(parts[i], diagnostics, isDeclarationFile); }

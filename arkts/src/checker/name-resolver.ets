@@ -8,7 +8,7 @@ import {
   FunctionDeclaration, VariableDeclaration, IfStatement, ElseIfBranch, ElseBlockBranch,
   WhileStatement, ForOfStatement, TryStatement, BreakStatement, ContinueStatement,
   ReturnStatement, ExpressionStatement, DeleteStatement, ThrowStatement, ImportDeclaration,
-  ExportDeclaration, Parameter, FunctionExpr, BinaryExpr, UnaryExpr, AssertionExpr,
+  ExportDeclaration, Parameter, FunctionExpr, BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr,
   InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
   HasExpr, AssignmentExpr, TemplateLiteralExpr, AwaitExpression, NamedType, QualifiedType,
   ArrayTypeNode, NullableType, FunctionTypeNode, FunctionTypeParam, Property, ProgramNode
@@ -402,6 +402,10 @@ export class NameResolver {
       this.walkExpression(expr.right);
     } else if (expr instanceof UnaryExpr) {
       this.walkExpression(expr.expr);
+    } else if (expr instanceof ConditionalExpr) {
+      this.walkExpression(expr.condition);
+      this.walkExpression(expr.consequent);
+      this.walkExpression(expr.alternate);
     } else if (expr instanceof AssertionExpr) {
       this.walkExpression(expr.value);
       this.resolveTypeNode(expr.target);
@@ -464,7 +468,8 @@ export class NameResolver {
     this.walkExpression(vd.initializer);
 
     this.define(this.currentScope, name,
-      new VariableSymbol(name, type, false, declaredClass, typeAnnotation), vd.span);
+      new VariableSymbol(name, type, false, declaredClass, typeAnnotation,
+        vd.isConst, vd.span.range()), vd.span);
   }
 
   declaredClassSymbolOf(tn: TypeNode): ClassSymbol | null {
@@ -605,7 +610,8 @@ export class NameResolver {
     this.currentScope = this.currentScope.enterScope();
 
     this.define(this.currentScope, fos.varName,
-      new VariableSymbol(fos.varName, varType, false, varDeclaredClass, forVarType), fos.span);
+      new VariableSymbol(fos.varName, varType, false, varDeclaredClass, forVarType,
+        fos.isConst, fos.span.range()), fos.span);
 
     this.loopDepth++;
     this.walkBlock(fos.body);

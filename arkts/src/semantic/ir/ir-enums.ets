@@ -120,6 +120,7 @@ export class BoundaryKind {
   static readonly JSON_FROM_FIELD: BoundaryKind = new BoundaryKind('JSON_FROM_FIELD');
   static readonly JSON_TO_FIELD: BoundaryKind = new BoundaryKind('JSON_TO_FIELD');
   static readonly NARROWED_READ: BoundaryKind = new BoundaryKind('NARROWED_READ');
+  static readonly CONDITIONAL_BRANCH: BoundaryKind = new BoundaryKind('CONDITIONAL_BRANCH');
 
   static readonly RESERVED_NAMES: string[] = [];
 

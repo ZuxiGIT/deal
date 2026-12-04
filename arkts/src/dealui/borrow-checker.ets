@@ -2,7 +2,7 @@ import {
   Span, StatementNode, ExpressionNode, TypeNode, Block, VariableDeclaration,
   ExpressionStatement, ReturnStatement, IfStatement, ElseIfBranch, ElseBlockBranch,
   WhileStatement, ForOfStatement, DeleteStatement, TryStatement, ThrowStatement,
-  AssignmentExpr, BinaryExpr, UnaryExpr, AssertionExpr, CallExpr, MemberAccessExpr,
+  AssignmentExpr, BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr, CallExpr, MemberAccessExpr,
   IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr, FunctionExpr, HasExpr,
   TemplateLiteralExpr, AwaitExpression, IdentifierExpr, LiteralExpr, NullLiteral,
   BooleanLiteral, NumberLiteral, StringLiteral, NamedType, QualifiedType,
@@ -368,6 +368,15 @@ class BorrowAnalyzer {
       this.expression((expression as BinaryExpr).right);
     } else if (expression instanceof UnaryExpr) {
       this.expression((expression as UnaryExpr).expr);
+    } else if (expression instanceof ConditionalExpr) {
+      const conditional = expression as ConditionalExpr;
+      this.expression(conditional.condition);
+      const yes = this.clone();
+      yes.expression(conditional.consequent);
+      const no = this.clone();
+      no.expression(conditional.alternate);
+      this.merge(yes);
+      this.merge(no);
     } else if (expression instanceof AssertionExpr) {
       this.expression((expression as AssertionExpr).value);
     } else if (expression instanceof CallExpr) {
@@ -532,6 +541,11 @@ class BorrowAnalyzer {
     if (expression instanceof UnaryExpr) {
       return this.origin((expression as UnaryExpr).expr);
     }
+    if (expression instanceof ConditionalExpr) {
+      const conditional = expression as ConditionalExpr;
+      return this.origin(conditional.consequent)
+        .merge(this.origin(conditional.alternate));
+    }
     if (expression instanceof CallExpr) {
       const call = expression as CallExpr;
       if (!resultShape.reference(this.owner.classes)) {
@@ -610,6 +624,7 @@ class BorrowAnalyzer {
       return this.expressionShape((expression as AwaitExpression).callee);
     }
     if (expression instanceof BinaryExpr || expression instanceof UnaryExpr
+        || expression instanceof ConditionalExpr
         || expression instanceof HasExpr || expression instanceof TemplateLiteralExpr) {
       return new Shape('string', 0, false);
     }

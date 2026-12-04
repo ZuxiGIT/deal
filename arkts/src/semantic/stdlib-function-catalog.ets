@@ -97,6 +97,10 @@ export class StdlibFunctionCatalog {
       [StdlibFunctionCatalog.NUMBER], StdlibFunctionCatalog.NUMBER),
     new StdlibCatalogEntry(StdlibFunctionId.MATH_ABS_NUMBER, 'std.math', 'absNumber',
       [StdlibFunctionCatalog.NUMBER], StdlibFunctionCatalog.NUMBER),
+    new StdlibCatalogEntry(StdlibFunctionId.NUMBER_IS_FINITE, 'builtin.number', 'isFinite',
+      [StdlibFunctionCatalog.UNKNOWN], StdlibFunctionCatalog.BOOLEAN),
+    new StdlibCatalogEntry(StdlibFunctionId.NUMBER_IS_NAN, 'builtin.number', 'isNaN',
+      [StdlibFunctionCatalog.UNKNOWN], StdlibFunctionCatalog.BOOLEAN),
     new StdlibCatalogEntry(StdlibFunctionId.TIME_NOW_MILLIS, 'std.time', 'nowMillis',
       [], StdlibFunctionCatalog.NUMBER)
   ];

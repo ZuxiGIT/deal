@@ -2,7 +2,7 @@
 // accumulated facts (typeMap, scopes, class provenance, narrowing, instanceof
 // targets) published to the lowering phase.
 
-import { ClassDeclaration, ExpressionNode, InstanceofExpr, StatementNode } from '../ast/nodes';
+import { AssignmentExpr, ClassDeclaration, ExpressionNode, InstanceofExpr, StatementNode } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DealType, TypeClass } from '../types/types';
 import { ClassSymbol, SymbolTable } from './symbols';
@@ -18,6 +18,7 @@ export class CheckResult {
   readonly narrowedReads: Set<ExpressionNode>;
   readonly declaredPropertyTypes: Map<ExpressionNode, DealType>;
   readonly instanceofTargets: Map<InstanceofExpr, TypeClass>;
+  readonly assignmentReads: Map<AssignmentExpr, DealType>;
 
   constructor(typeMap: Map<ExpressionNode, DealType>, symbolTable: SymbolTable,
               scopeMap: Map<StatementNode, SymbolTable>, diagnostics: CompilerDiagnostic[],
@@ -26,7 +27,8 @@ export class CheckResult {
               exactClassDeclarations: Map<ExpressionNode, ClassSymbol>,
               narrowedReads: Set<ExpressionNode>,
               instanceofTargets: Map<InstanceofExpr, TypeClass>,
-              declaredPropertyTypes: Map<ExpressionNode, DealType> = new Map<ExpressionNode, DealType>()) {
+              declaredPropertyTypes: Map<ExpressionNode, DealType> = new Map<ExpressionNode, DealType>(),
+              assignmentReads: Map<AssignmentExpr, DealType> = new Map<AssignmentExpr, DealType>()) {
     this.typeMap = typeMap;
     this.symbolTable = symbolTable;
     this.scopeMap = scopeMap;
@@ -37,5 +39,6 @@ export class CheckResult {
     this.narrowedReads = narrowedReads;
     this.declaredPropertyTypes = declaredPropertyTypes;
     this.instanceofTargets = instanceofTargets;
+    this.assignmentReads = assignmentReads;
   }
 }

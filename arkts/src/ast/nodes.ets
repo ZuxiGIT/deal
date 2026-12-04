@@ -113,6 +113,38 @@ export class UnaryOp {
   static readonly TYPEOF: UnaryOp = new UnaryOp('TYPEOF');
 }
 
+export class AssignmentOperator {
+  readonly name: string;
+  readonly text: string;
+  readonly binary: BinaryOp | null;
+
+  private constructor(name: string, text: string, binary: BinaryOp | null) {
+    this.name = name;
+    this.text = text;
+    this.binary = binary;
+  }
+
+  static readonly ASSIGN: AssignmentOperator = new AssignmentOperator('ASSIGN', '=', null);
+  static readonly PRE_INCREMENT: AssignmentOperator =
+    new AssignmentOperator('PRE_INCREMENT', '++', BinaryOp.ADD);
+  static readonly PRE_DECREMENT: AssignmentOperator =
+    new AssignmentOperator('PRE_DECREMENT', '--', BinaryOp.SUB);
+  static readonly POST_INCREMENT: AssignmentOperator =
+    new AssignmentOperator('POST_INCREMENT', '++', BinaryOp.ADD);
+  static readonly POST_DECREMENT: AssignmentOperator =
+    new AssignmentOperator('POST_DECREMENT', '--', BinaryOp.SUB);
+
+  update(): boolean {
+    return this === AssignmentOperator.PRE_INCREMENT
+      || this === AssignmentOperator.PRE_DECREMENT || this.postfix();
+  }
+
+  postfix(): boolean {
+    return this === AssignmentOperator.POST_INCREMENT
+      || this === AssignmentOperator.POST_DECREMENT;
+  }
+}
+
 export class DeclarationDirective {
   readonly name: string;
 
@@ -301,13 +333,15 @@ export class VariableDeclaration extends StatementNode {
   readonly name: string;
   readonly typeAnnotation: TypeNode | null;
   readonly initializer: ExpressionNode;
+  readonly isConst: boolean;
 
   constructor(span: Span, name: string, typeAnnotation: TypeNode | null,
-              initializer: ExpressionNode) {
+              initializer: ExpressionNode, isConst: boolean = false) {
     super(span);
     this.name = name;
     this.typeAnnotation = typeAnnotation;
     this.initializer = initializer;
+    this.isConst = isConst;
   }
 }
 
@@ -366,14 +400,16 @@ export class ForOfStatement extends StatementNode {
   readonly varType: TypeNode | null;
   readonly iterable: ExpressionNode;
   readonly body: Block;
+  readonly isConst: boolean;
 
   constructor(span: Span, varName: string, varType: TypeNode | null,
-              iterable: ExpressionNode, body: Block) {
+              iterable: ExpressionNode, body: Block, isConst: boolean = false) {
     super(span);
     this.varName = varName;
     this.varType = varType;
     this.iterable = iterable;
     this.body = body;
+    this.isConst = isConst;
   }
 }
 
@@ -495,6 +531,20 @@ export class UnaryExpr extends ExpressionNode {
     super(span);
     this.op = op;
     this.expr = expr;
+  }
+}
+
+export class ConditionalExpr extends ExpressionNode {
+  readonly condition: ExpressionNode;
+  readonly consequent: ExpressionNode;
+  readonly alternate: ExpressionNode;
+
+  constructor(span: Span, condition: ExpressionNode,
+              consequent: ExpressionNode, alternate: ExpressionNode) {
+    super(span);
+    this.condition = condition;
+    this.consequent = consequent;
+    this.alternate = alternate;
   }
 }
 
@@ -631,11 +681,14 @@ export class HasExpr extends ExpressionNode {
 export class AssignmentExpr extends ExpressionNode {
   readonly target: ExpressionNode;
   readonly value: ExpressionNode;
+  readonly operator: AssignmentOperator;
 
-  constructor(span: Span, target: ExpressionNode, value: ExpressionNode) {
+  constructor(span: Span, target: ExpressionNode, value: ExpressionNode,
+              operator: AssignmentOperator = AssignmentOperator.ASSIGN) {
     super(span);
     this.target = target;
     this.value = value;
+    this.operator = operator;
   }
 }
 

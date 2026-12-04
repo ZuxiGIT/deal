@@ -822,9 +822,12 @@ export class BranchPayload extends KindPayload {
   readonly condition: ValueId;
   readonly selectedBlock: BlockId;
   readonly alternateBlock: BlockId | null;
+  readonly selectedValue: ValueId | null;
+  readonly alternateValue: ValueId | null;
 
   constructor(selector: ControlSelector, condition: ValueId, selectedBlock: BlockId,
-              alternateBlock?: BlockId | null) {
+              alternateBlock?: BlockId | null, selectedValue?: ValueId | null,
+              alternateValue?: ValueId | null) {
     super();
     if (selector === null) {
       throw new Error('selector must not be null');
@@ -835,10 +838,22 @@ export class BranchPayload extends KindPayload {
     if (selectedBlock === null) {
       throw new Error('selectedBlock must not be null');
     }
+    const alternate = alternateBlock === undefined ? null : alternateBlock;
+    const selected = selectedValue === undefined ? null : selectedValue;
+    const alternateV = alternateValue === undefined ? null : alternateValue;
+    if (selector === ControlSelector.CONDITIONAL) {
+      if (alternate === null || selected === null || alternateV === null) {
+        throw new Error('conditional branch requires both blocks and values');
+      }
+    } else if (selected !== null || alternateV !== null) {
+      throw new Error('only CONDITIONAL carries explicit branch values');
+    }
     this.selector = selector;
     this.condition = condition;
     this.selectedBlock = selectedBlock;
-    this.alternateBlock = alternateBlock === undefined ? null : alternateBlock;
+    this.alternateBlock = alternate;
+    this.selectedValue = selected;
+    this.alternateValue = alternateV;
   }
 }
 
