@@ -178,9 +178,9 @@ test('unavailable views do not leak into later inspection or strict checks', () 
   assert.equal(checker.check(viewPath, valid, dealPath, parsedDeal, packs).rootStateType, 'State');
 });
 
-test('production Comparison prop failure preserves Money child and sibling diagnostics', () => {
+test('production ListGroup prop failure preserves NumberListItem child and sibling diagnostics', () => {
   const uiPack = fs.readFileSync(path.resolve(__dirname, '../../embedding/ui/platform.dealui-pack'), 'utf8');
-  const source = view('ui.Comparison(status: 42) { ui.Money(label: "Total", minorUnits: state.first) }\nui.Text(value: state.second)').replace('ui.Root()', 'ui.Column()');
+  const source = view('ui.ListGroup(title: 42) { ui.NumberListItem(title: "Total", value: state.first) }\nui.Text(text: state.second)').replace('ui.Root()', 'ui.Column()');
   const result = inspect(source, deal, uiPack);
   assert.deepEqual(codes(result), ['UI2031', 'UI2024', 'UI2024']);
   assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.actual), ['number', 'first', 'second']);

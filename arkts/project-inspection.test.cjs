@@ -195,10 +195,10 @@ import * as compose from "host/compose";
 import * as maps from "host/map";
 import * as core from "./ui/core";
 import * as session from "./ui/session";
-export function main(): null {
+export function main(): void {
   calendar.addEvent("title", "start", "until", "here");
   calendar.listEvents("start", "until");
-  calendar.suggestSlots("start", "until");
+  calendar.readWindow("start", "until");
   contacts.getContact("name");
   contacts.call("123");
   contacts.message("123");
@@ -206,19 +206,23 @@ export function main(): null {
   maps.openPlace("here");
   core.noKey();
   session.sessionReplacementReady({ inFlight: 0, version: 0, fault: "" });
-  return null;
 }`;
-  const input = descriptor(modules, externals);
+  const input = { ...descriptor(modules, externals), languageVersion: '1.6', entryModule: 'main' };
   const before = JSON.stringify(input);
   withoutEmission(() => {
-    assert.deepEqual(inspect(input), empty);
+    assert.deepEqual(inspect(input), {
+      profile: 'DEAL_V1_6',
+      diagnostics: { diagnostics: [], files: [], status: 'accepted', version: 3 },
+      modules: null, internalError: null,
+    });
     assert.equal(JSON.stringify(input), before);
-    const badHostCall = descriptor({ ...modules, main: modules.main.replace('maps.openPlace("here")', 'maps.openPlace(42)') }, externals);
+    const badHostCall = { ...input, modules: { ...modules, main: modules.main.replace('maps.openPlace("here")', 'maps.openPlace(42)') } };
     const actual = inspectProjectJson(JSON.stringify(badHostCall));
     assert.equal(actual, compileProjectJson(JSON.stringify(badHostCall)));
     const result = JSON.parse(actual);
     assert.equal(result.internalError, null);
     assert.ok(result.diagnostics.diagnostics.length > 0);
-    assert.ok(result.diagnostics.diagnostics.every(diagnostic => diagnostic.range.file === '/app/src/main.deal'));
+    assert.ok(result.diagnostics.diagnostics.every(diagnostic =>
+      result.diagnostics.files[diagnostic.range.file].file === '/app/src/main.deal'));
   });
 });
