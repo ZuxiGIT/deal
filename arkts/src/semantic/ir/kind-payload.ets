@@ -1124,6 +1124,17 @@ export class FieldDeletePayload extends KindPayload {
   }
 }
 
+export class JsonParsePayload extends KindPayload {
+  readonly jsonString: ValueId;
+  readonly target: RuntimeDescriptor;
+
+  constructor(jsonString: ValueId, target: RuntimeDescriptor) {
+    super();
+    this.jsonString = jsonString;
+    this.target = target;
+  }
+}
+
 export class JsonFromClassPayload extends KindPayload {
   readonly layout: ClassLayout;
   readonly jsonString: ValueId;

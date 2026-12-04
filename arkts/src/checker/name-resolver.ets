@@ -15,6 +15,7 @@ import {
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
+import { DiagnosticFacts, LanguageDifference } from '../diagnostics/diagnostic-facts';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
   ModuleIdentityProject, ProjectModuleIdentity
@@ -25,7 +26,30 @@ import {
 } from '../types/types';
 import { BuiltinErrorDeclaration } from './builtin-error';
 import { ModuleNotFoundException, ModuleResolver } from './module-resolver';
-import { ClassSymbol, FunctionSymbol, ModuleSymbol, Symbol, SymbolTable, VariableSymbol } from './symbols';
+import {
+  ClassSymbol, FunctionSymbol, IntrinsicResolverContract, IntrinsicSymbol, ModuleSymbol,
+  Symbol, SymbolTable, VariableSymbol
+} from './symbols';
+
+class StringConversionIntrinsic implements IntrinsicResolverContract {
+  resolve(argTypes: DealType[]): DealType | null {
+    return TypeString.INSTANCE;
+  }
+
+  diagnostics(): string[] {
+    return [];
+  }
+}
+
+class NumberConversionIntrinsic implements IntrinsicResolverContract {
+  resolve(argTypes: DealType[]): DealType | null {
+    return TypeNumber.INSTANCE;
+  }
+
+  diagnostics(): string[] {
+    return [];
+  }
+}
 
 export type ModuleClassification = (path: string) => CanonicalModuleIdentity | null;
 
@@ -37,9 +61,11 @@ export class NameResolver {
   private diagnostics: CompilerDiagnostic[] = [];
   private currentScope: SymbolTable;
   private scopeMap: Map<StatementNode, SymbolTable> = new Map<StatementNode, SymbolTable>();
+  private readonly declarationSpans: Map<Symbol, Span> = new Map<Symbol, Span>();
   private classDeclarationNodes: Map<ClassSymbol, ClassDeclaration> =
     new Map<ClassSymbol, ClassDeclaration>();
   private loopDepth: number = 0;
+  private unknownTypeOccurrences: Set<string> = new Set<string>();
   private modulesInProgress: Set<string>;
 
   constructor(modulePath: string, moduleResolver: ModuleResolver,
@@ -123,12 +149,27 @@ export class NameResolver {
     return this.diagnostics;
   }
 
+  declarationSpan(symbol: Symbol): Span | null {
+    const span = this.declarationSpans.get(symbol);
+    if (span !== undefined) {
+      return span;
+    }
+    const cls = symbol instanceof ClassSymbol ? this.classDeclarationNodes.get(symbol) : undefined;
+    return cls === undefined ? null : cls.span;
+  }
+
   // =======================================================================
   // Intrinsics
   // =======================================================================
 
   private seedIntrinsics(): void {
     const synth = Span.synthetic(this.modulePath);
+    this.root.define('String', new IntrinsicSymbol('String',
+      new TypeFunc([TypeNumber.INSTANCE], TypeString.INSTANCE, false),
+      new StringConversionIntrinsic()));
+    this.root.define('Number', new IntrinsicSymbol('Number',
+      new TypeFunc([TypeString.INSTANCE], TypeNumber.INSTANCE, false),
+      new NumberConversionIntrinsic()));
     const builtinError = BuiltinErrorDeclaration.synthesized(synth);
     const errorFields: ClassField[] = [];
     for (let i = 0; i < builtinError.fields.length; i++) {
@@ -167,7 +208,7 @@ export class NameResolver {
       const exports = this.moduleResolver.resolveModule(path, this.modulePath, this.modulesInProgress);
       const importedClasses = this.moduleResolver.resolveModuleClassSymbols(path, this.modulePath, this.modulesInProgress);
       const importedFunctions = this.moduleResolver.resolveModuleFunctionSymbols(path, this.modulePath, this.modulesInProgress);
-      this.root.define(alias, new ModuleSymbol(alias, exports, imp.span, importedClasses, importedFunctions));
+      this.define(this.root, alias, new ModuleSymbol(alias, exports, imp.span, importedClasses, importedFunctions), imp.span);
     } catch (e) {
       if (e instanceof ModuleNotFoundException) {
         this.error(DiagnosticCode.E2003, "Module not found: '" + path + "'", imp.span);
@@ -209,14 +250,14 @@ export class NameResolver {
       if (this.shadowsImport(name, cd.span)) {
         return;
       } else {
-        this.error(DiagnosticCode.E2002, "Redeclaration of '" + name + "'", cd.span);
+        this.redeclaration(name, cd.span, this.root);
         return;
       }
     }
     const classSymbol = new ClassSymbol(name, cd.fields, this.modulePath,
       this.classIdentityFor(this.modulePath, name));
     this.classDeclarationNodes.set(classSymbol, cd);
-    this.root.define(name, classSymbol);
+    this.define(this.root, name, classSymbol, cd.span);
 
     for (let i = 0; i < cd.fields.length; i++) {
       this.checkPropertyName(cd.fields[i].name, cd.fields[i].span);
@@ -254,7 +295,7 @@ export class NameResolver {
       if (this.shadowsImport(name, fd.span)) {
         return;
       } else {
-        this.error(DiagnosticCode.E2002, "Redeclaration of '" + name + "'", fd.span);
+        this.redeclaration(name, fd.span, this.root);
         return;
       }
     }
@@ -270,7 +311,7 @@ export class NameResolver {
     for (let i = 0; i < fd.params.length; i++) {
       paramNodes.push(fd.params[i].type);
     }
-    this.root.define(name, new FunctionSymbol(name, ft, paramNodes, this.modulePath));
+    this.define(this.root, name, new FunctionSymbol(name, ft, paramNodes, this.modulePath, fd), fd.span);
   }
 
   private shadowsImport(name: string, declSpan: Span): boolean {
@@ -383,7 +424,11 @@ export class NameResolver {
       }
     } else if (expr instanceof ObjectLiteralExpr) {
       for (let i = 0; i < expr.properties.length; i++) {
-        this.walkExpression(expr.properties[i].value);
+        const property = expr.properties[i];
+        if (property.key !== null) {
+          this.walkExpression(property.key as ExpressionNode);
+        }
+        this.walkExpression(property.value);
       }
     } else if (expr instanceof HasExpr) {
       this.walkExpression(expr.obj);
@@ -412,14 +457,14 @@ export class NameResolver {
       if (this.currentScope === this.root && this.shadowsImport(name, vd.span)) {
         return;
       } else {
-        this.error(DiagnosticCode.E2002, "Redeclaration of '" + name + "'", vd.span);
+        this.redeclaration(name, vd.span, this.currentScope);
         return;
       }
     }
     this.walkExpression(vd.initializer);
 
-    this.currentScope.define(name,
-      new VariableSymbol(name, type, false, declaredClass, typeAnnotation));
+    this.define(this.currentScope, name,
+      new VariableSymbol(name, type, false, declaredClass, typeAnnotation), vd.span);
   }
 
   declaredClassSymbolOf(tn: TypeNode): ClassSymbol | null {
@@ -451,7 +496,7 @@ export class NameResolver {
       const classSymbol = new ClassSymbol(name, cd.fields, this.modulePath,
         this.classIdentityFor(this.modulePath, name));
       this.classDeclarationNodes.set(classSymbol, cd);
-      this.currentScope.define(name, classSymbol);
+      this.define(this.currentScope, name, classSymbol, cd.span);
     }
   }
 
@@ -468,7 +513,7 @@ export class NameResolver {
     if (this.currentScope !== this.root) {
       this.checkNoDollar(fd.name, fd.span);
       if (this.currentScope.containsLocally(fd.name)) {
-        this.error(DiagnosticCode.E2002, "Redeclaration of '" + fd.name + "'", fd.span);
+        this.redeclaration(fd.name, fd.span, this.currentScope);
       }
     }
     if (!this.currentScope.containsLocally(fd.name)) {
@@ -482,7 +527,8 @@ export class NameResolver {
       for (let i = 0; i < fd.params.length; i++) {
         paramNodes.push(fd.params[i].type);
       }
-      this.currentScope.define(fd.name, new FunctionSymbol(fd.name, ft, paramNodes, this.modulePath));
+      this.define(this.currentScope, fd.name,
+        new FunctionSymbol(fd.name, ft, paramNodes, this.modulePath, fd), fd.span);
     }
 
     const saved = this.currentScope;
@@ -496,21 +542,26 @@ export class NameResolver {
   }
 
   private bindParameters(params: Parameter[]): void {
-    const paramNames: Set<string> = new Set<string>();
+    const parametersByName = new Map<string, Parameter>();
     for (let i = 0; i < params.length; i++) {
       const p = params[i];
       const name = p.name;
 
       this.checkNoDollar(name, p.span);
 
-      if (paramNames.has(name)) {
-        this.error(DiagnosticCode.E2002, "Duplicate parameter '" + name + "'", p.span);
+      const previous = parametersByName.get(name);
+      if (previous !== undefined) {
+        const facts = new DiagnosticFacts('declaration.duplicate-parameter', 'declare.parameter',
+          'unique parameter name', name, ['Choose distinct parameter names.']);
+        this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2002,
+          "Duplicate parameter '" + name + "'", p.span.range()).withFacts(facts)
+          .withNote('Previous parameter declaration', previous.span.range()));
         continue;
       }
-      paramNames.add(name);
+      parametersByName.set(name, p);
       const paramType = this.resolveTypeNode(p.type);
-      this.currentScope.define(name, new VariableSymbol(name, paramType,
-        true, this.declaredClassSymbolOf(p.type), p.type));
+      this.define(this.currentScope, name, new VariableSymbol(name, paramType,
+        true, this.declaredClassSymbolOf(p.type), p.type), p.span);
     }
   }
 
@@ -553,8 +604,8 @@ export class NameResolver {
     const saved = this.currentScope;
     this.currentScope = this.currentScope.enterScope();
 
-    this.currentScope.define(fos.varName,
-      new VariableSymbol(fos.varName, varType, false, varDeclaredClass, forVarType));
+    this.define(this.currentScope, fos.varName,
+      new VariableSymbol(fos.varName, varType, false, varDeclaredClass, forVarType), fos.span);
 
     this.loopDepth++;
     this.walkBlock(fos.body);
@@ -570,8 +621,8 @@ export class NameResolver {
     const saved = this.currentScope;
     this.currentScope = this.currentScope.enterScope();
     this.scopeMap.set(ts, this.currentScope);
-    this.currentScope.define(ts.catchVar,
-      new VariableSymbol(ts.catchVar, TypeUnknown.INSTANCE, true, null, null));
+    this.define(this.currentScope, ts.catchVar,
+      new VariableSymbol(ts.catchVar, TypeUnknown.INSTANCE, true, null, null), ts.catchVarSpan);
     this.walkBlock(ts.catchBlock);
     this.currentScope = saved;
   }
@@ -594,7 +645,8 @@ export class NameResolver {
 
   private checkNoDollar(name: string, span: Span): void {
     const reserved = new Set<string>([
-      'Record', 'Promise', 'Object', 'undefined', 'switch', 'enum', 'case', 'default',
+      'Record', 'Promise', 'Error', 'Object', 'Array', 'String', 'JSON', 'Number', 'Math', 'Date',
+      'console', 'undefined', 'switch', 'enum', 'case', 'default',
       'const', 'var', 'new', 'this', 'super', 'extends', 'implements', 'interface',
       'package', 'private', 'protected', 'public', 'static', 'yield', 'with', 'debugger',
       'do', 'finally', 'in', 'instanceof', 'typeof', 'void', 'eval', 'arguments'
@@ -787,7 +839,35 @@ export class NameResolver {
       return Types.classType(sym.name(), sym.identity,
         Types.providerModuleOf(sym.modulePath));
     }
-    this.error(DiagnosticCode.E3004, "Unknown type '" + name + "'", nt.span);
+    const range = nt.span.range();
+    const occurrence = range.file + ':' + range.startScalarOffset + ':' + range.endScalarOffset;
+    if (this.unknownTypeOccurrences.has(occurrence)) {
+      return TypeErrorType.INSTANCE;
+    }
+    this.unknownTypeOccurrences.add(occurrence);
+    let diagnostic = CompilerDiagnostic.error(DiagnosticCode.E3004,
+      "Unknown type '" + name + "'", range).withMissingSymbol('TYPE', name,
+      this.modulePath, ['class']);
+    const predefined = ['any', 'object', 'bigint', 'int', 'table', 'float'];
+    if (predefined.indexOf(name) >= 0) {
+      let guidance = 'DEAL\'s sole numeric type is number (binary64); it does not imply integral values. '
+        + 'Validate integrality explicitly when required.';
+      if (name === 'any') {
+        guidance = 'DEAL has no unchecked any type; choose unknown and narrow or use a checked assertion before typed operations.';
+      } else if (name === 'object') {
+        guidance = 'DEAL has no predefined object type; choose an intended nominal class, Record<string, unknown>, array or unknown contract.';
+      } else if (name === 'bigint') {
+        guidance = 'DEAL has no BigInt type; number is binary64 and may lose integer precision. Choose an explicit exact-integer representation when needed.';
+      } else if (name === 'table') {
+        guidance = 'DEAL has no predefined table type; use Record<string, unknown> for a string-keyed container or a nominal class for typed fields.';
+      }
+      const facts = new DiagnosticFacts('type.absent-predefined', 'type.resolve',
+        'declared type or supported builtin', name, [guidance])
+        .withLanguageDifference(new LanguageDifference('TYPESCRIPT', 'UNSUPPORTED_API',
+          'predefined-type-' + name));
+      diagnostic = diagnostic.withFacts(facts);
+    }
+    this.diagnostics.push(diagnostic);
     return TypeErrorType.INSTANCE;
   }
 
@@ -925,6 +1005,25 @@ export class NameResolver {
   // =======================================================================
   // Helpers
   // =======================================================================
+
+  private define(scope: SymbolTable, name: string, symbol: Symbol, span: Span): void {
+    scope.define(name, symbol);
+    this.declarationSpans.set(symbol, span);
+  }
+
+  private redeclaration(name: string, span: Span, scope: SymbolTable): void {
+    const facts = new DiagnosticFacts('declaration.duplicate-binding', 'declare.binding',
+      'unique binding in this scope', name,
+      ['Choose which declaration is intended; an inner scope may shadow an outer binding.']);
+    let diagnostic = CompilerDiagnostic.error(DiagnosticCode.E2002,
+      "Redeclaration of '" + name + "'", span.range()).withFacts(facts);
+    const symbol = scope.resolve(name);
+    const previous = symbol === null ? undefined : this.declarationSpans.get(symbol);
+    if (previous !== undefined) {
+      diagnostic = diagnostic.withNote('Previous declaration', previous.range());
+    }
+    this.diagnostics.push(diagnostic);
+  }
 
   private error(code: DiagnosticCode, message: string, span: Span): void {
     this.diagnostics.push(CompilerDiagnostic.error(code, message, span.range()));

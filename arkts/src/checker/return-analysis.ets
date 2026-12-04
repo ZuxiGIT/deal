@@ -2,12 +2,70 @@
 // analysis for function bodies (spec §Definite return analysis).
 
 import {
-  StatementNode, Block, IfStatement, ElseIfBranch, ElseBlockBranch, TryStatement,
+  Span, StatementNode, Block, IfStatement, ElseIfBranch, ElseBlockBranch, TryStatement,
   WhileStatement, ForOfStatement, ReturnStatement, ThrowStatement, BreakStatement,
   ContinueStatement, ExpressionNode, LiteralExpr, BooleanLiteral
 } from '../ast/nodes';
 
+export class ReturnObligation {
+  constructor(readonly span: Span, readonly explanation: string) {
+  }
+}
+
 export class ReturnAnalysis {
+  static unmetObligation(block: Block): ReturnObligation | null {
+    if (ReturnAnalysis.definitelyReturnsBlock(block)) {
+      return null;
+    }
+    let representative: StatementNode = block;
+    for (const statement of block.statements) {
+      representative = statement;
+      if (ReturnAnalysis.cannotCompleteNormally(statement)) {
+        break;
+      }
+    }
+    return ReturnAnalysis.unmetStatementObligation(representative)
+      ?? new ReturnObligation(block.span,
+        "Body's final reachable statement does not establish the required return or throw");
+  }
+
+  private static unmetStatementObligation(statement: StatementNode): ReturnObligation | null {
+    if (statement instanceof Block) {
+      return statement.statements.length === 0
+        ? new ReturnObligation(statement.span, 'Empty body has no required return or throw')
+        : ReturnAnalysis.unmetObligation(statement);
+    }
+    if (statement instanceof IfStatement) {
+      const alternative = statement.elseBranch;
+      if (alternative === null) {
+        return new ReturnObligation(statement.condition.span,
+          'Conditional without an else does not establish return or throw on all paths');
+      }
+      if (!ReturnAnalysis.definitelyReturnsBlock(statement.thenBlock)) {
+        return ReturnAnalysis.unmetObligation(statement.thenBlock);
+      }
+      return alternative instanceof ElseIfBranch
+        ? ReturnAnalysis.unmetStatementObligation(alternative.value)
+        : ReturnAnalysis.unmetObligation((alternative as ElseBlockBranch).value);
+    }
+    if (statement instanceof TryStatement) {
+      return ReturnAnalysis.unmetObligation(ReturnAnalysis.definitelyReturnsBlock(statement.tryBlock)
+        ? statement.catchBlock : statement.tryBlock);
+    }
+    if (statement instanceof WhileStatement) {
+      return new ReturnObligation(statement.condition.span,
+        'Loop does not satisfy the unconditional-return-before-any-possible-break rule; no iteration is assumed');
+    }
+    if (statement instanceof ForOfStatement) {
+      return new ReturnObligation(statement.iterable.span,
+        'Iteration does not establish a required return; no iteration is assumed');
+    }
+    if (statement instanceof BreakStatement || statement instanceof ContinueStatement) {
+      return new ReturnObligation(statement.span, 'Loop transfer is not a return or throw');
+    }
+    return null;
+  }
+
   static definitelyReturnsBlock(block: Block): boolean {
     return ReturnAnalysis.blockReturns(block.statements);
   }

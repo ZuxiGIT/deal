@@ -11,6 +11,7 @@
 import { TokenType } from '../ast/token-type';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
+import { DiagnosticFacts } from '../diagnostics/diagnostic-facts';
 import { DiagnosticNote, DiagnosticRange, RangeOrigin } from '../diagnostics/range';
 import { ScalarCursorMark, ScalarSourceCursor } from '../source/scalar-cursor';
 import { CompilerDirective, DirectiveName } from './compiler-directive';
@@ -56,6 +57,8 @@ export class Lexer {
   private readonly source: string;
   private readonly file: string;
   private readonly cursor: ScalarSourceCursor;
+  private readonly recognizeDirectives: boolean;
+  private readonly v16Syntax: boolean;
   private readonly diagnostics: CompilerDiagnostic[] = [];
   private readonly directiveEvents: CompilerDirective[] = [];
   private readonly pendingDeclarationRun: number[] = [];
@@ -65,10 +68,13 @@ export class Lexer {
   private tokenStartCol: number = 0;
   private tokenStartScalarOffset: number = 0;
 
-  constructor(source: string, file: string) {
+  constructor(source: string, file: string, recognizeDirectives: boolean = true,
+              v16Syntax: boolean = false) {
     this.source = source;
     this.file = file;
     this.cursor = new ScalarSourceCursor(source);
+    this.recognizeDirectives = recognizeDirectives;
+    this.v16Syntax = v16Syntax;
   }
 
   // =========================================================================
@@ -183,7 +189,9 @@ export class Lexer {
     this.bump(); // first /
     this.bump(); // second /
 
-    this.scanDirectiveBody(commentStart);
+    if (this.recognizeDirectives) {
+      this.scanDirectiveBody(commentStart);
+    }
 
     // Consume the rest of the line up to the terminator.
     while (this.pos < this.source.length) {
@@ -433,9 +441,11 @@ export class Lexer {
         this.tokenStartRange());
     }
 
-    // Fractional part: '.' followed by digits
+    // Fractional part: '.' followed by digits or a malformed separator.
     if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x2E) {
-      if (this.pos + 1 < this.source.length && Lexer.isDigit(this.source.charCodeAt(this.pos + 1))) {
+      if (this.pos + 1 < this.source.length
+          && (Lexer.isDigit(this.source.charCodeAt(this.pos + 1))
+            || this.v16Syntax && this.source.charCodeAt(this.pos + 1) === 0x5F)) {
         if (hasDot) {
           this.error(DiagnosticCode.E1002,
             'Malformed number literal: multiple decimal points',
@@ -445,6 +455,14 @@ export class Lexer {
         }
         hasDot = true;
         this.bump(); // '.'
+        if (this.v16Syntax && this.pos < this.source.length
+            && this.source.charCodeAt(this.pos) === 0x5F) {
+          const rejected = this.currentComponentRange();
+          while (this.pos < this.source.length
+              && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) { this.bump(); }
+          this.numberError('Malformed number literal: invalid digits or separators', rejected);
+          return this.makeToken(TokenType.NUMBER_LITERAL, this.source.substring(startPos, this.pos));
+        }
         while (this.pos < this.source.length && Lexer.isDigit(this.source.charCodeAt(this.pos))) {
           this.bump();
         }
@@ -509,7 +527,9 @@ export class Lexer {
   private readString(): Token {
     const startPos: number = this.pos;
     const quote = this.source.charCodeAt(this.pos);
+    const openerStart = this.cursor.mark();
     this.bump(); // opening quote
+    const opener = this.rangeBetween(openerStart, this.cursor.mark());
 
     while (this.pos < this.source.length) {
       const c = this.source.charCodeAt(this.pos);
@@ -541,13 +561,31 @@ export class Lexer {
           return this.makeToken(TokenType.STRING_LITERAL, lexeme);
         }
         const escaped = this.source.charCodeAt(this.pos);
-        if (escaped !== 0x6E && escaped !== 0x74 && escaped !== 0x5C
-            && escaped !== 0x22 && escaped !== 0x27) {
-          this.error(DiagnosticCode.E1052,
-            'Unsupported string escape: \\' + String.fromCharCode(escaped),
-            this.tokenStartRange());
+        if (!TemplateScanner.validStringEscape(this.source, this.pos)) {
+          if (this.v16Syntax) {
+            let hex: string = escaped.toString(16).toUpperCase();
+            while (hex.length < 4) { hex = '0' + hex; }
+            this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1052,
+              'Unsupported string escape: \\' + String.fromCharCode(escaped), this.tokenStartRange())
+              .withFacts(new DiagnosticFacts('syntax.invalid-string-escape', 'lex.string',
+                'admitted character, hexadecimal-unit, Unicode or line-continuation escape',
+                'UTF-16 unit U+' + hex,
+                ['Choose the intended admitted escape spelling; no replacement character is inferred.']))
+              .withNote('String literal opened here', opener)
+              .withNote('Rejected escape component starts here',
+                this.singleScalarRange(this.cursor.line(), this.cursor.column(),
+                  this.cursor.scalarOffset())));
+          } else {
+            this.error(DiagnosticCode.E1052,
+              'Unsupported string escape: \\' + String.fromCharCode(escaped),
+              this.tokenStartRange());
+          }
         }
-        this.bump(); // the escaped character
+        this.bump(); // the escaped character, including a continued line
+        if (escaped === 0x0D && this.pos < this.source.length
+            && this.source.charCodeAt(this.pos) === 0x0A) {
+          this.skipCrlfLf();
+        }
       } else if (c === quote) {
         this.bump(); // closing quote
         const lexeme = this.source.substring(startPos, this.pos);
@@ -569,11 +607,13 @@ export class Lexer {
   // =========================================================================
 
   private readTemplateLiteral(): Token {
+    const openerStart = this.cursor.mark();
     this.bump(); // opening backtick
+    const opener = this.rangeBetween(openerStart, this.cursor.mark());
     const contentStart: number = this.pos;
 
     const scan = TemplateScanner.scan(this.source, contentStart);
-    this.reportTemplateTrailingBackslashes(scan);
+    this.reportTemplateTrailingBackslashes(scan, opener);
 
     if (scan.status === ScanStatus.TERMINATED) {
       const endIndex = scan.endIndex;
@@ -607,7 +647,7 @@ export class Lexer {
     }
   }
 
-  private reportTemplateTrailingBackslashes(scan: TemplateScan): void {
+  private reportTemplateTrailingBackslashes(scan: TemplateScan, opener: DiagnosticRange): void {
     if (scan.violations.length === 0) {
       return;
     }
@@ -616,9 +656,18 @@ export class Lexer {
       const violation = scan.violations[i];
       const start = this.markAt(violation.start);
       const end = this.markAt(violation.end);
-      this.error(DiagnosticCode.E1042,
-        Lexer.templateTrailingBackslashMessage(violation.delimiter),
-        this.rangeBetween(start, end));
+      const range = this.rangeBetween(start, end);
+      const message = Lexer.templateTrailingBackslashMessage(violation.delimiter);
+      if (this.v16Syntax) {
+        this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1042, message, range)
+          .withFacts(new DiagnosticFacts('syntax.invalid-template-escape', 'lex.template',
+            'admitted numeric, hexadecimal or Unicode escape spelling',
+            this.source.substring(violation.start, violation.end),
+            ['Inspect the escape component beginning here and choose its intended spelling; the range identifies the rejected prefix, not a decoded value or an inferred replacement.']))
+          .withNote('Template literal opened here', opener));
+      } else {
+        this.error(DiagnosticCode.E1042, message, range);
+      }
     }
     this.resetCursor(entry);
   }
@@ -764,6 +813,10 @@ export class Lexer {
     if (c === 0x2D) {
       this.bump();
       if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x2D) {
+        if (this.v16Syntax) {
+          this.bump();
+          return this.makeToken(TokenType.DECREMENT, '--');
+        }
         this.error(DiagnosticCode.E1042, "Adjacent '-' tokens require whitespace or a comment",
           this.tokenStartRange());
       }
@@ -819,8 +872,17 @@ export class Lexer {
 
     // E1001 = the offending single scalar (D5): the range covers exactly the
     // scalar at the current cursor position, before it is consumed.
-    this.error(DiagnosticCode.E1001, "Unrecognized character: '" + String.fromCharCode(c) + "'",
-      this.singleScalarRange(this.cursor.line(), this.cursor.column(), this.cursor.scalarOffset()));
+    if (this.v16Syntax) {
+      const offending = this.currentComponentRange();
+      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1001,
+        "Unrecognized character: '" + String.fromCharCode(c) + "'", offending)
+        .withFacts(new DiagnosticFacts('syntax.unrecognized-character', 'lex.character',
+          'admitted DEAL token', this.componentText(offending),
+          ['Choose an admitted token spelling for the intended syntax; no replacement is inferred.'])));
+    } else {
+      this.error(DiagnosticCode.E1001, "Unrecognized character: '" + String.fromCharCode(c) + "'",
+        this.singleScalarRange(this.cursor.line(), this.cursor.column(), this.cursor.scalarOffset()));
+    }
     this.bump();
     return null;
   }
@@ -831,6 +893,44 @@ export class Lexer {
 
   private static isDigit(c: number): boolean {
     return c >= 0x30 && c <= 0x39;
+  }
+
+  private currentComponentRange(): DiagnosticRange {
+    const start = this.cursor.mark();
+    this.advanceCursor();
+    const range = this.rangeBetween(start, this.cursor.mark());
+    this.resetCursor(start);
+    return range;
+  }
+
+  private componentText(range: DiagnosticRange): string {
+    const index: number = range.startScalarOffset;
+    if (index === this.source.length) {
+      return 'end of input';
+    }
+    let point: number = this.source.charCodeAt(index);
+    if (point >= 0xd800 && point <= 0xdbff && index + 1 < this.source.length) {
+      const low: number = this.source.charCodeAt(index + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        point = ((point - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+      }
+    }
+    const kind: string = point >= 0xd800 && point <= 0xdfff ? 'UTF-16 unit U+' : 'U+';
+    let hex: string = point.toString(16).toUpperCase();
+    while (hex.length < 4) { hex = '0' + hex; }
+    return kind + hex;
+  }
+
+  private numberError(message: string, rejected: DiagnosticRange): void {
+    const componentCode: number = this.source.charCodeAt(rejected.startScalarOffset);
+    let hex: string = componentCode.toString(16).toUpperCase();
+    while (hex.length < 4) { hex = '0' + hex; }
+    this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1002, message,
+      this.tokenStartRange()).withFacts(new DiagnosticFacts(
+      'syntax.number.component', 'lex.number',
+      'decimal digits; separators only between digits; no identifier suffix', 'U+' + hex,
+      ['Choose the intended numeric spelling; no value, radix conversion or separator repair is inferred.']))
+      .withNote('Rejected numeric component starts here', rejected));
   }
 
   private static isIdentifierStart(c: number): boolean {

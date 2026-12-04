@@ -16,6 +16,7 @@ export class CheckResult {
   readonly constructedClassDecls: Map<ExpressionNode, ClassDeclaration>;
   readonly exactClassDeclarations: Map<ExpressionNode, ClassSymbol>;
   readonly narrowedReads: Set<ExpressionNode>;
+  readonly declaredPropertyTypes: Map<ExpressionNode, DealType>;
   readonly instanceofTargets: Map<InstanceofExpr, TypeClass>;
 
   constructor(typeMap: Map<ExpressionNode, DealType>, symbolTable: SymbolTable,
@@ -24,7 +25,8 @@ export class CheckResult {
               constructedClassDecls: Map<ExpressionNode, ClassDeclaration>,
               exactClassDeclarations: Map<ExpressionNode, ClassSymbol>,
               narrowedReads: Set<ExpressionNode>,
-              instanceofTargets: Map<InstanceofExpr, TypeClass>) {
+              instanceofTargets: Map<InstanceofExpr, TypeClass>,
+              declaredPropertyTypes: Map<ExpressionNode, DealType> = new Map<ExpressionNode, DealType>()) {
     this.typeMap = typeMap;
     this.symbolTable = symbolTable;
     this.scopeMap = scopeMap;
@@ -33,6 +35,7 @@ export class CheckResult {
     this.constructedClassDecls = constructedClassDecls;
     this.exactClassDeclarations = exactClassDeclarations;
     this.narrowedReads = narrowedReads;
+    this.declaredPropertyTypes = declaredPropertyTypes;
     this.instanceofTargets = instanceofTargets;
   }
 }

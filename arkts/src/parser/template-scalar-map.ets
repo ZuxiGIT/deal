@@ -28,12 +28,20 @@ export class TemplateScalarMap {
     this.rawLine = [];
     this.rawColumn = [];
     const cursor = new ScalarSourceCursor(content);
-    for (let i: number = 0; i <= total; i++) {
-      this.rawLine.push(baseLine + cursor.line() - 1);
-      this.rawColumn.push(cursor.line() === 1 ? baseCol + cursor.column() : cursor.column());
-      if (i < total) {
-        cursor.advance();
+    while (true) {
+      const index = cursor.index();
+      const line = baseLine + cursor.line() - 1;
+      const column = cursor.line() === 1 ? baseCol + cursor.column() : cursor.column();
+      this.rawLine.push(line);
+      this.rawColumn.push(column);
+      if (index === total) {
+        break;
       }
+      if (cursor.peekScalar() > 0xFFFF) {
+        this.rawLine.push(line);
+        this.rawColumn.push(column + 1);
+      }
+      cursor.advance();
     }
   }
 
@@ -103,7 +111,7 @@ export class TemplateScalarMap {
       index = total;
     }
     const cursor = new ScalarSourceCursor(content);
-    for (let i: number = 0; i < index; i++) {
+    while (cursor.index() < index) {
       cursor.advance();
     }
     const line = baseLine + cursor.line() - 1;

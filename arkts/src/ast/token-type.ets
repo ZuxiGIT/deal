@@ -47,6 +47,7 @@ export class TokenType {
   // -- Operators --
   static readonly PLUS: TokenType = new TokenType('PLUS');
   static readonly MINUS: TokenType = new TokenType('MINUS');
+  static readonly DECREMENT: TokenType = new TokenType('DECREMENT');
   static readonly STAR: TokenType = new TokenType('STAR');
   static readonly SLASH: TokenType = new TokenType('SLASH');
 

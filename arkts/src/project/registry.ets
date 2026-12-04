@@ -76,11 +76,18 @@ export class ModuleRegistry implements ModuleResolver {
   private readonly externalPrograms: Map<string, ProgramNode> = new Map<string, ProgramNode>();
   private readonly moduleRootText: string;
   private readonly stdlibResolver: ModuleResolver;
+  private readonly externalSourceFiles: Map<string, string>;
+  private readonly legacyLanguage: boolean;
 
   constructor(modules: ProjectModuleInput[], moduleRootText: string,
-              stdlibResolver: ModuleResolver, externalDecls: Map<string, string> | null = null) {
+              stdlibResolver: ModuleResolver, externalDecls: Map<string, string> | null = null,
+              externalSourceFiles: Map<string, string> | null = null,
+              legacyLanguage: boolean = true) {
     this.moduleRootText = moduleRootText;
     this.stdlibResolver = stdlibResolver;
+    this.legacyLanguage = legacyLanguage;
+    this.externalSourceFiles = externalSourceFiles === null
+      ? new Map<string, string>() : externalSourceFiles;
     for (let i = 0; i < modules.length; i++) {
       if (modules[i].path.length === 0) {
         throw new Error('module path must not be empty');
@@ -143,10 +150,12 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   private indexExternalDecl(specifier: string, declSource: string): void {
-    const lexer = new Lexer(declSource, specifier + '.d.deal');
+    const sourceFile = this.externalSourceFiles.get(specifier);
+    const file = sourceFile === undefined ? specifier + '.d.deal' : sourceFile;
+    const lexer = new Lexer(declSource, file, this.legacyLanguage, !this.legacyLanguage);
     const lexResult = lexer.tokenize();
-    const parser = new Parser(lexResult.tokens, specifier + '.d.deal',
-      lexResult.directiveEvents);
+    const parser = new Parser(lexResult.tokens, file,
+      lexResult.directiveEvents, !this.legacyLanguage);
     const parseResult = parser.parse();
     const diagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
     if (diagnostics.length > 0) { throw new CheckFailed(specifier, diagnostics); }
@@ -349,7 +358,7 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   private isStdlibSpecifier(raw: string): boolean {
-    return raw.startsWith('std/');
+    return this.legacyLanguage && raw.startsWith('std/');
   }
 
   // ---------------------------------------------------------------------------
@@ -389,10 +398,10 @@ export class ModuleRegistry implements ModuleResolver {
       if (input === undefined) {
         throw new Error('unknown module ' + modulePath);
       }
-      const lexer = new Lexer(input.source, this.sourceFileOf(modulePath));
+      const lexer = new Lexer(input.source, this.sourceFileOf(modulePath), this.legacyLanguage, !this.legacyLanguage);
       const lexResult = lexer.tokenize();
       const parser = new Parser(lexResult.tokens, this.sourceFileOf(modulePath),
-        lexResult.directiveEvents);
+        lexResult.directiveEvents, !this.legacyLanguage);
       const parseResult = parser.parse();
       const syntaxDiagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
       if (syntaxDiagnostics.length > 0) {

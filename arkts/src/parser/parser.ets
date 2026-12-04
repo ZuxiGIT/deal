@@ -18,6 +18,7 @@ import {
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
+import { DiagnosticFacts, SyntaxContext, LanguageDifference, SyntaxInsertion } from '../diagnostics/diagnostic-facts';
 import { DiagnosticNote, DiagnosticRange, RangeOrigin } from '../diagnostics/range';
 import { CompilerDirective, DirectiveName } from '../lexer/compiler-directive';
 import { Lexer } from '../lexer/lexer';
@@ -133,14 +134,17 @@ export class Parser {
   private directiveEvents: CompilerDirective[] = [];
   private evaluator: FileDirectiveEvaluator;
   private claimedEvents: CompilerDirective[] = [];
+  private readonly v16Syntax: boolean;
 
-  constructor(tokens: Token[], file: string, directiveEvents: CompilerDirective[]) {
+  constructor(tokens: Token[], file: string, directiveEvents: CompilerDirective[],
+              v16Syntax: boolean = false) {
     this.tokens = tokens.slice();
     for (let i: number = 0; i < tokens.length; i++) {
       this.originalTokenIndices.push(i);
     }
     this.file = file;
     this.pos = 0;
+    this.v16Syntax = v16Syntax;
     this.inputEofToken = Parser.findEofToken(this.tokens);
     if (directiveEvents !== null) {
       this.directiveEvents = this.directiveEvents.concat(directiveEvents);
@@ -299,7 +303,7 @@ export class Parser {
           && this.tokens[this.pos + 2].type === TokenType.LPAREN) {
         stmt = this.parseFunctionDeclaration();
       } else {
-        this.error(DiagnosticCode.E1042, 'Function expression statements require parentheses', this.peek());
+        this.functionExpressionStatementError();
         stmt = this.parseExpressionStatement();
       }
     } else if (type === TokenType.ASYNC) {
@@ -312,7 +316,7 @@ export class Parser {
         stmt = this.parseFunctionDeclaration();
       } else {
         if (this.pos + 1 < this.tokens.length && this.tokens[this.pos + 1].type === TokenType.FUNCTION) {
-          this.error(DiagnosticCode.E1042, 'Function expression statements require parentheses', this.peek());
+          this.functionExpressionStatementError();
         }
         stmt = this.parseExpressionStatement();
       }
@@ -369,8 +373,16 @@ export class Parser {
     const statements: StatementNode[] = [];
     while (!this.isAtEnd() && this.peek().type !== TokenType.RBRACE) {
       const diagCountBefore = this.diagnostics.length;
+      const statementStart = this.peek();
       const stmt = this.parseStatement();
       if (stmt !== null) {
+        if (this.v16Syntax
+            && (stmt instanceof FunctionDeclaration || stmt instanceof ExportDeclaration)) {
+          this.subsetError(DiagnosticCode.E1042,
+            'Function declarations and exports are module-level only', statementStart,
+            'declaration-placement', 'module-level function declaration or export',
+            'Choose an intended module-level declaration or a local function-valued binding; moving code may change captures and is not an automatic repair.');
+        }
         this.checkStatementTerminator(stmt, diagCountBefore);
         statements.push(stmt);
       }
@@ -435,7 +447,13 @@ export class Parser {
     }
     const nameToken = this.advance();
     if (nameToken.lexeme === 'constructor') {
-      this.error(DiagnosticCode.E1042, "Class fields cannot be named 'constructor'", nameToken);
+      if (this.v16Syntax) {
+        this.subsetError(DiagnosticCode.E1042, "Class fields cannot be named 'constructor'",
+          nameToken, 'constructor-field', 'class field name other than constructor',
+          'DEAL classes declare nominal record fields, not constructors or methods; choose the intended data field name.');
+      } else {
+        this.error(DiagnosticCode.E1042, "Class fields cannot be named 'constructor'", nameToken);
+      }
     }
     const optional = this.match(TokenType.QUESTION);
 
@@ -452,7 +470,14 @@ export class Parser {
 
     const diagCountBefore = this.diagnostics.length;
     if (this.match(TokenType.EQ_SIGN)) {
-      this.error(DiagnosticCode.E1007, 'Class field initializers are not supported', this.previous());
+      if (this.v16Syntax) {
+        this.subsetError(DiagnosticCode.E1007, 'Class field initializers are not supported',
+          this.previous(), 'field-initializer',
+          'class field type and presence declaration without an initializer',
+          'Supply intended field values at construction sites; deleting or relocating an initializer may change behavior and is not inferred.');
+      } else {
+        this.error(DiagnosticCode.E1007, 'Class field initializers are not supported', this.previous());
+      }
       this.parseExpression();
     }
     this.optionalSemicolon();
@@ -483,9 +508,13 @@ export class Parser {
 
     const sp = this.spanBetween(startToken, this.previousOrCurrent());
     if (isAsync !== suffix.isAsync && !suffix.isExternal) {
-      this.error(DiagnosticCode.E1011,
-        'Async implementations require Promise result notation; sync implementations forbid it',
-        startToken);
+      if (this.v16Syntax) {
+        this.resultNotationError(startToken, isAsync);
+      } else {
+        this.error(DiagnosticCode.E1011,
+          'Async implementations require Promise result notation; sync implementations forbid it',
+          startToken);
+      }
     }
     if (isAsync && suffix.isExternal) {
       this.error(DiagnosticCode.E1011, 'External declarations must omit async', startToken);
@@ -645,7 +674,14 @@ export class Parser {
     }
     let type: TypeNode | null = null;
     if (this.match(TokenType.COLON)) {
-      this.error(DiagnosticCode.E1013, 'For-of bindings must not have a type annotation', this.previous());
+      if (this.v16Syntax) {
+        this.subsetError(DiagnosticCode.E1013,
+          'For-of bindings must not have a type annotation', this.previous(),
+          'for-of-annotation', 'unannotated iteration binding',
+          'DEAL derives the iteration binding type from the checked iterable. See docs/spec-v1.6.md#for-of; example: for (let item of values) { consume(item); }. Choose the intended iterable; no element type is invented.');
+      } else {
+        this.error(DiagnosticCode.E1013, 'For-of bindings must not have a type annotation', this.previous());
+      }
       this.parseType();
     }
     if (!this.match(TokenType.OF)) {
@@ -680,8 +716,18 @@ export class Parser {
     const importToken = this.advance();
 
     if (!this.match(TokenType.STAR)) {
-      this.error(DiagnosticCode.E1019, "Expected '*' after 'import' (only namespace imports supported)", this.peek());
-      this.synchronize();
+      if (this.v16Syntax) {
+        this.rejectedSubset(DiagnosticCode.E1019,
+          'Only namespace imports are supported; write import * as alias from a module path',
+          this.peek(), 'namespace-import', 'import * as alias from a module path string',
+          'DEAL supports namespace imports, not named/default imports. See docs/spec-v1.6.md#import-forms-and-import-typing; example: import * as api from "./module";. Choose the intended alias and module explicitly; no replacement import or exported name is inferred.',
+          'import-form');
+        this.recoverUnsupportedStatement();
+      } else {
+        this.error(DiagnosticCode.E1019,
+          "Expected '*' after 'import' (only namespace imports supported)", this.peek());
+        this.synchronize();
+      }
       return null;
     }
     if (!this.match(TokenType.AS)) {
@@ -724,9 +770,19 @@ export class Parser {
     } else if (nextType === TokenType.CLASS) {
       declaration = this.parseClassDeclaration();
     } else {
-      this.error(DiagnosticCode.E1024,
-        "'export' must be followed by 'function', 'async function', or 'class'", this.peek());
-      this.synchronize();
+      if (this.v16Syntax) {
+        this.rejectedSubset(DiagnosticCode.E1024,
+          'Only function and class declarations can be exported; default, value and re-exports are unsupported',
+          this.peek(), 'export-form', 'export function or export class',
+          'Export a declared function or class from its defining module and import its namespace; no default binding, exported variable or forwarding module is inferred.',
+          'export-form');
+        if (this.peek().type === TokenType.LET) { this.advance(); }
+        this.recoverUnsupportedStatement();
+      } else {
+        this.error(DiagnosticCode.E1024,
+          "'export' must be followed by 'function', 'async function', or 'class'", this.peek());
+        this.synchronize();
+      }
       return null;
     }
 
@@ -806,8 +862,11 @@ export class Parser {
       return null;
     }
 
-    this.optionalSemicolon();
-    return new ExpressionStatement(expr.span, expr);
+    const semicolon = this.v16Syntax && this.match(TokenType.SEMICOLON);
+    if (!semicolon) { this.optionalSemicolon(); }
+    const statementSpan = semicolon
+      ? this.spanBetweenSpans(expr.span, this.spanOf(this.previous())) : expr.span;
+    return new ExpressionStatement(statementSpan, expr);
   }
 
   // =======================================================================
@@ -834,8 +893,8 @@ export class Parser {
 
     if (this.peek().type !== TokenType.RPAREN) {
       if (this.peek().type === TokenType.ELLIPSIS) {
-        this.error(DiagnosticCode.E1047,
-          'Rest parameters are not supported (function types carry no rest arm)', this.peek());
+        this.restParameterError(
+          'Rest parameters are not supported (function types carry no rest arm)');
         this.skipRestArmTokens();
       } else {
         const first = this.parseFunctionTypeParam();
@@ -849,8 +908,8 @@ export class Parser {
             break;
           }
           if (this.peek().type === TokenType.ELLIPSIS) {
-            this.error(DiagnosticCode.E1047,
-              'Rest parameters are not supported (function types carry no rest arm)', this.peek());
+            this.restParameterError(
+              'Rest parameters are not supported (function types carry no rest arm)');
             this.skipRestArmTokens();
             break;
           }
@@ -951,8 +1010,17 @@ export class Parser {
           this.spanBetween(this.tokenSpanStartOfType(inner), this.previousOrCurrent()),
           inner, member.lexeme === 'undefined');
       } else {
-        this.error(DiagnosticCode.E1030, "Expected 'null' after '|' in nullable type", this.peek());
-        break;
+        if (this.v16Syntax) {
+          this.rejectedSubset(DiagnosticCode.E1030,
+            'Arbitrary unions are not supported; only null/undefined may widen a base type',
+            this.peek(), 'nullable-member', 'null or undefined',
+            'Choose one base type with optional null/undefined members, or an intentional unknown contract with checked extraction.',
+            'arbitrary-union');
+          this.parseArrayTypeNode();
+        } else {
+          this.error(DiagnosticCode.E1030, "Expected 'null' after '|' in nullable type", this.peek());
+          break;
+        }
       }
     }
     return inner;
@@ -1061,7 +1129,7 @@ export class Parser {
     }
 
     if (this.peek().type === TokenType.ELLIPSIS) {
-      this.error(DiagnosticCode.E1047, 'Rest parameters are not supported', this.peek());
+      this.restParameterError('Rest parameters are not supported');
       this.skipRestParameterTokens();
       return new ParamListResult(params);
     }
@@ -1077,7 +1145,7 @@ export class Parser {
         break;
       }
       if (this.peek().type === TokenType.ELLIPSIS) {
-        this.error(DiagnosticCode.E1047, 'Rest parameters are not supported', this.peek());
+        this.restParameterError('Rest parameters are not supported');
         this.skipRestParameterTokens();
         break;
       }
@@ -1213,7 +1281,13 @@ export class Parser {
         return null;
       }
       if (!(expr instanceof CallExpr)) {
-        this.error(DiagnosticCode.E1042, "'await' must be followed by a function call", awaitToken);
+        if (this.v16Syntax) {
+          this.subsetError(DiagnosticCode.E1042, "'await' must be followed by a function call", awaitToken,
+            'await-call', 'direct awaited call expression',
+            'DEAL await syntax requires a call; choose the intended async callable rather than inventing a call or Promise value.');
+        } else {
+          this.error(DiagnosticCode.E1042, "'await' must be followed by a function call", awaitToken);
+        }
       }
       const sp = this.spanBetweenSpans(this.spanOf(awaitToken), expr.span);
       return new AwaitExpression(sp, expr);
@@ -1314,6 +1388,12 @@ export class Parser {
         }
       } else {
         break;
+      }
+    }
+
+    if (this.v16Syntax && this.match(TokenType.DECREMENT)) {
+      if (!Parser.isValidAssignmentTarget(expr)) {
+        this.errorOnNode(DiagnosticCode.E1033, 'Invalid update target', expr);
       }
     }
 
@@ -1517,7 +1597,7 @@ export class Parser {
                                   eofRawScalarIndex: number,
                                   templatePrecedingCount: number): ExpressionNode {
     // 1. Sub-lex the expression substring
-    const subLexer = new Lexer(source, this.file);
+    const subLexer = new Lexer(source, this.file, true, this.v16Syntax);
     const subResult = subLexer.tokenize();
 
     // 2. Merge sub-lexer diagnostics rebased through the scalar map.
@@ -1537,7 +1617,8 @@ export class Parser {
             ? new DiagnosticNote(n.message, rebasedNote) : n);
         }
         this.diagnostics.push(new CompilerDiagnostic(d.code, d.severity,
-          d.message, rebased, rebasedNotes));
+          d.message, rebased, rebasedNotes, d.missingSymbols, d.facts,
+          d.excerpt, d.occurrence));
       } else {
         this.diagnostics.push(d);
       }
@@ -1596,7 +1677,7 @@ export class Parser {
     }
 
     // 5. Parse the interpolated expression under the sub-parser.
-    const subParser = new Parser(adjusted, this.file, []);
+    const subParser = new Parser(adjusted, this.file, [], this.v16Syntax);
     let expr = subParser.parseExpression();
 
     // 6. Merge sub-parser diagnostics.
@@ -1693,9 +1774,13 @@ export class Parser {
     }
 
     if (isAsync !== suffix.isAsync) {
-      this.error(DiagnosticCode.E1011,
-        'Async implementations require Promise result notation; sync implementations forbid it',
-        startToken);
+      if (this.v16Syntax) {
+        this.resultNotationError(startToken, isAsync);
+      } else {
+        this.error(DiagnosticCode.E1011,
+          'Async implementations require Promise result notation; sync implementations forbid it',
+          startToken);
+      }
     }
     const sp = this.spanBetween(startToken, this.previousOrCurrent());
     return new FunctionExpr(sp, suffix.params, suffix.returnType, suffix.body, suffix.isAsync);
@@ -1739,7 +1824,7 @@ export class Parser {
     const lbrace = this.advance();
     const properties: Property[] = [];
 
-    if (Parser.isPropertyName(this.peek())) {
+    if (Parser.isObjectKey(this.peek())) {
       const first = this.parseProperty();
       if (first !== null) {
         properties.push(first);
@@ -1749,9 +1834,9 @@ export class Parser {
         if (this.peek().type === TokenType.RBRACE) {
           break;
         }
-        if (!Parser.isPropertyName(this.peek())) {
+        if (!Parser.isObjectKey(this.peek())) {
           this.error(DiagnosticCode.E1038,
-            'Expected property name (identifier) in object literal', this.peek());
+            'Expected object literal key', this.peek());
           break;
         }
         const prop = this.parseProperty();
@@ -1789,18 +1874,43 @@ export class Parser {
       || t === TokenType.CATCH || t === TokenType.THROW || t === TokenType.AS;
   }
 
+  private static isObjectKey(token: Token): boolean {
+    return Parser.isPropertyName(token) || token.type === TokenType.STRING_LITERAL
+      || token.type === TokenType.LBRACKET;
+  }
+
   private expectPropertyName(code: DiagnosticCode, message: string): Token | null {
     if (Parser.isPropertyName(this.peek())) {
       return this.advance();
     }
-    this.error(code, message, this.peek());
+    if (this.v16Syntax) {
+      this.expectedToken(code, message, type);
+    } else {
+      this.error(code, message, this.peek());
+    }
     return null;
   }
 
   private parseProperty(): Property | null {
     const nameToken = this.advance();
-
+    let key: ExpressionNode | null = null;
+    let name: string | null = nameToken.lexeme;
+    if (nameToken.type === TokenType.LBRACKET) {
+      key = this.parseExpression();
+      if (key === null) {
+        return null;
+      }
+      this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']' after computed key");
+      name = null;
+    } else if (nameToken.type === TokenType.STRING_LITERAL) {
+      name = Parser.unescapeString(nameToken.lexeme);
+    }
     if (!this.match(TokenType.COLON)) {
+      if (Parser.isPropertyName(nameToken.type)
+          && (this.peek().type === TokenType.COMMA || this.peek().type === TokenType.RBRACE)) {
+        return new Property(this.spanOf(nameToken), name, null,
+          new IdentifierExpr(this.spanOf(nameToken), name as string));
+      }
       this.error(DiagnosticCode.E1008, "Expected ':' after property name", this.peek());
       return null;
     }
@@ -1811,7 +1921,7 @@ export class Parser {
     }
 
     const sp = this.combineTokenAndSpan(nameToken, value.span);
-    return new Property(sp, nameToken.lexeme, value);
+    return new Property(sp, name, key, value);
   }
 
   // =======================================================================
@@ -1848,7 +1958,7 @@ export class Parser {
     if (this.pos === 0) {
       return this.peek();
     }
-    let index: number = this.pos;
+    let index: number = this.pos - 1;
     if (index > this.tokens.length - 1) {
       index = this.tokens.length - 1;
     }
@@ -1885,7 +1995,11 @@ export class Parser {
         || (type === TokenType.IDENTIFIER && Parser.isIdentifier(this.peek().type))) {
       return this.advance();
     }
-    this.error(code, message, this.peek());
+    if (this.v16Syntax) {
+      this.expectedToken(code, message, type);
+    } else {
+      this.error(code, message, this.peek());
+    }
     return null;
   }
 
@@ -1900,7 +2014,41 @@ export class Parser {
     if (this.pos > 0 && this.tokens[this.pos - 1].type === TokenType.SEMICOLON) {
       return;
     }
-    this.error(DiagnosticCode.E1053, this.missingTerminatorMessage(), this.peek());
+    if (!this.v16Syntax) {
+      this.error(DiagnosticCode.E1053, this.missingTerminatorMessage(), this.peek());
+      return;
+    }
+    const token = this.peek();
+    const lexeme = token.lexeme;
+    let end = Math.min(80, lexeme.length);
+    if (end < lexeme.length && end > 0) {
+      const before = lexeme.charCodeAt(end - 1);
+      const after = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const range = token.range(this.file);
+    const insertion: SyntaxInsertion | null = Parser.isCertainTerminatorBoundary(this.tokens, this.pos)
+      && range.origin === RangeOrigin.SOURCE ? new SyntaxInsertion(range.startScalarOffset, ';') : null;
+    const facts = new DiagnosticFacts('syntax.missing-terminator', 'parse.terminator',
+      TokenType.SEMICOLON.name, token.type.name,
+      ["Terminate the preceding statement with ';' at this boundary."]).withSyntax(
+      new SyntaxContext('terminator', ['SEMICOLON'], token.type.name,
+        lexeme.substring(0, end), lexeme.length, end < lexeme.length).withInsertion(insertion));
+    this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1053, 'error',
+      this.missingTerminatorMessage(), token).withFacts(facts));
+  }
+
+  private static isCertainTerminatorBoundary(tokens: Token[], pos: number): boolean {
+    if (pos < 0 || pos >= tokens.length) { return false; }
+    const type = tokens[pos].type;
+    if (type === TokenType.EOF || type === TokenType.RBRACE || type === TokenType.LET
+        || type === TokenType.CLASS || type === TokenType.FUNCTION || type === TokenType.RETURN
+        || type === TokenType.IF || type === TokenType.WHILE || type === TokenType.FOR
+        || type === TokenType.BREAK || type === TokenType.CONTINUE || type === TokenType.IMPORT
+        || type === TokenType.EXPORT || type === TokenType.DELETE || type === TokenType.TRY
+        || type === TokenType.THROW) { return true; }
+    return type === TokenType.ASYNC && pos + 1 < tokens.length
+      && tokens[pos + 1].type === TokenType.FUNCTION;
   }
 
   private missingTerminatorMessage(): string {
@@ -1977,6 +2125,113 @@ export class Parser {
     this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token));
   }
 
+  private functionExpressionStatementError(): void {
+    if (this.v16Syntax) {
+      this.subsetError(DiagnosticCode.E1042, 'Function expression statements require parentheses',
+        this.peek(), 'function-expression-statement', 'parenthesized function expression statement',
+        'Parenthesize an intended function expression statement; a declaration is a different form.');
+    } else {
+      this.error(DiagnosticCode.E1042, 'Function expression statements require parentheses', this.peek());
+    }
+  }
+
+  private subsetError(code: DiagnosticCode, message: string, token: Token,
+                      rule: string, expected: string, guidance: string): void {
+    let lexeme = token.lexeme;
+    let end = Math.min(80, lexeme.length);
+    if (end < lexeme.length && end > 0) {
+      const before = lexeme.charCodeAt(end - 1);
+      const after = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const facts = new DiagnosticFacts('syntax.subset.' + rule, 'parse.subset',
+      expected, token.type.name, [guidance]).withSyntax(new SyntaxContext(
+      'subset.' + rule, [], token.type.name, lexeme.substring(0, end), lexeme.length,
+      end < lexeme.length));
+    this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token).withFacts(facts));
+  }
+
+  private expectedToken(code: DiagnosticCode, message: string, expected: TokenType): void {
+    const token = this.peek();
+    const lexeme = token.lexeme;
+    let end = Math.min(80, lexeme.length);
+    if (end < lexeme.length && end > 0) {
+      const before = lexeme.charCodeAt(end - 1);
+      const after = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const expectedKinds: string[] = expected === TokenType.IDENTIFIER
+      ? ['IDENTIFIER', 'ASYNC', 'AS', 'FROM', 'OF'] : [expected.name];
+    const facts = new DiagnosticFacts('syntax.expected-token', 'parse.token',
+      expected.name, token.type.name, []).withSyntax(new SyntaxContext('token',
+      expectedKinds, token.type.name, lexeme.substring(0, end), lexeme.length,
+      end < lexeme.length));
+    this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token).withFacts(facts));
+  }
+
+  private resultNotationError(start: Token, isAsync: boolean): void {
+    const actual = isAsync ? 'ordinary result notation' : 'Promise<T> result notation';
+    const expected = isAsync ? 'Promise<T> result notation' : 'ordinary result notation';
+    const lexeme = start.lexeme;
+    const end = Math.min(80, lexeme.length);
+    const facts = new DiagnosticFacts('syntax.result-notation', 'parse.result',
+      expected, actual,
+      ['Choose the intended sync or async implementation and make its marker, result notation and callers consistent; no automatic Promise or await rewrite is implied.'])
+      .withSyntax(new SyntaxContext('result-notation', [], start.type.name,
+        lexeme.substring(0, end), lexeme.length, end < lexeme.length));
+    this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1011, 'error',
+      'Async implementations require Promise result notation; sync implementations forbid it', start)
+      .withFacts(facts));
+  }
+
+  private restParameterError(message: string): void {
+    if (this.v16Syntax) {
+      this.subsetError(DiagnosticCode.E1047, message, this.peek(), 'rest-parameter',
+        'fixed annotated parameters',
+        'DEAL has no rest parameter syntax; choose the intended fixed signature or an explicitly typed collection parameter and update callers consistently.');
+    } else {
+      this.error(DiagnosticCode.E1047, message, this.peek());
+    }
+  }
+
+  private rejectedSubset(code: DiagnosticCode, message: string, token: Token,
+                         rule: string, expected: string, guidance: string,
+                         feature: string): void {
+    const lexeme = token.lexeme;
+    let end = Math.min(80, lexeme.length);
+    if (end < lexeme.length && end > 0) {
+      const before = lexeme.charCodeAt(end - 1);
+      const after = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const facts = new DiagnosticFacts('syntax.subset.' + rule, 'parse.subset',
+      expected, token.type.name, [guidance]).withSyntax(new SyntaxContext(
+      'subset.' + rule, [], token.type.name, lexeme.substring(0, end), lexeme.length,
+      end < lexeme.length)).withLanguageDifference(new LanguageDifference(
+      'TYPESCRIPT', 'UNSUPPORTED_SYNTAX', feature));
+    this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token).withFacts(facts));
+  }
+
+  private recoverUnsupportedStatement(): void {
+    let parentheses: number = 0;
+    let brackets: number = 0;
+    let braces: number = 0;
+    while (!this.isAtEnd()) {
+      const kind = this.peek().type;
+      if (parentheses === 0 && brackets === 0 && braces === 0) {
+        if (kind === TokenType.SEMICOLON) { this.advance(); return; }
+        if (Parser.isStatementBoundary(kind) && kind !== TokenType.LBRACE) { return; }
+      }
+      if (kind === TokenType.LPAREN) { parentheses++; }
+      else if (kind === TokenType.LBRACKET) { brackets++; }
+      else if (kind === TokenType.LBRACE) { braces++; }
+      else if (kind === TokenType.RPAREN) { if (parentheses === 0) { return; } parentheses--; }
+      else if (kind === TokenType.RBRACKET) { if (brackets === 0) { return; } brackets--; }
+      else if (kind === TokenType.RBRACE) { if (braces === 0) { return; } braces--; }
+      this.advance();
+    }
+  }
+
   private errorOnNode(code: DiagnosticCode, message: string, node: ExpressionNode): void {
     const range = node.span.range();
     const notes: DiagnosticNote[] = [];
@@ -2042,7 +2297,8 @@ export class Parser {
     return type === TokenType.NULL || type === TokenType.TRUE || type === TokenType.FALSE
       || type === TokenType.NUMBER_LITERAL || type === TokenType.STRING_LITERAL
       || type === TokenType.TEMPLATE_LITERAL || type === TokenType.IDENTIFIER
-      || type === TokenType.BANG || type === TokenType.MINUS || type === TokenType.LPAREN
+      || type === TokenType.BANG || type === TokenType.MINUS || type === TokenType.DECREMENT
+      || type === TokenType.LPAREN
       || type === TokenType.LBRACKET || type === TokenType.LBRACE || type === TokenType.FUNCTION
       || type === TokenType.AWAIT || type === TokenType.ASYNC || type === TokenType.AS
       || type === TokenType.FROM || type === TokenType.OF || type === TokenType.TYPEOF;
@@ -2131,30 +2387,6 @@ export class Parser {
   }
 
   private static unescapeString(lexeme: string): string {
-    const inner = lexeme.substring(1, lexeme.length - 1);
-    let sb = '';
-    for (let i = 0; i < inner.length; i++) {
-      const c = inner.charCodeAt(i);
-      if (c === 0x5C && i + 1 < inner.length) {
-        i++;
-        const esc = inner.charCodeAt(i);
-        if (esc === 0x6E) {
-          sb += '\n';
-        } else if (esc === 0x74) {
-          sb += '\t';
-        } else if (esc === 0x5C) {
-          sb += '\\';
-        } else if (esc === 0x22) {
-          sb += '"';
-        } else if (esc === 0x27) {
-          sb += '\'';
-        } else {
-          sb += '\\' + String.fromCharCode(esc);
-        }
-      } else {
-        sb += String.fromCharCode(c);
-      }
-    }
-    return sb;
+    return TemplateScanner.decodeText(lexeme.substring(1, lexeme.length - 1));
   }
 }

@@ -37,7 +37,7 @@ import {
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
   FieldWritePayload,
   ExportPublishPayload, ExternalEntryPayload, EntryInvokePayload, ProvidedField,
-  FieldBoundary, ClassNewPayload, JsonFromClassPayload, JsonToClassPayload,
+  FieldBoundary, ClassNewPayload, JsonParsePayload, JsonFromClassPayload, JsonToClassPayload,
   AsyncStartPayload, AwaitPayload, HasFieldPayload, MemberDeletePayload, IndexDeletePayload,
   FieldDeletePayload, DeletePayload
 } from './ir/kind-payload';
@@ -72,7 +72,8 @@ import {
   TypeUndefined, TypeNull, TypeUnknown, TypeVoid, TypeFunc, TypeClass, Types
 } from '../types/types';
 import {
-  DescFunc, DescUndefined, DescVoid, DescNull, DescBoolean, DescClass, RuntimeDescriptor
+  DescFunc, DescUndefined, DescVoid, DescNull, DescBoolean, DescString, DescClass,
+  RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import {
   ScalarValue, ScalarUndefined, ScalarNull, ScalarBoolean, ScalarNumber, ScalarString
@@ -81,7 +82,9 @@ import { FunctionBindingRegistry } from './function-binding-registry';
 import { ContainerPayloadDescriptors } from './container-payload-descriptors';
 import { DescriptorService } from './checked-input';
 import { ComparisonSelectorLowering } from './comparison-selector-lowering';
-import { SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol, ClassSymbol } from '../checker/symbols';
+import {
+  SymbolTable, VariableSymbol, ModuleSymbol, FunctionSymbol, ClassSymbol, IntrinsicSymbol
+} from '../checker/symbols';
 import { NameResolver } from '../checker/name-resolver';
 import { StdlibCallRecognition, StdlibCatalogEntry, StdlibFunctionCatalog } from './stdlib-function-catalog';
 import { ExternalModuleKind, ResolvedImport } from './ir/module-tail';
@@ -521,6 +524,7 @@ export class ClassLayoutPlan {
 
 export class ModuleLowerer {
   private readonly module: ModuleId;
+  private readonly entryReturn: RuntimeDescriptor;
   private readonly sourceId: string;
   private readonly checks: CheckResult;
   private readonly ids: SemanticIdAllocator;
@@ -606,7 +610,7 @@ export class ModuleLowerer {
               ids: SemanticIdAllocator, bindingCore: boolean, closureCore: boolean,
               groupCore: boolean, proofAnalysis: boolean, creationRuleAnalysis: boolean,
               shapeMapAnalysis: boolean, programSpan: Span, fullProgram: boolean,
-              classCore: boolean) {
+              classCore: boolean, profile: SemanticProfile = SemanticProfile.DEAL_V1_5_BINARY64) {
     if (module === null) {
       throw new Error('module must not be null');
     }
@@ -623,6 +627,8 @@ export class ModuleLowerer {
       throw new Error('programSpan must not be null');
     }
     this.module = module;
+    this.entryReturn = profile === SemanticProfile.DEAL_V1_6_BINARY64
+      ? DescVoid.INSTANCE : DescNull.INSTANCE;
     this.sourceId = sourceId;
     this.checks = checks;
     this.ids = ids;
@@ -1268,7 +1274,14 @@ export class ModuleLowerer {
         }
         fragments.push(this.lowerConst(part as LiteralExpr, null));
       } else {
-        fragments.push(this.lowerOperand(part, null));
+        let value = this.lowerOperand(part, null);
+        if (this.checkedType(part) instanceof TypeNumber) {
+          value = this.emitOperandOp(SemanticOpKind.UNARY,
+            new UnaryPayload(UnarySelector.NUMBER_TO_STRING),
+            [value], [this.valueDescriptorOf(TypeNumber.INSTANCE)], part.span,
+            this.valueDescriptorOf(TypeString.INSTANCE), FailurePolicyId.NO_DEAL_FAILURE, null);
+        }
+        fragments.push(value);
       }
     }
     return this.emitOperandOp(SemanticOpKind.STRING_CONCAT,
@@ -1745,16 +1758,146 @@ export class ModuleLowerer {
     if (!(type instanceof TypeTable)) {
       throw new Error('object literal of non-table checked type (producer defect)');
     }
+    for (let i = 0; i < literal.properties.length; i++) {
+      if (literal.properties[i].key !== null) {
+        return this.lowerComputedRecord(literal, slot);
+      }
+    }
     const entries: TableEntry[] = [];
     for (let i = 0; i < literal.properties.length; i++) {
       const property = literal.properties[i];
       const value = this.lowerExpressionCore(property.value, null);
-      entries.push(new TableEntry(property.name, value));
+      entries.push(new TableEntry(property.name as string, value));
     }
     return this.emitOperandOp(SemanticOpKind.TABLE_NEW,
       new TableNewPayload(entries), [], [],
       literal.span, ContainerPayloadDescriptors.resultDescriptorOf(TypeTable.INSTANCE),
       FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerComputedRecord(literal: ObjectLiteralExpr, slot: ValueId | null): ValueId {
+    const span = literal.span;
+    const table = this.valueDescriptorOf(this.checkedType(literal));
+    const storage = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(storage, this.currentBlock(), true, BindingCellKind.DIRECT, 0),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    const empty = this.emitValueOp(SemanticOpKind.TABLE_NEW, new TableNewPayload([]),
+      span, table, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(storage, 0, empty),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    for (let i = 0; i < literal.properties.length; i++) {
+      const property = literal.properties[i];
+      const entrySpan = property.span;
+      const key = property.key === null ? this.emitRecordKey(property.name as string, entrySpan)
+        : this.lowerOperand(property.key as ExpressionNode, null);
+      const value = this.lowerExpressionCore(property.value, null);
+      const receiver = this.emitBuiltinLoad(storage, table, entrySpan, null);
+      const duplicate = this.emitValueOp(SemanticOpKind.HAS_FIELD,
+        new HasFieldPayload(receiver, null, key), entrySpan,
+        DescBoolean.INSTANCE, FailurePolicyId.NO_DEAL_FAILURE);
+      const rejected = this.allocateBlock();
+      const branch = this.emitUserNullOp(SemanticOpKind.BRANCH,
+        new BranchPayload(ControlSelector.IF, duplicate, rejected, null),
+        entrySpan, FailurePolicyId.NO_DEAL_FAILURE);
+      this.pushBlockParent(branch);
+      this.pushBlock(rejected);
+      try {
+        const error = this.emitDuplicateRecordError(entrySpan);
+        this.emitNullOp(SemanticOpKind.THROW, new ThrowPayload(error), entrySpan,
+          FailurePolicyId.THROW_TRANSFER, SourceOriginKind.SYNTHETIC, this.currentParent());
+        this.terminateBlock();
+      } finally {
+        this.popBlock();
+        this.popBlockParent();
+      }
+      const chain = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      this.chainParents.push(chain);
+      let stored: ValueId;
+      let children: OpId[];
+      try {
+        const destination = this.emitBuiltinLoad(storage, table, entrySpan, null);
+        const savedKey = this.saveRecordOperand(key, DescString.INSTANCE, entrySpan);
+        stored = this.saveRecordOperand(value,
+          this.valueDescriptorOf(this.checkedType(property.value)), entrySpan);
+        const normalized = this.emitChainChildOp(SemanticOpKind.INDEX_NORMALIZE,
+          new IndexNormalizePayload(IndexMode.TABLE_WRITE, savedKey, savedKey), entrySpan,
+          DescString.INSTANCE, FailurePolicyId.NO_DEAL_FAILURE);
+        const commit = this.emitNullOp(SemanticOpKind.INDEX_WRITE,
+          new IndexWritePayload(destination, normalized, stored), entrySpan,
+          FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC, chain);
+        children = [this.producerOpId(destination), this.producerOpId(savedKey),
+          this.producerOpId(stored), this.producerOpId(normalized), commit];
+      } finally {
+        this.chainParents.pop();
+      }
+      const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+      const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(entrySpan),
+        SourceOriginKind.SYNTHETIC, anchor, this.currentParent());
+      this.emit(this.buildOpWith(chain, SemanticOpKind.ASSIGN,
+        new AssignPayload(AssignTargetKind.TABLE_SLOT, children), stored,
+        this.valueDescriptorOf(this.checkedType(property.value)),
+        [], [], FailurePolicyId.NO_DEAL_FAILURE, origin));
+    }
+    return this.emitBuiltinLoad(storage, table, span, slot);
+  }
+
+  private emitBuiltinLoad(binding: BindingId, descriptor: RuntimeDescriptor, span: Span,
+                          slot: ValueId | null): ValueId {
+    const value = this.emitValueOpSlot(SemanticOpKind.BINDING_LOAD,
+      new BindingLoadPayload(binding, 0), span, descriptor,
+      FailurePolicyId.NO_DEAL_FAILURE, slot);
+    this.registerDynamicMaterialization(value, this.producerOpId(value), descriptor);
+    return value;
+  }
+
+  private saveRecordOperand(value: ValueId, descriptor: RuntimeDescriptor,
+                            span: Span): ValueId {
+    const saved = this.ids.nextBindingId(this.module, this.nextOrdinal++, 0);
+    this.emitUserNullOp(SemanticOpKind.BINDING_ALLOC,
+      new BindingAllocPayload(saved, this.currentBlock(), true, BindingCellKind.DIRECT, 0),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+      new BindingInitPayload(saved, 0, value),
+      span, FailurePolicyId.NO_DEAL_FAILURE);
+    return this.emitBuiltinLoad(saved, descriptor, span, null);
+  }
+
+  private emitRecordKey(text: string, span: Span): ValueId {
+    return this.emitValueOp(SemanticOpKind.CONST,
+      new ConstPayload(new ScalarString(text)), span,
+      DescString.INSTANCE, FailurePolicyId.NO_DEAL_FAILURE);
+  }
+
+  private emitDuplicateRecordError(span: Span): ValueId {
+    const name = this.emitRecordKey('Error', span);
+    const message = this.emitRecordKey('Duplicate Record key', span);
+    const owner = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const boundaries: FieldBoundary[] = [];
+    const checks: SemanticOp[] = [];
+    const layout = ClassLayout.BUILTIN_ERROR;
+    for (let i = 0; i < layout.fields.length; i++) {
+      const field = layout.fields[i];
+      const check = this.buildFieldBoundary(BoundaryKind.CLASS_LITERAL_FIELD,
+        field.descriptor, field.name === 'name' ? name : message, span, owner);
+      checks.push(check);
+      boundaries.push(new FieldBoundary(field.name, BoundaryKind.CLASS_LITERAL_FIELD,
+        check.opId));
+    }
+    const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.SYNTHETIC,
+      this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0), this.currentParent());
+    this.emit(this.buildOp(owner, SemanticOpKind.CLASS_NEW,
+      new ClassNewPayload(ClassId.ERROR, layout, [
+        new ProvidedField('name', name), new ProvidedField('message', message)],
+        ConstructionProvider.BUILTIN_ERROR, null, boundaries),
+      result, new DescClass(ClassId.ERROR), FailurePolicyId.CLASS_CONSTRUCTION, origin));
+    for (let i = 0; i < checks.length; i++) {
+      this.emit(checks[i]);
+    }
+    return result;
   }
 
   private layoutOfClassText(classIdText: string): ClassLayout | null {
@@ -1803,8 +1946,8 @@ export class ModuleLowerer {
     for (let i = 0; i < literal.properties.length; i++) {
       const property = literal.properties[i];
       const value = this.lowerExpressionCore(property.value, null);
-      providedFields.push(new ProvidedField(property.name, value));
-      providedValues.set(property.name, value);
+      providedFields.push(new ProvidedField(property.name as string, value));
+      providedValues.set(property.name as string, value);
     }
     const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
@@ -1995,6 +2138,13 @@ export class ModuleLowerer {
       return this.materializeImportRead(access, access.obj as IdentifierExpr, slot).value;
     }
     const objectType = this.checkedType(access.obj);
+    if (objectType instanceof TypeString && access.field === 'length') {
+      const entry = StdlibFunctionCatalog.forFunction(StdlibFunctionId.STRING_LENGTH);
+      if (entry === null) {
+        throw new Error('the closed stdlib catalog does not carry STRING_LENGTH');
+      }
+      return this.emitStdlibAlgorithm(entry, [this.lowerOperand(access.obj, null)], access.span, slot);
+    }
     if (objectType instanceof TypeArray && access.field === 'length') {
       return this.lowerArrayLength(access, slot);
     }
@@ -2616,14 +2766,37 @@ export class ModuleLowerer {
       return this.lowerStdlibCall(call, slot, stdlibEntry);
     }
     if (call.callee instanceof IdentifierExpr) {
-      return this.lowerUserCall(call, slot, call.callee as IdentifierExpr);
+      const identifier = call.callee as IdentifierExpr;
+      const symbol = this.currentCheckerScope().resolve(identifier.name);
+      if (symbol instanceof IntrinsicSymbol) {
+        if (identifier.name === 'String') {
+          return this.lowerStringIntrinsic(call, slot);
+        }
+        if (identifier.name === 'Number') {
+          return this.lowerNumberIntrinsic(call, slot);
+        }
+      }
+      return this.lowerUserCall(call, slot, identifier);
     }
     if (call.callee instanceof MemberAccessExpr) {
       const access = call.callee as MemberAccessExpr;
-      if (access.obj instanceof IdentifierExpr
-          && this.isModuleSymbol((access.obj as IdentifierExpr).name)) {
-        return this.lowerUserCallImport(call, slot, access,
-          access.obj as IdentifierExpr);
+      if (access.obj instanceof IdentifierExpr) {
+        const namespace = access.obj as IdentifierExpr;
+        if (this.isModuleSymbol(namespace.name)) {
+          return this.lowerUserCallImport(call, slot, access, namespace);
+        }
+        if (namespace.name === 'JSON' && access.field === 'parse'
+            && this.currentCheckerScope().resolve(namespace.name) === null) {
+          const text = this.lowerIntrinsicOperand(call.args[0]);
+          const target = this.valueDescriptorOf(this.checkedType(call));
+          return this.emitOperandOp(SemanticOpKind.JSON_PARSE, new JsonParsePayload(text, target),
+            [text], [DescString.INSTANCE], call.span, target, FailurePolicyId.JSON_RECONSTRUCTION, slot);
+        }
+        if (namespace.name === 'console'
+            && (access.field === 'log' || access.field === 'error')
+            && this.currentCheckerScope().resolve(namespace.name) === null) {
+          return this.lowerBuiltinConsole(call, slot, access.field);
+        }
       }
     }
     const dynamicCallee = this.lowerExpressionCore(call.callee, null);
@@ -3054,7 +3227,6 @@ export class ModuleLowerer {
 
   private lowerStdlibCall(call: CallExpr, slot: ValueId | null,
                           entry: StdlibCatalogEntry): ValueId {
-    const functionId = entry.function;
     const field = entry.exportName;
     const stdlibModule = new ModuleId(entry.modulePath);
     const exportDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(
@@ -3077,17 +3249,74 @@ export class ModuleLowerer {
     for (let i = 0; i < call.args.length; i++) {
       args.push(this.lowerParameterArgument(call, i));
     }
+    return this.emitStdlibAlgorithm(entry, args, call.span, slot);
+  }
+
+  private lowerStringIntrinsic(call: CallExpr, slot: ValueId | null): ValueId {
+    const value = this.lowerIntrinsicOperand(call.args[0]);
+    return this.emitOperandOp(SemanticOpKind.UNARY,
+      new UnaryPayload(UnarySelector.NUMBER_TO_STRING),
+      [value], [this.valueDescriptorOf(TypeNumber.INSTANCE)], call.span,
+      this.valueDescriptorOf(TypeString.INSTANCE), FailurePolicyId.NO_DEAL_FAILURE, slot);
+  }
+
+  private lowerNumberIntrinsic(call: CallExpr, slot: ValueId | null): ValueId {
+    const entry = StdlibFunctionCatalog.forFunction(StdlibFunctionId.STRING_TO_NUMBER);
+    if (entry === null) {
+      throw new Error('the closed stdlib catalog does not carry STRING_TO_NUMBER');
+    }
+    return this.emitStdlibAlgorithm(entry, [this.lowerIntrinsicOperand(call.args[0])],
+      call.span, slot);
+  }
+
+  private lowerBuiltinConsole(call: CallExpr, slot: ValueId | null,
+                              field: string): ValueId {
+    const entry = StdlibFunctionCatalog.forFunction(field === 'log'
+      ? StdlibFunctionId.CONSOLE_LOG : StdlibFunctionId.CONSOLE_ERROR);
+    if (entry === null) {
+      throw new Error('the closed stdlib catalog does not carry console.' + field);
+    }
+    const args: ValueId[] = [];
+    for (let i = 0; i < call.args.length; i++) {
+      args.push(this.lowerIntrinsicOperand(call.args[i]));
+    }
+    return this.emitStdlibAlgorithm(entry, args, call.span, slot);
+  }
+
+  private lowerIntrinsicOperand(expr: ExpressionNode): ValueId {
+    const value = this.lowerOperand(expr, null);
+    if (!this.checks.narrowedReads.has(expr)
+        || expr instanceof MemberAccessExpr || expr instanceof IndexExpr) {
+      return value;
+    }
+    const descriptor = this.valueDescriptorOf(this.checkedType(expr));
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(expr.span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const admitted = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    this.emit(this.buildOpWith(opId, SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.NARROWED_READ, descriptor, value,
+        new RuntimeValidation('runtime-validation')),
+      admitted, descriptor, [value], [descriptor],
+      ModuleLowerer.descriptorKindPolicy(descriptor), origin));
+    return admitted;
+  }
+
+  private emitStdlibAlgorithm(entry: StdlibCatalogEntry, args: ValueId[], span: Span,
+                              slot: ValueId | null): ValueId {
+    const functionId = entry.function;
     const parameterDescriptors = entry.parameterDescriptors;
     if (args.length !== parameterDescriptors.length) {
-      throw new Error('stdlib call ' + functionId + ' (' + entry.modulePath + '.' + field
-        + ') with ' + args.length + ' arguments for ' + parameterDescriptors.length
-        + ' declared parameters');
+      throw new Error('stdlib call ' + functionId + ' (' + entry.modulePath + '.'
+        + entry.exportName + ') with ' + args.length + ' arguments for '
+        + parameterDescriptors.length + ' declared parameters');
     }
     const resultType = entry.returnDescriptor;
     const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
     const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
-    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
       SourceOriginKind.USER, anchor, this.currentParent());
     this.emit(this.buildOpWith(opId, SemanticOpKind.STDLIB_CALL,
       new StdlibCallPayload(functionId, args, SemanticCapability.STDLIB_SEMANTICS),
@@ -3095,9 +3324,9 @@ export class ModuleLowerer {
       ModuleLowerer.stdlibPolicy(functionId), origin));
     for (let i = 0; i < args.length; i++) {
       this.emitChildBoundary(BoundaryKind.STDLIB_PARAMETER, parameterDescriptors[i],
-        args[i], call.span, opId);
+        args[i], span, opId);
     }
-    this.emitChildBoundary(BoundaryKind.STDLIB_RETURN, resultType, result, call.span, opId);
+    this.emitChildBoundary(BoundaryKind.STDLIB_RETURN, resultType, result, span, opId);
     return result;
   }
 
@@ -4709,9 +4938,10 @@ export class ModuleLowerer {
       return null;
     }
     if (main.signature.paramTypes.length > 0
-        || !(main.signature.returnType instanceof DescNull)
+        || main.signature.returnType !== this.entryReturn
         || main.signature.isAsync) {
-      throw new Error("entry main must have the pinned non-async signature '(): null'");
+      throw new Error("entry main must have the pinned non-async signature '(): "
+        + this.entryReturn.canonicalSpecText() + "'");
     }
     if (main.callSiteUsed) {
       throw new Error('entry main is called from source and delegated from ' + delegatedFrom);
@@ -4733,7 +4963,7 @@ export class ModuleLowerer {
       new CallPayload(CallMode.DIRECT,
         new CallCalleeStatic(new LoweredBodyBinding(main.functionId, main.bodyBlock)),
         main.signature, [], main.returnBoundaryOpId, null, main.bodyBlock, null),
-      result, ContainerPayloadDescriptors.resultDescriptorOf(TypeNull.INSTANCE), [], [],
+      result, this.entryReturn, [], [],
       FailurePolicyId.NO_DEAL_FAILURE, origin));
     this.emitNullOp(SemanticOpKind.DISCARD, new DiscardPayload(result),
       this.programSpan, FailurePolicyId.NO_DEAL_FAILURE, SourceOriginKind.SYNTHETIC, null);
@@ -4963,7 +5193,7 @@ export class ModuleLowerer {
       new CallPayload(CallMode.DIRECT,
         new CallCalleeStatic(new LoweredBodyBinding(main.functionId, main.bodyBlock)),
         main.signature, [], main.returnBoundaryOpId, null, main.bodyBlock, null),
-      result, ContainerPayloadDescriptors.resultDescriptorOf(TypeNull.INSTANCE), [], [],
+      result, this.entryReturn, [], [],
       FailurePolicyId.NO_DEAL_FAILURE, callOrigin));
   }
 
@@ -5391,9 +5621,14 @@ export class ModuleLowerer {
     const classId = new ClassId(DescriptorService.semanticModulePath(classType.identity),
       classType.name);
     const classDescriptor = DescriptorService.describe(classType);
-    const resultDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(access));
+    const refined = this.checks.narrowedReads.has(access);
+    const readType = refined ? this.checks.declaredPropertyTypes.get(access) : this.checkedType(access);
+    if (readType === undefined) {
+      throw new Error('Missing declared field layout');
+    }
+    const resultDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(readType);
     const receiver = this.lowerOperand(access.obj, null);
-    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const result = !refined && slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
     const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
     const receiverBoundary = this.buildNullOp(SemanticOpKind.BOUNDARY,
@@ -5414,6 +5649,16 @@ export class ModuleLowerer {
     this.emit(receiverBoundary);
     this.emit(fieldBoundary);
     this.registerDynamicMaterialization(result, opId, resultDescriptor);
-    return result;
+    if (!refined) {
+      return result;
+    }
+    const refinedDescriptor = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(access));
+    const admitted = this.emitOperandOp(SemanticOpKind.BOUNDARY,
+      new BoundaryPayload(BoundaryKind.NARROWED_READ, refinedDescriptor, result,
+        new RuntimeValidation('runtime-validation')),
+      [result], [resultDescriptor], access.span, refinedDescriptor,
+      ModuleLowerer.descriptorKindPolicy(refinedDescriptor), slot);
+    this.registerDynamicMaterialization(admitted, this.producerOpId(admitted), refinedDescriptor);
+    return admitted;
   }
 }

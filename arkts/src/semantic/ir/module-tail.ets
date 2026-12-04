@@ -14,6 +14,7 @@ export class SemanticProfile {
   }
 
   static readonly DEAL_V1_5_BINARY64: SemanticProfile = new SemanticProfile('DEAL_V1_5_BINARY64');
+  static readonly DEAL_V1_6_BINARY64: SemanticProfile = new SemanticProfile('DEAL_V1_6_BINARY64');
 
   toString(): string {
     return this.name;

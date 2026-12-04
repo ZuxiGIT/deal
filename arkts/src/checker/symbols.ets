@@ -2,7 +2,7 @@
 // Sealed variants become abstract-class subclasses; the table preserves
 // definition order and lexical scope chaining.
 
-import { ClassField, Span, TypeNode } from '../ast/nodes';
+import { ClassField, FunctionDeclaration, Span, TypeNode } from '../ast/nodes';
 import { CanonicalClassIdentity } from '../identity/identity';
 import { DealType, TypeClass, TypeFunc } from '../types/types';
 
@@ -37,14 +37,17 @@ export class FunctionSymbol extends Symbol {
   readonly funcType: TypeFunc;
   readonly paramTypeNodes: TypeNode[] | null;
   readonly declaringModulePath: string | null;
+  readonly declaration: FunctionDeclaration | null;
 
   constructor(symbolName: string, funcType: TypeFunc, paramTypeNodes: TypeNode[] | null,
-              declaringModulePath: string | null) {
+              declaringModulePath: string | null,
+              declaration: FunctionDeclaration | null = null) {
     super();
     this.symbolName = symbolName;
     this.funcType = funcType;
     this.paramTypeNodes = paramTypeNodes === null ? null : paramTypeNodes.slice();
     this.declaringModulePath = declaringModulePath;
+    this.declaration = declaration;
   }
 
   name(): string {

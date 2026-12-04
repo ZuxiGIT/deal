@@ -27,7 +27,7 @@ import {
   BranchPayload, LoopPayload, ForEachPayload, TryCatchPayload, ThrowPayload,
   ReturnPayload, BreakPayload, ContinuePayload, DiscardPayload, ClassNewPayload,
   ClassFactoryPayload, FieldReadPayload, FieldWritePayload, FieldDeletePayload,
-  JsonFromClassPayload, JsonToClassPayload, ModuleInitPayload, ModuleImportPayload,
+  JsonParsePayload, JsonFromClassPayload, JsonToClassPayload, ModuleInitPayload, ModuleImportPayload,
   ExportReadPayload, ExportPublishPayload, EntryInvokePayload, TableEntry,
   CallCallee, CallCalleeStatic, CallCalleeIndirect, CallCalleeDynamic,
   DynamicReturnBoundary, ProvidedField, FieldBoundary
@@ -806,6 +806,13 @@ export class JsEmitterSession {
       case 'FIELD_READ': this.emitFieldRead(op); break;
       case 'FIELD_WRITE': this.emitFieldWrite(op); break;
       case 'FIELD_DELETE': this.emitFieldDelete(op); break;
+      case 'JSON_PARSE': {
+        const payload = op.payload as JsonParsePayload;
+        this.emitLine(this.slotOf(op) + ' = $rt.jsonDecode(' + JsEmitterSession.slot(payload.jsonString)
+          + ', ' + JsEmitterSession.jsString(payload.target.canonicalSpecText()) + ', '
+          + JsEmitterSession.spanArgs(op) + ');');
+        break;
+      }
       case 'JSON_FROM_CLASS': this.emitJsonFromClass(op); break;
       case 'JSON_TO_CLASS': this.emitJsonToClass(op); break;
       case 'CLASS_FACTORY':
@@ -847,6 +854,8 @@ export class JsEmitterSession {
       expression = '$rt.isInstance(' + operand + ', '
         + JsEmitterSession.jsString((payload.target as RuntimeDescriptor).canonicalSpecText())
         + ')';
+    } else if (selector === UnarySelector.NUMBER_TO_STRING) {
+      expression = 'String(' + JsEmitterSession.numeric(operand) + ')';
     } else {
       expression = '-' + JsEmitterSession.numeric(operand);
     }
@@ -983,7 +992,10 @@ export class JsEmitterSession {
       expression += '[' + JsEmitterSession.jsString(payload.entries[i].key) + ']: '
         + JsEmitterSession.slot(payload.entries[i].value);
     }
-    expression += '})';
+    const descriptor = op.resultType as RuntimeDescriptor;
+    const valueDescriptor = descriptor instanceof DescTable
+      ? 'unknown' : descriptor.canonicalSpecText();
+    expression += '}, ' + JsEmitterSession.jsString(valueDescriptor) + ')';
     this.emitLine(this.slotOf(op) + ' = ' + expression + ';');
   }
 
@@ -1071,7 +1083,8 @@ export class JsEmitterSession {
     const index = JsEmitterSession.slot(payload.slot);
     const value = JsEmitterSession.slot(payload.value);
     if (this.normalizeMode(payload.slot) === IndexMode.TABLE_WRITE) {
-      this.emitLine('$rt.tableSet(' + container + ', ' + index + ', ' + value + ');');
+      this.emitLine('$rt.tableSet(' + container + ', ' + index + ', ' + value + ', '
+        + JsEmitterSession.spanArgs(op) + ');');
     } else {
       this.emitLine('$rt.arraySet(' + container + ', ' + index + ', ' + value + ', '
         + (this.isNumberDescriptor(this.producerResultType(payload.value)) ? 'true' : 'false')
@@ -2131,10 +2144,21 @@ export class JsEmitterSession {
       callArguments.push(JsEmitterSession.slot(boundaryPayload.input));
     }
     callArguments.push(JsEmitterSession.spanArgs(op));
-    const stdlibModule = new ModuleId(row.modulePath);
-    this.emitLine(this.slotOf(op) + ' = ' + this.stdlibSurface(op, stdlibModule) + '['
-      + JsEmitterSession.jsString(row.exportName) + '].$f('
-      + callArguments.join(', ') + ');');
+    if (payload.function === StdlibFunctionId.CONSOLE_LOG
+        || payload.function === StdlibFunctionId.CONSOLE_ERROR) {
+      this.emitLine('console.' + row.exportName + '(' + callArguments[0] + ');');
+      this.emitLine(this.slotOf(op) + ' = undefined;');
+    } else if (payload.function === StdlibFunctionId.STRING_TO_NUMBER) {
+      this.emitLine(this.slotOf(op) + ' = Number(' + callArguments[0] + ');');
+    } else if (payload.function === StdlibFunctionId.STRING_LENGTH
+        && !this.stdlibSurfaces.has(row.modulePath)) {
+      this.emitLine(this.slotOf(op) + ' = ' + callArguments[0] + '.length;');
+    } else {
+      const stdlibModule = new ModuleId(row.modulePath);
+      this.emitLine(this.slotOf(op) + ' = ' + this.stdlibSurface(op, stdlibModule) + '['
+        + JsEmitterSession.jsString(row.exportName) + '].$f('
+        + callArguments.join(', ') + ');');
+    }
     const returnBoundary = this.stdlibReturnBoundary(op);
     if (returnBoundary !== null) {
       const boundaryPayload = returnBoundary.payload as BoundaryPayload;
@@ -2222,7 +2246,7 @@ export class JsEmitterSession {
           this.emitLine('$rt.reportUncaught($err.file !== $rt.undefined'
             + ' ? $rt.errorValue($err.code, $err.message + " at " + $err.file + ":"'
             + ' + $err.line + ":" + $err.column, $err.file, $err.line, $err.column)'
-            + ' : $err);');
+            + ' : $err, $err);');
           this.indent--;
           this.emitLine('}');
           this.indent--;
@@ -2944,6 +2968,7 @@ export class JsEmitterSession {
     let sb = '"';
     for (let i = 0; i < text.length; i++) {
       const c = text.charAt(i);
+      const code = text.charCodeAt(i);
       if (c === '"') {
         sb += '\\"';
       } else if (c === '\\') {
@@ -2962,8 +2987,8 @@ export class JsEmitterSession {
         sb += '\\u2028';
       } else if (c === '\u2029') {
         sb += '\\u2029';
-      } else if (c.charCodeAt(0) < 0x20) {
-        sb += '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4);
+      } else if (code < 0x20 || (code >= 0xD800 && code <= 0xDFFF)) {
+        sb += '\\u' + ('000' + code.toString(16)).slice(-4);
       } else {
         sb += c;
       }

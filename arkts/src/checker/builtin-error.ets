@@ -1,5 +1,5 @@
 // BuiltinErrorDeclaration — port of deal.checker.BuiltinErrorDeclaration: the
-// synthesized intrinsic Error class (code/message string fields) plus its
+// synthesized intrinsic Error class (name/message string fields) plus its
 // identity (BuiltinModule + "Error").
 
 import { ClassField, NamedType, Span } from '../ast/nodes';
@@ -56,7 +56,7 @@ export class BuiltinErrorDeclaration {
     return new BuiltinErrorDeclaration(
       BuiltinErrorDeclaration.intrinsicIdentity(),
       [
-        new BuiltinErrorField(new ClassField(span, 'code', false, false,
+        new BuiltinErrorField(new ClassField(span, 'name', false, false,
           new NamedType(span, 'string')), TypeString.INSTANCE),
         new BuiltinErrorField(new ClassField(span, 'message', false, false,
           new NamedType(span, 'string')), TypeString.INSTANCE)

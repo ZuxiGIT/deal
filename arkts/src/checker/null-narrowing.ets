@@ -12,25 +12,107 @@ import {
 import { BinaryOp } from '../ast/nodes';
 import { UnaryOp } from '../ast/nodes';
 import { Types } from '../types/types';
+import { Symbol } from './symbols';
+import { DiagnosticRange } from '../diagnostics/range';
 
 type DeclaredTypeResolver = (name: string) => DealType;
 
+export class LostBindingRefinement {
+  readonly previous: DealType;
+  readonly range: DiagnosticRange;
+  readonly operation: string;
+
+  constructor(previous: DealType, range: DiagnosticRange, operation: string) {
+    this.previous = previous;
+    this.range = range;
+    this.operation = operation;
+  }
+}
+
 class NarrowingEntry {
   readonly key: string;
-  readonly value: DealType;
+  readonly hiddenKey: string;
+  readonly value: DealType | null;
+  readonly lost: LostBindingRefinement | undefined;
 
-  constructor(key: string, value: DealType) {
+  constructor(key: string, hiddenKey: string, value: DealType | null,
+              lost: LostBindingRefinement | undefined) {
     this.key = key;
+    this.hiddenKey = hiddenKey;
     this.value = value;
+    this.lost = lost;
   }
 }
 
 export class NullNarrowing {
   private narrowed: Map<string, DealType> = new Map<string, DealType>();
+  private lost: Map<string, LostBindingRefinement> = new Map<string, LostBindingRefinement>();
+
+  lostRefinement(name: string): LostBindingRefinement | undefined {
+    return this.lost.get(name);
+  }
+
+  invalidateAtAssignment(name: string, range: DiagnosticRange): void {
+    const previous = this.narrowed.get(name);
+    this.onAssignment(name);
+    if (previous !== undefined) {
+      this.lost.set(name, new LostBindingRefinement(previous, range, 'assignment'));
+    }
+  }
+
+  invalidateAtAwait(range: DiagnosticRange): void {
+    this.narrowed.forEach((type: DealType, name: string) => {
+      this.lost.set(name, new LostBindingRefinement(type, range, 'await'));
+    });
+    this.narrowed.clear();
+    this.invalidateProperties();
+  }
+
+  emptyBranch(): NullNarrowing {
+    const result = this.branch();
+    result.narrowed.clear();
+    result.lost.clear();
+    result.properties.clear();
+    return result;
+  }
+
+  discardRefinement(name: string): void {
+    this.narrowed.delete(name);
+  }
   private shadowFrames: NarrowingEntry[][] = [];
+  private shadowCounter: number = 0;
+  private properties: Map<Symbol, Map<string, DealType>> = new Map<Symbol, Map<string, DealType>>();
+  private propertyRevision: number = 0;
+
+  propertyEpoch(): number {
+    return this.propertyRevision;
+  }
+
+  narrowProperty(binding: Symbol, field: string, type: DealType): void {
+    let fields = this.properties.get(binding);
+    if (fields === undefined) {
+      fields = new Map<string, DealType>();
+      this.properties.set(binding, fields);
+    }
+    fields.set(field, type);
+  }
+
+  propertyType(binding: Symbol, field: string): DealType | undefined {
+    return this.properties.get(binding)?.get(field);
+  }
+
+  invalidateProperties(): void {
+    this.properties.clear();
+    this.propertyRevision++;
+  }
 
   branch(): NullNarrowing {
     const copy = new NullNarrowing();
+    this.properties.forEach((fields: Map<string, DealType>, binding: Symbol) => {
+      copy.properties.set(binding, new Map<string, DealType>(fields));
+    });
+    copy.propertyRevision = this.propertyRevision;
+    copy.lost = new Map<string, LostBindingRefinement>(this.lost);
     this.narrowed.forEach((value, key) => {
       copy.narrowed.set(key, value);
     });
@@ -89,7 +171,7 @@ export class NullNarrowing {
                 type = TypeString.INSTANCE;
               }
               if (type !== null) {
-                this.narrowed.set(id.name, type);
+                this.narrow(id.name, type);
               }
             }
             return;
@@ -101,6 +183,7 @@ export class NullNarrowing {
 
   narrow(name: string, type: DealType): void {
     this.narrowed.set(name, type);
+    this.lost.delete(name);
   }
 
   private currentType(name: string, declaredTypeOf: DeclaredTypeResolver): DealType {
@@ -124,15 +207,15 @@ export class NullNarrowing {
     const isUndefinedSingleton = singleton instanceof IdentifierExpr;
     const current = this.currentType(id.name, declaredTypeOf);
     if (matching) {
-      this.narrowed.set(id.name, isUndefinedSingleton ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
+      this.narrow(id.name, isUndefinedSingleton ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
     } else if (current instanceof TypeNullable) {
       if (isUndefinedSingleton && current.inner instanceof TypeUndefined && current.admitsNull) {
-        this.narrowed.set(id.name, TypeNull.INSTANCE);
+        this.narrow(id.name, TypeNull.INSTANCE);
         return;
       }
       const nullFlag = current.admitsNull && isUndefinedSingleton;
       const undefinedFlag = current.admitsUndefined && !isUndefinedSingleton;
-      this.narrowed.set(id.name, !nullFlag && !undefinedFlag ? current.inner
+      this.narrow(id.name, !nullFlag && !undefinedFlag ? current.inner
         : new TypeNullable(current.inner, nullFlag, undefinedFlag));
     }
   }
@@ -144,15 +227,60 @@ export class NullNarrowing {
 
   onAssignment(varName: string): void {
     this.narrowed.delete(varName);
+    this.lost.delete(varName);
+  }
+
+  shadowDepth(): number {
+    return this.shadowFrames.length;
   }
 
   pushShadowFrame(): void {
     this.shadowFrames.push([]);
   }
 
-  recordShadowed(varName: string, type: DealType): void {
-    if (this.shadowFrames.length > 0) {
-      this.shadowFrames[this.shadowFrames.length - 1].push(new NarrowingEntry(varName, type));
+  recordShadowed(varName: string, type: DealType | null): void {
+    if (this.shadowFrames.length === 0) {
+      return;
+    }
+    const hiddenKey = this.nextShadowKey();
+    const current = this.narrowed.get(varName);
+    const value = current !== undefined ? current : type;
+    if (value !== null) {
+      this.narrowed.set(hiddenKey, value);
+    }
+    this.narrowed.delete(varName);
+    const lost = this.lost.get(varName);
+    if (lost !== undefined) {
+      this.lost.set(hiddenKey, lost);
+    }
+    this.lost.delete(varName);
+    this.shadowFrames[this.shadowFrames.length - 1].push(
+      new NarrowingEntry(varName, hiddenKey, value, lost));
+  }
+
+  private nextShadowKey(): string {
+    while (true) {
+      this.shadowCounter++;
+      const candidate = '\u0000shadow:' + this.shadowCounter;
+      if (this.narrowed.has(candidate) || this.lost.has(candidate)) {
+        continue;
+      }
+      let used = false;
+      for (let i = 0; i < this.shadowFrames.length; i++) {
+        const frame = this.shadowFrames[i];
+        for (let j = 0; j < frame.length; j++) {
+          if (frame[j].hiddenKey === candidate) {
+            used = true;
+            break;
+          }
+        }
+        if (used) {
+          break;
+        }
+      }
+      if (!used) {
+        return candidate;
+      }
     }
   }
 
@@ -163,20 +291,31 @@ export class NullNarrowing {
     const frame = this.shadowFrames.pop();
     if (frame !== undefined) {
       for (let i = 0; i < frame.length; i++) {
-        this.narrowed.set(frame[i].key, frame[i].value);
+        const entry = frame[i];
+        const hiddenValue = this.narrowed.get(entry.hiddenKey);
+        this.narrowed.delete(entry.key);
+        if (hiddenValue !== undefined) {
+          this.narrowed.set(entry.key, hiddenValue);
+        }
+        const hiddenLost = this.lost.get(entry.hiddenKey);
+        this.lost.delete(entry.key);
+        if (hiddenLost !== undefined) {
+          this.lost.set(entry.key, hiddenLost);
+        }
+        this.narrowed.delete(entry.hiddenKey);
+        this.lost.delete(entry.hiddenKey);
       }
     }
   }
 
   invalidate(varName: string): void {
-    this.narrowed.delete(varName);
+    this.onAssignment(varName);
   }
 
   invalidateAll(): void {
     this.narrowed.clear();
-    for (let i = 0; i < this.shadowFrames.length; i++) {
-      this.shadowFrames[i] = [];
-    }
+    this.lost.clear();
+    this.invalidateProperties();
   }
 
   merge(other: NullNarrowing): void {
@@ -190,7 +329,34 @@ export class NullNarrowing {
     for (let i = 0; i < toRemove.length; i++) {
       this.narrowed.delete(toRemove[i]);
     }
+    this.properties.forEach((fields: Map<string, DealType>, binding: Symbol) => {
+      const otherFields = other.properties.get(binding);
+      fields.forEach((type: DealType, field: string) => {
+        const otherType = otherFields?.get(field);
+        if (otherType === undefined || !Types.equals(type, otherType)) {
+          fields.delete(field);
+        }
+      });
+      if (fields.size === 0) {
+        this.properties.delete(binding);
+      }
+    });
+    this.propertyRevision = Math.max(this.propertyRevision, other.propertyRevision);
+    this.lost.forEach((value: LostBindingRefinement, name: string) => {
+      if (!NullNarrowing.sameLoss(value, other.lost.get(name))) {
+        this.lost.delete(name);
+      }
+    });
     this.mergeShadowFrames(other);
+  }
+
+  private static sameLoss(left: LostBindingRefinement | undefined,
+                          right: LostBindingRefinement | undefined): boolean {
+    if (left === undefined || right === undefined) {
+      return left === right;
+    }
+    return left.range === right.range && left.operation === right.operation
+      && Types.equals(left.previous, right.previous);
   }
 
   private mergeShadowFrames(other: NullNarrowing): void {
@@ -202,7 +368,9 @@ export class NullNarrowing {
       for (let j = 0; j < mine[i].length; j++) {
         const entry = mine[i][j];
         for (let k = 0; k < theirs[i].length; k++) {
-          if (entry.key === theirs[i][k].key && Types.equals(entry.value, theirs[i][k].value)) {
+          if (entry.key === theirs[i][k].key && entry.hiddenKey === theirs[i][k].hiddenKey
+            && Types.equals(entry.value, theirs[i][k].value)
+            && NullNarrowing.sameLoss(entry.lost, theirs[i][k].lost)) {
             merged.push(entry);
             break;
           }

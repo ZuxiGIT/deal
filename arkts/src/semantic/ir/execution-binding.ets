@@ -66,7 +66,7 @@ export class ClassFieldLayout {
 export class ClassLayout {
   static readonly BUILTIN_ERROR: ClassLayout = new ClassLayout(
     ClassId.ERROR, [
-      new ClassFieldLayout('code', DescString.INSTANCE, true, ConstructionProvider.BUILTIN_ERROR),
+      new ClassFieldLayout('name', DescString.INSTANCE, true, ConstructionProvider.BUILTIN_ERROR),
       new ClassFieldLayout('message', DescString.INSTANCE, true, ConstructionProvider.BUILTIN_ERROR)]);
 
   readonly classId: ClassId;

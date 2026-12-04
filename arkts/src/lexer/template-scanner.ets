@@ -87,6 +87,85 @@ export class TemplateScanner {
     return TemplateScanner.scanContent(source, start);
   }
 
+  static validStringEscape(source: string, pos: number): boolean {
+    const next = source.charCodeAt(pos);
+    if (next === 0x6E || next === 0x72 || next === 0x74 || next === 0x62
+        || next === 0x66 || next === 0x76 || next === 0x5C || next === 0x22
+        || next === 0x27 || next === 0x0A || next === 0x0D) {
+      return true;
+    }
+    if (next === 0x30 || next === 0x78 || next === 0x75) {
+      return !TemplateScanner.invalidEscape(source, pos, next);
+    }
+    return false;
+  }
+
+  static decodeText(raw: string): string {
+    let out = '';
+    for (let i: number = 0; i < raw.length; i++) {
+      let c = raw.charCodeAt(i);
+      if (c === 0x0D) {
+        out += '\n';
+        if (i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x0A) {
+          i++;
+        }
+        continue;
+      }
+      if (c !== 0x5C || i + 1 === raw.length) {
+        out += String.fromCharCode(c);
+        continue;
+      }
+      i++;
+      c = raw.charCodeAt(i);
+      if (c === 0x6E) {
+        out += '\n';
+      } else if (c === 0x72) {
+        out += '\r';
+      } else if (c === 0x74) {
+        out += '\t';
+      } else if (c === 0x62) {
+        out += '\b';
+      } else if (c === 0x66) {
+        out += '\f';
+      } else if (c === 0x76) {
+        out += '\u000b';
+      } else if (c === 0x30) {
+        out += '\u0000';
+      } else if (c === 0x0A || c === 0x2028 || c === 0x2029) {
+        // A line continuation contributes no character.
+      } else if (c === 0x0D) {
+        if (i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x0A) {
+          i++;
+        }
+      } else if (c === 0x78 || c === 0x75) {
+        const braces = c === 0x75 && i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x7B;
+        const start = i + (braces ? 2 : 1);
+        const end = braces ? raw.indexOf('}', start) : start + (c === 0x78 ? 2 : 4);
+        if (end < start || end > raw.length) {
+          out += String.fromCharCode(c);
+          break;
+        }
+        try {
+          let point: number = 0;
+          for (let digit: number = start; digit < end; digit++) {
+            const value = TemplateScanner.hex(raw.charCodeAt(digit));
+            if (value < 0 || point > 0x10ffff / 16) {
+              throw new Error('invalid escape');
+            }
+            point = point * 16 + value;
+          }
+          out += String.fromCodePoint(point);
+          i = braces ? end : end - 1;
+        } catch (error) {
+          out += String.fromCharCode(c);
+        }
+      } else {
+        out += String.fromCharCode(c);
+      }
+    }
+    return out;
+  }
+
   private static scanContent(source: string, start: number): TemplateScan {
     const segments: TemplateSegment[] = [];
     const violations: TemplateViolation[] = [];

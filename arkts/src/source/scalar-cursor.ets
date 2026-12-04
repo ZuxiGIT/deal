@@ -1,10 +1,8 @@
 // ScalarSourceCursor — port of deal.source.ScalarSourceCursor.
 //
-// The single owner of decoded-Unicode-scalar position arithmetic: one code
-// point is one scalar (a surrogate pair is one advance/column/offset, an
-// unpaired surrogate is one recovery unit); LF/CRLF/CR line handling with the
-// CRLF-two-scalars-one-line-break rule; lines/columns 1-based, scalar offsets
-// 0-based. Never throws: advance at end returns -1, peek at end returns -1,
+// Each advance consumes a code point. Columns and offsets count UTF-16
+// units, so a surrogate pair advances them by two. LF, CRLF and CR count
+// as one line break; lines and columns are 1-based and offsets are 0-based. Never throws: advance at end returns -1, peek at end returns -1,
 // reset with a null mark is a no-op.
 
 export class ScalarPosition {
@@ -119,6 +117,7 @@ export class ScalarSourceCursor {
       return -1 as number;
     }
     const scalar = this.peekScalar();
+    const width = scalar > 0xFFFF ? 2 : 1;
     if (scalar === 0x0A) {
       if (this.srcIndex > 0 && this.source.charCodeAt(this.srcIndex - 1) === 0x0D) {
         // CRLF continuation: the line break was counted at the '\r'.
@@ -130,10 +129,10 @@ export class ScalarSourceCursor {
       this.srcLine++;
       this.srcColumn = 1;
     } else {
-      this.srcColumn++;
+      this.srcColumn += width;
     }
-    this.srcIndex = this.srcIndex + (scalar > 0xFFFF ? 2 as number : 1 as number);
-    this.srcScalarOffset++;
+    this.srcIndex += width;
+    this.srcScalarOffset += width;
     return scalar;
   }
 
@@ -162,31 +161,8 @@ export class ScalarSourceCursor {
     if (s === null) {
       return 0;
     }
-    const len = s.length;
-    let f = from < 0 ? 0 as number : from;
-    if (f > len) {
-      f = len;
-    }
-    let t = to < 0 ? 0 as number : to;
-    if (t > len) {
-      t = len;
-    }
-    let count: number = 0;
-    let i = f;
-    while (i < t) {
-      const c = s.charCodeAt(i);
-      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < t) {
-        const next = s.charCodeAt(i + 1);
-        if (next >= 0xDC00 && next <= 0xDFFF) {
-          i += 2;
-        } else {
-          i += 1;
-        }
-      } else {
-        i += 1;
-      }
-      count++;
-    }
-    return count;
+    const start = Math.max(0, Math.min(from, s.length));
+    const end = Math.max(0, Math.min(to, s.length));
+    return Math.max(0, end - start);
   }
 }

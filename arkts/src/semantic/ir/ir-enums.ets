@@ -153,6 +153,7 @@ export class FailurePolicyId {
   static readonly ASYNC_OPERATION_HANDLE: FailurePolicyId = new FailurePolicyId('ASYNC_OPERATION_HANDLE');
   static readonly HOST_LOAD: FailurePolicyId = new FailurePolicyId('HOST_LOAD');
   static readonly CLASS_CONSTRUCTION: FailurePolicyId = new FailurePolicyId('CLASS_CONSTRUCTION');
+  static readonly JSON_RECONSTRUCTION: FailurePolicyId = new FailurePolicyId('JSON_RECONSTRUCTION');
   static readonly JSON_PARSE_SYNTAX: FailurePolicyId = new FailurePolicyId('JSON_PARSE_SYNTAX');
   static readonly JSON_FROM_NULL: FailurePolicyId = new FailurePolicyId('JSON_FROM_NULL');
   static readonly JSON_TO_ERROR: FailurePolicyId = new FailurePolicyId('JSON_TO_ERROR');

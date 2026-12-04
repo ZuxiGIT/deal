@@ -81,6 +81,8 @@ export class StdlibFunctionCatalog {
       StdlibFunctionCatalog.STRING_ARRAY),
     new StdlibCatalogEntry(StdlibFunctionId.STRING_TRIM, 'std.string', 'trim',
       [StdlibFunctionCatalog.STRING], StdlibFunctionCatalog.STRING),
+    new StdlibCatalogEntry(StdlibFunctionId.STRING_TO_NUMBER, 'builtin.number', 'Number',
+      [StdlibFunctionCatalog.STRING], StdlibFunctionCatalog.NUMBER),
     new StdlibCatalogEntry(StdlibFunctionId.TABLE_KEYS, 'std.table', 'keys',
       [StdlibFunctionCatalog.TABLE], StdlibFunctionCatalog.STRING_ARRAY),
     new StdlibCatalogEntry(StdlibFunctionId.JSON_PARSE, 'std.json', 'parse',
@@ -131,6 +133,15 @@ export class StdlibFunctionCatalog {
     }
     const entry = module.get(exportName);
     return entry === undefined ? null : entry;
+  }
+
+  static forFunction(functionId: StdlibFunctionId): StdlibCatalogEntry | null {
+    for (let i = 0; i < StdlibFunctionCatalog.ENTRIES.length; i++) {
+      if (StdlibFunctionCatalog.ENTRIES[i].function === functionId) {
+        return StdlibFunctionCatalog.ENTRIES[i];
+      }
+    }
+    return null;
   }
 }
 

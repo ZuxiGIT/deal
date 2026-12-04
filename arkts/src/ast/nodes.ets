@@ -564,13 +564,29 @@ export class ArrayLiteralExpr extends ExpressionNode {
 
 export class Property {
   readonly span: Span;
-  readonly name: string;
+  readonly name: string | null;
+  readonly key: ExpressionNode | null;
   readonly value: ExpressionNode;
 
-  constructor(span: Span, name: string, value: ExpressionNode) {
+  constructor(span: Span, name: string | null, key: ExpressionNode | null,
+              value: ExpressionNode) {
     this.span = span;
     this.name = name;
+    this.key = key;
     this.value = value;
+  }
+
+  staticName(): string | null {
+    if (this.name !== null) {
+      return this.name;
+    }
+    if (this.key !== null && this.key instanceof LiteralExpr) {
+      const literal = this.key as LiteralExpr;
+      if (literal.value instanceof StringLiteral) {
+        return (literal.value as StringLiteral).value;
+      }
+    }
+    return null;
   }
 }
 

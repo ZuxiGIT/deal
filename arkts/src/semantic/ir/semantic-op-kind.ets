@@ -58,6 +58,7 @@ export class SemanticOpKind {
   static readonly FIELD_READ: SemanticOpKind = new SemanticOpKind('FIELD_READ', 'FieldReadPayload');
   static readonly FIELD_WRITE: SemanticOpKind = new SemanticOpKind('FIELD_WRITE', 'FieldWritePayload');
   static readonly FIELD_DELETE: SemanticOpKind = new SemanticOpKind('FIELD_DELETE', 'FieldDeletePayload');
+  static readonly JSON_PARSE: SemanticOpKind = new SemanticOpKind('JSON_PARSE', 'JsonParsePayload');
   static readonly JSON_FROM_CLASS: SemanticOpKind = new SemanticOpKind('JSON_FROM_CLASS', 'JsonFromClassPayload');
   static readonly JSON_TO_CLASS: SemanticOpKind = new SemanticOpKind('JSON_TO_CLASS', 'JsonToClassPayload');
   static readonly MODULE_INIT: SemanticOpKind = new SemanticOpKind('MODULE_INIT', 'ModuleInitPayload');

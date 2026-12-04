@@ -18,6 +18,7 @@ export class UnarySelector implements ClosedSelector {
 
   static readonly BOOL_NOT: UnarySelector = new UnarySelector('BOOL_NOT');
   static readonly NUMBER_NEG: UnarySelector = new UnarySelector('NUMBER_NEG');
+  static readonly NUMBER_TO_STRING: UnarySelector = new UnarySelector('NUMBER_TO_STRING');
   static readonly TYPEOF: UnarySelector = new UnarySelector('TYPEOF');
   static readonly INSTANCEOF: UnarySelector = new UnarySelector('INSTANCEOF');
 
@@ -322,6 +323,7 @@ export class StdlibFunctionId implements ClosedSelector {
   static readonly STRING_REPLACE: StdlibFunctionId = new StdlibFunctionId('STRING_REPLACE');
   static readonly STRING_SPLIT: StdlibFunctionId = new StdlibFunctionId('STRING_SPLIT');
   static readonly STRING_TRIM: StdlibFunctionId = new StdlibFunctionId('STRING_TRIM');
+  static readonly STRING_TO_NUMBER: StdlibFunctionId = new StdlibFunctionId('STRING_TO_NUMBER');
   static readonly TABLE_KEYS: StdlibFunctionId = new StdlibFunctionId('TABLE_KEYS');
   static readonly JSON_PARSE: StdlibFunctionId = new StdlibFunctionId('JSON_PARSE');
   static readonly JSON_STRINGIFY: StdlibFunctionId = new StdlibFunctionId('JSON_STRINGIFY');
