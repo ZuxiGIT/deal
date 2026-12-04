@@ -164,22 +164,36 @@ function isExistingDirectory(file) {
   }
 }
 
-function findManifest(entryReal) {
+function findManifests(entryReal) {
+  const manifests = [];
   let directory = path.dirname(entryReal);
   while (true) {
     const candidate = path.join(directory, 'deal.json');
     if (isRegularFile(candidate)) {
       try {
-        return fs.realpathSync(candidate);
+        manifests.push(fs.realpathSync(candidate));
       } catch (error) {
+        // A candidate that cannot be resolved is not a manifest.
       }
     }
     const parent = path.dirname(directory);
     if (parent === directory) {
-      return null;
+      return manifests;
     }
     directory = parent;
   }
+}
+
+function manifestAmbiguityJson(entry, manifests) {
+  const message = "deal: multiple deal.json project manifests found among the"
+    + " ancestor directories of entry file ''" + entry
+    + "''; exactly one ancestor manifest may govern a project";
+  let diagnostic = CompilerDiagnostic.error(DiagnosticCode.E2010, message,
+    DiagnosticRange.synthetic(entry)).withNote('missing anchor: ' + entry + ':1:1', null);
+  for (const manifest of manifests) {
+    diagnostic = diagnostic.withNote('candidate manifest: ' + manifest, null);
+  }
+  return DiagnosticTransportV3.toCompilerJson([diagnostic], null, [], false, null);
 }
 
 function canonicalizeExisting(text) {
@@ -384,14 +398,18 @@ function discoveryFailureJson(entry, roots, externals, projectRoot) {
     : null;
 }
 
-function projectInput(entry, output) {
-  entry = path.resolve(entry);
+function projectInput(entryArgument, output) {
+  const entry = path.resolve(entryArgument);
   let entryReal = entry;
   try {
     entryReal = fs.realpathSync(entry);
   } catch (error) {
   }
-  const manifestPath = findManifest(entryReal);
+  const manifests = findManifests(entryReal);
+  if (manifests.length > 1) {
+    return { diagnosticsJson: manifestAmbiguityJson(entryArgument, manifests) };
+  }
+  const manifestPath = manifests[0] ?? null;
   let manifest;
   let manifestSource = null;
   let manifestBytes = null;
@@ -561,8 +579,8 @@ function main(argv) {
   if (command !== 'compile') throw Error('Expected compile, lex, parse, check or generate-ui');
   const option = name => { const i = args.indexOf(name); if (i < 0 || i + 1 >= args.length) throw Error('Missing ' + name); return args[i + 1]; };
   if (option('--backend') !== 'js') throw Error('Only the JS backend is supported');
-  const entry = path.resolve(args[0]), output = path.resolve(option('--output')), diagnostics = path.resolve(option('--diagnostics-json'));
-  const descriptor = projectInput(entry, output);
+  const output = path.resolve(option('--output')), diagnostics = path.resolve(option('--diagnostics-json'));
+  const descriptor = projectInput(args[0], output);
   if (descriptor.diagnosticsJson) {
     write(diagnostics, descriptor.diagnosticsJson); process.exitCode = 1; return;
   }

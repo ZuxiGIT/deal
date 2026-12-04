@@ -73,6 +73,28 @@ function report(actual) {
   return JSON.parse(actual.diagnostics.toString('utf8'));
 }
 
+test('ancestor manifest ambiguity is rejected before reading either manifest', () => {
+  const directory = makeDirectory();
+  try {
+    writeProject(directory, 'invalid outer manifest');
+    const nearer = path.join(directory, 'src', 'deal.json');
+    const farther = path.join(directory, 'deal.json');
+    fs.writeFileSync(nearer, 'invalid inner manifest');
+    const { actual } = runBoth(directory);
+    assert.equal(actual.status, 1);
+    const [diagnostic] = report(actual).diagnostics;
+    assert.equal(diagnostic.code, 'E2010');
+    assert.deepEqual(diagnostic.notes.map(note => note.message), [
+      'missing anchor: ' + path.join(directory, 'src', 'main.deal') + ':1:1',
+      'candidate manifest: ' + nearer,
+      'candidate manifest: ' + farther
+    ]);
+    assert.deepEqual(actual.artifacts, {});
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('strict UTF-8 manifest decode rejects malformed sequences', () => {
   const base = Buffer.from('{"languageVersion":"1.6","backend":"js","moduleRoots":["src"]}\n');
   const cases = [
