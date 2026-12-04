@@ -73,6 +73,43 @@ function report(actual) {
   return JSON.parse(actual.diagnostics.toString('utf8'));
 }
 
+test('malformed UTF-8 is rejected only in reachable sources and declarations', () => {
+  const directory = makeDirectory();
+  const manifest = JSON.stringify({
+    languageVersion: '1.6', backend: 'js', moduleRoots: ['src'],
+    externals: { api: { declaration: 'host/api.d.deal' } }
+  });
+  try {
+    writeProject(directory, manifest);
+    const local = path.join(directory, 'src', 'util.deal');
+    const external = path.join(directory, 'host', 'api.d.deal');
+    fs.mkdirSync(path.dirname(external));
+    const malformed = Buffer.from([0xff]);
+    fs.writeFileSync(local, malformed);
+    fs.writeFileSync(external, malformed);
+    const unused = runBoth(directory).actual;
+    assert.equal(unused.status, 0);
+
+    for (const [specifier, file] of [['./util', local], ['api', external]]) {
+      writeProject(directory, manifest,
+        'import * as dependency from "' + specifier + '";\nexport function main(): void {}');
+      const { actual } = runBoth(directory);
+      assert.equal(actual.status, 1);
+      const [diagnostic] = report(actual).diagnostics;
+      assert.equal(diagnostic.code, 'E2003');
+      assert.equal(diagnostic.message, 'Cannot read module: ' + file + ' (Input length = 1)');
+      assert.deepEqual(actual.artifacts, {});
+    }
+
+    fs.writeFileSync(external, 'export function value(): number;');
+    const accepted = runBoth(directory).actual;
+    assert.equal(accepted.status, 0);
+    assert.match(accepted.artifacts['main.js'].toString('utf8'), /\$rt\.loadHost\(.*"api"\);/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('ancestor manifest ambiguity is rejected before reading either manifest', () => {
   const directory = makeDirectory();
   try {

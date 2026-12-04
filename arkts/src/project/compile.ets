@@ -385,6 +385,9 @@ class ProjectDescriptor {
   readonly sourceFiles: Record<string, string>;
   readonly externals: Record<string, string>;
   readonly externalSourceFiles?: Record<string, string>;
+  readonly resolvedImportTargets?: Record<string, Record<string, string>>;
+  readonly moduleIdentityRoots?: Record<string, { configuredText: string; normalizedPath: string }>;
+  readonly moduleCheckOrder?: string[];
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
               sourceFiles: Record<string, string>, externals: Record<string, string>) {
@@ -454,7 +457,11 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     const file = descriptor.sourceFiles === undefined
       ? '' : (descriptor.sourceFiles[moduleKeys[i]] === undefined
         ? '' : descriptor.sourceFiles[moduleKeys[i]]);
-    inputs.push(new ProjectModuleInput(moduleKeys[i], descriptor.modules[moduleKeys[i]], file));
+    const root = descriptor.moduleIdentityRoots === undefined
+      ? undefined : descriptor.moduleIdentityRoots[moduleKeys[i]];
+    inputs.push(new ProjectModuleInput(moduleKeys[i], descriptor.modules[moduleKeys[i]], file,
+      root === undefined ? '' : root.configuredText,
+      root === undefined ? '' : root.normalizedPath));
   }
   const ordered: string[] = [];
   const diagnostics: CompilerDiagnostic[] = [];
@@ -506,7 +513,11 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     registry = new ModuleRegistry(inputs, descriptor.moduleRootText,
       new StdlibStubResolver(), externalsMap,
       isV16 && descriptor.externalSourceFiles !== undefined
-        ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null, !isV16);
+        ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null, !isV16,
+      isV16 && descriptor.resolvedImportTargets !== undefined
+        ? new Map<string, Map<string, string>>(Object.entries(descriptor.resolvedImportTargets)
+          .map(([importer, edges]: [string, Record<string, string>]) =>
+            [importer, new Map<string, string>(Object.entries(edges))])) : null);
   } catch (error) {
     if (isV16 && error instanceof CheckFailed) {
       return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, error.diagnostics)
@@ -515,8 +526,10 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     throw error;
   }
   try {
-    for (let i = 0; i < paths.length; i++) {
-      const checked = registry.checkModule(paths[i]);
+    const checkOrder = isV16 && descriptor.moduleCheckOrder !== undefined
+      ? descriptor.moduleCheckOrder : paths;
+    for (let i = 0; i < checkOrder.length; i++) {
+      const checked = registry.checkModule(checkOrder[i]);
       for (let j = 0; j < checked.diagnostics.length; j++) {
         diagnostics.push(checked.diagnostics[j]);
       }

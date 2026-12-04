@@ -270,6 +270,7 @@ function sha256Hex(bytes) {
 }
 
 function deploymentModuleId(manifestBytes, canonicalUri) {
+  if (manifestBytes === null) manifestBytes = Buffer.alloc(0);
   const digest = sha256Hex(manifestBytes);
   const hash = sha256Hex(Buffer.concat([
     lengthPrefixedUtf8(digest),
@@ -278,33 +279,20 @@ function deploymentModuleId(manifestBytes, canonicalUri) {
   return 'm' + hash.slice(0, 16);
 }
 
-function unclassifiedClassGateJson(entryPath, source, projectRoot) {
-  const lexed = new Lexer(source, entryPath, false, true).tokenize();
-  const parsed = new Parser(lexed.tokens, entryPath, lexed.directiveEvents, true).parse();
-  if (lexed.diagnostics.length > 0 || parsed.diagnostics.length > 0) {
-    return null;
-  }
+function unclassifiedClassDiagnostics(entryPath, program) {
   const diagnostics = [];
-  for (let i = 0; i < parsed.program.statements.length; i++) {
-    const statement = parsed.program.statements[i];
+  for (const statement of program.statements) {
     const declaration = statement instanceof ExportDeclaration
       ? statement.declaration : statement;
-    if (!(declaration instanceof ClassDeclaration)) {
-      continue;
+    if (declaration instanceof ClassDeclaration) {
+      diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2010,
+        "Class '" + declaration.name + "' cannot be represented: the declaring module"
+          + ' has no public module identity (an out-of-root relative source,'
+          + ' a rooted non-externals .d.deal declaration)',
+        declaration.span.range()));
     }
-    diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2010,
-      "Class '" + declaration.name + "' cannot be represented: the declaring module"
-        + ' has no public module identity (an out-of-root relative source,'
-        + ' a rooted non-externals .d.deal declaration)',
-      declaration.span.range()));
   }
-  if (diagnostics.length === 0) {
-    return null;
-  }
-  const sources = new Map();
-  sources.set(entryPath, source);
-  return DiagnosticTransportV3.toCompilerJson(diagnostics, sources, [], false,
-    projectRoot);
+  return diagnostics;
 }
 
 function importDiagnostic(code, statement, relative, attempted, reason, expected, actual, message) {
@@ -358,19 +346,31 @@ function discoverImport(statement, importer, roots, externals) {
     "Module not found: '" + specifier + "'. Attempted: " + attempted.join(', '));
 }
 
-function discoveryFailureJson(entry, roots, externals, projectRoot) {
+function discoverProject(entry, roots, externals, projectRoot) {
   const pending = [entry];
   const visited = new Set();
+  const canonicalSeen = new Set();
   const sources = new Map();
   const diagnostics = [];
-  let failedResolution = false;
+  const edges = new Map();
+  let failedDiscovery = false;
   for (let index = 0; index < pending.length; index++) {
     const file = pending[index];
-    if (visited.has(file)) {
+    let canonical = file;
+    try { canonical = fs.realpathSync(file); } catch (error) {}
+    if (canonicalSeen.has(canonical)) continue;
+    canonicalSeen.add(canonical);
+    visited.add(file);
+    const decoded = strictUtf8Decode(fs.readFileSync(file));
+    if (decoded.malformedOffset >= 0) {
+      failedDiscovery = true;
+      diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2003,
+        'Cannot read module: ' + file + ' (Input length = ' + decoded.malformedLength + ')',
+        DiagnosticRange.synthetic(file)).withNote(
+        "missing anchor: unreadable module path '" + file + "'", null));
       continue;
     }
-    visited.add(file);
-    const source = read(file);
+    const source = decoded.text;
     sources.set(file, source);
     const lexed = new Lexer(source, file, false, true).tokenize();
     diagnostics.push(...lexed.diagnostics);
@@ -380,22 +380,70 @@ function discoveryFailureJson(entry, roots, externals, projectRoot) {
     const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
     diagnostics.push(...parsed.diagnostics,
       ...ModuleShapeValidator.validate(parsed.program, file.endsWith('.d.deal')));
+    const imports = new Map();
     for (const statement of parsed.program.statements) {
       if (!(statement instanceof ImportDeclaration)) {
         continue;
       }
       const resolved = discoverImport(statement, file, roots, externals);
       if (typeof resolved === 'string') {
-        pending.push(resolved);
+        // Externals are authoritative declarations, not project implementation
+        // modules. The registry already indexes them by their raw specifier.
+        const lexical = path.resolve(resolved);
+        const targetIsExternal = Object.values(externals).includes(fs.realpathSync(lexical));
+        if (!targetIsExternal) {
+          let targetCanonical = lexical;
+          try { targetCanonical = fs.realpathSync(lexical); } catch (error) {}
+          imports.set(statement.modulePath, targetCanonical);
+        }
+        // Keep declaration files in the discovery queue so their own relative
+        // imports receive the same diagnostics as the JVM traversal.
+        pending.push(lexical);
       } else {
-        failedResolution = true;
+        failedDiscovery = true;
         diagnostics.push(resolved);
       }
     }
+    const isExternal = Object.values(externals).some(externalPath => {
+      try { return fs.realpathSync(externalPath) === canonical; } catch (error) { return false; }
+    });
+    const classified = roots.some(root => isWithinRoot(file, root));
+    if (!isExternal && (!classified || file.endsWith('.d.deal'))
+        && lexed.diagnostics.length === 0 && parsed.diagnostics.length === 0) {
+      const gates = unclassifiedClassDiagnostics(file, parsed.program);
+      diagnostics.push(...gates);
+      if (gates.length > 0) failedDiscovery = true;
+    }
+    edges.set(file, imports);
   }
-  return failedResolution
-    ? DiagnosticTransportV3.toCompilerJson(diagnostics, sources, [], false, projectRoot)
-    : null;
+  return {
+    files: visited,
+    edges: edges,
+    sources: sources,
+    failureJson: failedDiscovery
+      ? DiagnosticTransportV3.toCompilerJson(diagnostics, sources, [], false, projectRoot)
+      : null
+  };
+}
+
+function isWithinRoot(file, root) {
+  const relative = path.relative(root, file);
+  return relative === '' || (!relative.startsWith('..' + path.sep)
+    && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function selectedProjectRoot(file, roots) {
+  return roots.filter(root => isWithinRoot(file, root.path))
+    .sort((a, b) => b.path.length - a.path.length)[0] || null;
+}
+
+function projectModuleId(file, selected, manifestBytes) {
+  // A nested configured root is the published identity for files within it.
+  if (selected !== null) {
+    return path.relative(selected.path, file).replace(/\\/g, '/').replace(/\.d\.deal$|\.deal$/, '')
+      .replaceAll('/', '.');
+  }
+  return deploymentModuleId(manifestBytes, pathToFileURL(file).href);
 }
 
 function projectInput(entryArgument, output) {
@@ -497,61 +545,98 @@ function projectInput(entryArgument, output) {
     }
     seenDeclarations.set(completed.path, completed.specifier);
   }
-  const modules = {}, sourceFiles = {}, externals = {}, externalSourceFiles = {};
-  for (let i = 0; i < convertedRoots.length; i++) {
-    const sourceRoot = convertedRoots[i].path;
-    if (!isExistingDirectory(sourceRoot)) {
+  const modules = Object.create(null), sourceFiles = Object.create(null);
+  const externals = Object.create(null), externalSourceFiles = Object.create(null);
+  const externalPaths = Object.create(null), moduleIdentityRoots = Object.create(null);
+  for (const completed of completedExternals) {
+    externalPaths[completed.specifier] = completed.path;
+  }
+  const rootCandidates = convertedRoots.map((root, index) => ({
+    path: root.path, text: configuredRoots[index].value
+  }));
+  const graph = discoverProject(entryReal, rootCandidates.map(root => root.path), externalPaths,
+    directory);
+  if (graph.failureJson !== null) return { diagnosticsJson: graph.failureJson };
+  const fileToId = new Map();
+  const idToFile = new Map();
+  const discoveryOrder = [];
+  for (const file of graph.files) {
+    let canonicalFile = file;
+    try { canonicalFile = fs.realpathSync(file); } catch (error) {}
+    const externalSpecifier = seenDeclarations.get(canonicalFile);
+    if (externalSpecifier !== undefined) {
+      externalSourceFiles[externalSpecifier] = file;
+      externals[externalSpecifier] = graph.sources.get(file);
       continue;
     }
-    const files = fs.readdirSync(sourceRoot, { recursive: true })
-      .filter(file => file.endsWith('.deal') && !file.endsWith('.d.deal')).sort();
-    for (let j = 0; j < files.length; j++) {
-      const file = files[j];
-      const id = file.slice(0, -5).replaceAll(path.sep, '.');
-      if (Object.hasOwn(modules, id)) throw Error('Duplicate module ' + id);
-      sourceFiles[id] = path.join(sourceRoot, file);
-      modules[id] = read(sourceFiles[id]);
+    const selected = selectedProjectRoot(file, rootCandidates);
+    const id = projectModuleId(file, selected, manifestBytes);
+    const previous = idToFile.get(id);
+    if (previous !== undefined && previous !== file) {
+      throw Error('Duplicate module identity ' + id + ' for ' + previous + ' and ' + file);
+    }
+    idToFile.set(id, file);
+    fileToId.set(file, id);
+    fileToId.set(canonicalFile, id);
+    sourceFiles[id] = file;
+    modules[id] = graph.sources.get(file);
+    discoveryOrder.push(id);
+    if (selected !== null) {
+      moduleIdentityRoots[id] = { configuredText: selected.text, normalizedPath: selected.path };
     }
   }
-  let entryId = Object.keys(sourceFiles).find(id =>
-    path.resolve(sourceFiles[id]) === entryReal);
-  let unclassifiedEntry = false;
+  const resolvedImportTargets = Object.create(null);
+  for (const [file, imports] of graph.edges) {
+    const importerId = fileToId.get(file);
+    if (importerId === undefined) continue;
+    resolvedImportTargets[importerId] = Object.create(null);
+    for (const [raw, targetFile] of imports) {
+      const targetId = fileToId.get(targetFile);
+      if (targetId !== undefined) resolvedImportTargets[importerId][raw] = targetId;
+    }
+  }
+  const dependencies = new Map();
+  for (const importerId of Object.keys(resolvedImportTargets)) {
+    dependencies.set(importerId, new Set(Object.values(resolvedImportTargets[importerId])));
+  }
+  const moduleCheckOrder = [];
+  const admitted = new Set();
+  let madeProgress = true;
+  while (madeProgress) {
+    madeProgress = false;
+    for (const id of discoveryOrder) {
+      if (admitted.has(id)) continue;
+      const deps = dependencies.get(id) || new Set();
+      if (Array.from(deps).every(dependency => admitted.has(dependency))) {
+        admitted.add(id);
+        moduleCheckOrder.push(id);
+        madeProgress = true;
+      }
+    }
+  }
+  for (const id of discoveryOrder) {
+    if (!admitted.has(id)) moduleCheckOrder.push(id);
+  }
+  const entryId = fileToId.get(entryReal);
   if (entryId === undefined) {
-    if (manifestBytes === null) throw Error('Entry outside configured roots');
-    const canonicalUri = pathToFileURL(entryReal).href;
-    const moduleId = deploymentModuleId(manifestBytes, canonicalUri);
-    const entrySource = read(entry);
-    const gate = unclassifiedClassGateJson(entry, entrySource, directory);
-    if (gate !== null) return { diagnosticsJson: gate };
-    modules[moduleId] = entrySource;
-    sourceFiles[moduleId] = entry;
-    entryId = moduleId;
-    unclassifiedEntry = true;
+    throw Error('Entry module missing from discovered graph: ' + entryReal);
   }
   const source = modules[entryId];
   delete modules[entryId];
   modules[entryId] = source;
-  for (let i = 0; i < completedExternals.length; i++) {
-    const completed = completedExternals[i];
-    externalSourceFiles[completed.specifier] = completed.path;
-    externals[completed.specifier] = read(completed.path);
-  }
-  const discoveryFailure = discoveryFailureJson(entry,
-    convertedRoots.map(root => root.path), externalSourceFiles, directory);
-  if (discoveryFailure !== null) {
-    return { diagnosticsJson: discoveryFailure };
-  }
   return {
     languageVersion: manifest.languageVersion,
     projectRoot: directory,
     entryModule: entryId,
-    moduleRootText: unclassifiedEntry ? ''
-      : (configuredRoots.length ? configuredRoots[0].value : '.'),
+    moduleRootText: configuredRoots.length ? configuredRoots[0].value : '.',
     outputRoot: output,
     modules: modules,
     sourceFiles: sourceFiles,
     externals: externals,
-    externalSourceFiles: externalSourceFiles
+    externalSourceFiles: externalSourceFiles,
+    resolvedImportTargets: resolvedImportTargets,
+    moduleIdentityRoots: moduleIdentityRoots,
+    moduleCheckOrder: moduleCheckOrder
   };
 }
 // Extract the diagnostics JSON value without changing its whitespace/ordering.

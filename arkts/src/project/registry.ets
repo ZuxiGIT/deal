@@ -46,11 +46,16 @@ export class ProjectModuleInput {
   readonly path: string;
   readonly source: string;
   readonly sourceFile: string;
+  readonly identityRootText: string;
+  readonly identityRootPath: string;
 
-  constructor(path: string, source: string, sourceFile: string) {
+  constructor(path: string, source: string, sourceFile: string,
+              identityRootText: string = '', identityRootPath: string = '') {
     this.path = path;
     this.source = source;
     this.sourceFile = sourceFile.length > 0 ? sourceFile : 'src/' + path.replace(/\./g, '/') + '.deal';
+    this.identityRootText = identityRootText;
+    this.identityRootPath = identityRootPath;
   }
 }
 
@@ -77,17 +82,21 @@ export class ModuleRegistry implements ModuleResolver {
   private readonly moduleRootText: string;
   private readonly stdlibResolver: ModuleResolver;
   private readonly externalSourceFiles: Map<string, string>;
+  private readonly resolvedImportTargets: Map<string, Map<string, string>>;
   private readonly legacyLanguage: boolean;
 
   constructor(modules: ProjectModuleInput[], moduleRootText: string,
               stdlibResolver: ModuleResolver, externalDecls: Map<string, string> | null = null,
               externalSourceFiles: Map<string, string> | null = null,
-              legacyLanguage: boolean = true) {
+              legacyLanguage: boolean = true,
+              resolvedImportTargets: Map<string, Map<string, string>> | null = null) {
     this.moduleRootText = moduleRootText;
     this.stdlibResolver = stdlibResolver;
     this.legacyLanguage = legacyLanguage;
     this.externalSourceFiles = externalSourceFiles === null
       ? new Map<string, string>() : externalSourceFiles;
+    this.resolvedImportTargets = resolvedImportTargets === null
+      ? new Map<string, Map<string, string>>() : resolvedImportTargets;
     for (let i = 0; i < modules.length; i++) {
       if (modules[i].path.length === 0) {
         throw new Error('module path must not be empty');
@@ -334,6 +343,10 @@ export class ModuleRegistry implements ModuleResolver {
   // ---------------------------------------------------------------------------
 
   resolveSpecifier(raw: string, importingModule: string): string | null {
+    const selected = this.resolvedImportTargets.get(importingModule)?.get(raw);
+    if (selected !== undefined) {
+      return this.modules.has(selected) ? selected : null;
+    }
     let spec = raw;
     if (spec.endsWith('.deal')) { spec = spec.substring(0, spec.length - 5); }
     const parts: string[] = [];
@@ -372,7 +385,12 @@ export class ModuleRegistry implements ModuleResolver {
     const prefix = modulePath.substring(0, modulePath.length - basename.length);
     const components: string[] = prefix.length === 0 ? [] : prefix.substring(0, prefix.length - 1).split('.');
     components.push(filename);
-    const projectIdentity = new ProjectModuleIdentity(this.moduleRootText, '', components);
+    const identityRootText = this.modules.get(modulePath)?.identityRootText;
+    const identityRootPath = this.modules.get(modulePath)?.identityRootPath;
+    const projectIdentity = new ProjectModuleIdentity(
+      identityRootText === undefined || identityRootText.length === 0
+        ? this.moduleRootText : identityRootText,
+      identityRootPath === undefined ? '' : identityRootPath, components);
     return (path: string): CanonicalModuleIdentity | null => {
       if (path.length === 0) {
         return ModuleIdentityBuiltin.INSTANCE;
