@@ -137,6 +137,31 @@ export function main(): void {
   assert.equal(execute(result.arkts.files, 'exported class').trim(), '7');
 });
 
+test('typed arrows preserve body and boundary mappings', { skip: !hasJvm }, () => {
+  const result = assertSame('typed arrow body forms', `
+export function main(): void {
+  const block: (x: number) => number = (x: number): number => { return x + 1; };
+  const expression: (x: number) => number = (x: number): number => block(x) + 1;
+  const log: (x: string) => void = (x: string): void => console.log(x);
+  log(String(expression(5)));
+}
+`);
+  assert.equal(result.arkts.status, 0, result.arkts.stderr);
+  assert.equal(execute(result.arkts.files, 'typed arrows').trim(), '7');
+});
+
+test('arrow result and same-line diagnostics match the frozen JVM', { skip: !hasJvm }, () => {
+  for (const [body, code] of [
+    ['const f: () => void = (): void => 1;', 'E5003'],
+    ['const f: () => number = () => 1;', 'E1042'],
+    ['const f: () => number = (): number\n=> 1;', 'E1007']
+  ]) {
+    const result = assertSame(code, 'export function main(): void { ' + body + ' }');
+    assert.equal(result.arkts.status, 1);
+    assert.equal(JSON.parse(result.arkts.diagnostics).diagnostics[0].code, code);
+  }
+});
+
 const rejectedConst = `
 export function main(): void {
   const fixed: number = 4;

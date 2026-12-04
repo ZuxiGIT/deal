@@ -618,6 +618,15 @@ export class TypeChecker {
           : TypeChecker.exactAnnotationClassSymbol(this.currentScope, typeAnnotation);
       }
     }
+    if (vd.initializer instanceof FunctionExpr) {
+      for (let i = 0; i < this.pendingScopes.length; i++) {
+        const pending = this.pendingScopes[i];
+        if (pending.scope === this.currentScope) {
+          pending.remaining.delete(vd.name);
+          break;
+        }
+      }
+    }
     const exprType = this.checkContextualReadPosition(vd.initializer);
     let voidInitError = false;
     if (exprType instanceof TypeVoid) {
@@ -2853,8 +2862,31 @@ export class TypeChecker {
 
   private checkFunctionExpr(fe: FunctionExpr): DealType {
     const paramTypes: DealType[] = [];
+    let contextualType = this.expectedType;
+    if (contextualType instanceof TypeNullable) {
+      contextualType = contextualType.inner;
+    }
+    const contextualSignature = contextualType instanceof TypeFunc
+      ? contextualType : null;
     for (let i = 0; i < fe.params.length; i++) {
-      paramTypes.push(this.nameResolver.resolveTypeNode(fe.params[i].type));
+      const parameter = fe.params[i];
+      if (parameter.type !== null) {
+        paramTypes.push(this.nameResolver.resolveTypeNode(parameter.type));
+      } else if (contextualSignature !== null
+          && i < contextualSignature.paramTypes.length) {
+        paramTypes.push(contextualSignature.paramTypes[i]);
+      } else {
+        const diagnostic = CompilerDiagnostic.error(DiagnosticCode.E3002,
+          "Parameter '" + parameter.name
+            + "' needs an annotation or a contextual signature", parameter.span.range())
+          .withFacts(new DiagnosticFacts('context.parameter-required', 'inference.parameter',
+            'explicit parameter type or positional contextual signature',
+            'no usable parameter type',
+            ['Annotate this parameter or supply a typed function context; DEAL does not infer parameter types from the body.']))
+          .withNote('Function result annotations remain required', fe.returnType.span.range());
+        this.diagnostics.push(diagnostic);
+        paramTypes.push(TypeErrorType.INSTANCE);
+      }
     }
     const returnType = this.nameResolver.resolveResultTypeNode(fe.returnType);
     const returnContext = TypeChecker.exactAnnotationClassSymbol(this.currentScope, fe.returnType);
@@ -2865,6 +2897,17 @@ export class TypeChecker {
     if (feScope !== undefined) {
       this.currentScope = feScope;
       this.nameResolver.setCurrentScope(feScope);
+      for (let i = 0; i < fe.params.length; i++) {
+        const parameter = fe.params[i];
+        if (parameter.type === null) {
+          const parameterType = paramTypes[i];
+          const leaf = TypeChecker.innermostElementType(parameterType);
+          const provider = leaf instanceof TypeClass
+            ? this.resolveClassSymbol(leaf) : null;
+          this.currentScope.defineReplace(parameter.name,
+            new VariableSymbol(parameter.name, parameterType, true, provider, null));
+        }
+      }
     }
 
     const savedReturnType = this.currentReturnType;
@@ -2879,6 +2922,18 @@ export class TypeChecker {
     this.swapFunctionFlow(() => {
       this.walkStatement(fe.body);
     });
+
+    const first = fe.body.statements[0];
+    if (fe.expressionBody && returnType instanceof TypeVoid && first instanceof ExpressionStatement) {
+      const bodyType = this.typeMap.get(first.expr);
+      if (bodyType !== undefined && !(bodyType instanceof TypeVoid)) {
+        this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E5003,
+          'Void arrow body requires a void expression', first.span.range())
+          .withFacts(new DiagnosticFacts('return.void-arrow-data', 'return',
+            'void', TypeChecker.typeName(bodyType), []))
+          .withNote('Declared result annotation', fe.returnType.span.range()));
+      }
+    }
 
     if (!(returnType instanceof TypeVoid) && !ReturnAnalysis.definitelyReturnsBlock(fe.body)) {
       this.reportMissingReturn('Function expression must return a value on all paths',

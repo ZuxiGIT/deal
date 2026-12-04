@@ -166,7 +166,7 @@ function escapeSexpr(text: string): string {
   return out;
 }
 
-function dumpType(type: TypeNode): string {
+function dumpType(type: TypeNode | null): string {
   if (type instanceof NamedType) {
     return '(NamedType' + spanText(type.span) + ' ' + type.name + ')';
   }

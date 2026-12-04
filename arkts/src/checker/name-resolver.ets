@@ -303,13 +303,13 @@ export class NameResolver {
     const funcType = this.resolveResultTypeNode(fd.returnType);
     const paramTypes: DealType[] = [];
     for (let i = 0; i < fd.params.length; i++) {
-      paramTypes.push(this.resolveTypeNode(fd.params[i].type));
+      paramTypes.push(this.resolveTypeNode(fd.params[i].type as TypeNode));
     }
 
     const ft = new TypeFunc(paramTypes, funcType, fd.isAsync);
     const paramNodes: TypeNode[] = [];
     for (let i = 0; i < fd.params.length; i++) {
-      paramNodes.push(fd.params[i].type);
+      paramNodes.push(fd.params[i].type as TypeNode);
     }
     this.define(this.root, name, new FunctionSymbol(name, ft, paramNodes, this.modulePath, fd), fd.span);
   }
@@ -465,14 +465,25 @@ export class NameResolver {
         return;
       }
     }
-    this.walkExpression(vd.initializer);
-
-    this.define(this.currentScope, name,
-      new VariableSymbol(name, type, false, declaredClass, typeAnnotation,
-        vd.isConst, vd.span.range()), vd.span);
+    if (vd.initializer instanceof FunctionExpr) {
+      const functionExpr = vd.initializer as FunctionExpr;
+      const bindingType = type !== null ? type : new TypeFunc(
+        functionExpr.params.map((parameter: Parameter) => parameter.type === null
+          ? TypeErrorType.INSTANCE : this.resolveTypeNode(parameter.type)),
+        this.resolveResultTypeNode(functionExpr.returnType), functionExpr.isAsync);
+      this.define(this.currentScope, name,
+        new VariableSymbol(name, bindingType, false, declaredClass, typeAnnotation,
+          vd.isConst, vd.span.range()), vd.span);
+      this.walkExpression(functionExpr);
+    } else {
+      this.walkExpression(vd.initializer);
+      this.define(this.currentScope, name,
+        new VariableSymbol(name, type, false, declaredClass, typeAnnotation,
+          vd.isConst, vd.span.range()), vd.span);
+    }
   }
 
-  declaredClassSymbolOf(tn: TypeNode): ClassSymbol | null {
+  declaredClassSymbolOf(tn: TypeNode | null): ClassSymbol | null {
     return NameResolver.classSymbolInScope(this.currentScope, tn);
   }
 
@@ -525,12 +536,12 @@ export class NameResolver {
       const funcType = this.resolveResultTypeNode(fd.returnType);
       const paramTypes: DealType[] = [];
       for (let i = 0; i < fd.params.length; i++) {
-        paramTypes.push(this.resolveTypeNode(fd.params[i].type));
+        paramTypes.push(this.resolveTypeNode(fd.params[i].type as TypeNode));
       }
       const ft = new TypeFunc(paramTypes, funcType, fd.isAsync);
       const paramNodes: TypeNode[] = [];
       for (let i = 0; i < fd.params.length; i++) {
-        paramNodes.push(fd.params[i].type);
+        paramNodes.push(fd.params[i].type as TypeNode);
       }
       this.define(this.currentScope, fd.name,
         new FunctionSymbol(fd.name, ft, paramNodes, this.modulePath, fd), fd.span);
@@ -564,7 +575,8 @@ export class NameResolver {
         continue;
       }
       parametersByName.set(name, p);
-      const paramType = this.resolveTypeNode(p.type);
+      const paramType = p.type === null
+        ? TypeErrorType.INSTANCE : this.resolveTypeNode(p.type);
       this.define(this.currentScope, name, new VariableSymbol(name, paramType,
         true, this.declaredClassSymbolOf(p.type), p.type), p.span);
     }

@@ -502,7 +502,7 @@ export class Parser {
     }
 
     const suffix = this.parseFunctionSuffix("Expected '(' after function name",
-      "Expected ':' return type annotation", true);
+      "Expected ':' return type annotation", true, false);
     if (suffix === null) {
       return null;
     }
@@ -525,9 +525,10 @@ export class Parser {
   }
 
   private parseFunctionSuffix(lparenMessage: string, returnTypeMessage: string,
-                              allowExternal: boolean): FunctionSuffix | null {
+                              allowExternal: boolean,
+                              allowUntypedParameters: boolean): FunctionSuffix | null {
     this.expect(TokenType.LPAREN, DiagnosticCode.E1009, lparenMessage);
-    const paramResult = this.parseParameterList();
+    const paramResult = this.parseParameterList(allowUntypedParameters);
     this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after function parameters");
 
     if (!this.match(TokenType.COLON)) {
@@ -1135,7 +1136,7 @@ export class Parser {
   // Parameter list parsing
   // =======================================================================
 
-  private parseParameterList(): ParamListResult {
+  private parseParameterList(allowUntypedParameters: boolean = false): ParamListResult {
     const params: Parameter[] = [];
 
     if (this.peek().type === TokenType.RPAREN) {
@@ -1148,7 +1149,7 @@ export class Parser {
       return new ParamListResult(params);
     }
 
-    const first = this.parseParameter();
+    const first = this.parseParameter(allowUntypedParameters);
     if (first !== null) {
       params.push(first);
     }
@@ -1163,7 +1164,7 @@ export class Parser {
         this.skipRestParameterTokens();
         break;
       }
-      const param = this.parseParameter();
+      const param = this.parseParameter(allowUntypedParameters);
       if (param !== null) {
         params.push(param);
       } else {
@@ -1174,13 +1175,17 @@ export class Parser {
     return new ParamListResult(params);
   }
 
-  private parseParameter(): Parameter | null {
+  private parseParameter(allowUntyped: boolean = false): Parameter | null {
     const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1029, 'Expected parameter name');
     if (nameToken === null) {
       return null;
     }
 
     if (!this.match(TokenType.COLON)) {
+      if (allowUntyped && (this.peek().type === TokenType.COMMA
+          || this.peek().type === TokenType.RPAREN)) {
+        return new Parameter(this.spanOf(nameToken), nameToken.lexeme, null);
+      }
       this.error(DiagnosticCode.E1008, "Expected ':' after parameter name", this.peek());
       return null;
     }
@@ -1489,6 +1494,9 @@ export class Parser {
       return new IdentifierExpr(this.spanOf(this.previous()), this.previous().lexeme);
     }
     if (token.type === TokenType.LPAREN) {
+      if (this.v16Syntax && this.looksLikeArrow(this.pos)) {
+        return this.parseArrowExpression();
+      }
       this.advance();
       const inner = this.parseExpression();
       if (inner === null) {
@@ -1513,7 +1521,11 @@ export class Parser {
       return this.parseFunctionExpression();
     }
     if (token.type === TokenType.ASYNC) {
-      if (this.pos + 1 < this.tokens.length && this.tokens[this.pos + 1].type === TokenType.FUNCTION) {
+      const next = this.tokens[this.pos + 1];
+      if (this.v16Syntax && next?.type === TokenType.LPAREN && this.looksLikeArrow(this.pos + 1)) {
+        return this.parseArrowExpression();
+      }
+      if (next?.type === TokenType.FUNCTION) {
         return this.parseFunctionExpression();
       }
       this.advance();
@@ -1814,6 +1826,122 @@ export class Parser {
       new StringLiteral(''));
   }
 
+  private looksLikeArrow(start: number): boolean {
+    const first = this.tokens[start + 1]?.type;
+    const afterFirst = this.tokens[start + 2]?.type;
+    if (afterFirst !== undefined && first !== TokenType.RPAREN
+        && (first !== TokenType.IDENTIFIER || (afterFirst !== TokenType.COLON
+          && afterFirst !== TokenType.COMMA && afterFirst !== TokenType.RPAREN))) {
+      return false;
+    }
+    let depth = 0;
+    for (let i = start; i < this.tokens.length; i++) {
+      const token = this.tokens[i].type;
+      if (token === TokenType.LPAREN) {
+        depth++;
+      } else if (token === TokenType.RPAREN) {
+        depth--;
+        if (depth !== 0) {
+          continue;
+        }
+        const next = this.tokens[i + 1]?.type;
+        if (next === TokenType.ARROW) {
+          return true;
+        }
+        if (next !== TokenType.COLON) {
+          return false;
+        }
+        if (first === TokenType.RPAREN || afterFirst === TokenType.COLON) {
+          return true;
+        }
+        // A grouped ternary arm can also precede a colon.
+        const position = this.pos;
+        const diagnosticCount = this.diagnostics.length;
+        this.pos = i + 2;
+        try {
+          return this.parseResultAnnotation().type !== null && this.peek().type === TokenType.ARROW;
+        } finally {
+          this.pos = position;
+          this.diagnostics.length = diagnosticCount;
+        }
+      }
+    }
+    return false;
+  }
+
+  private parseArrowExpression(): ExpressionNode | null {
+    const async = this.match(TokenType.ASYNC);
+    const start = async ? this.previous() : this.peek();
+    if (async && start.line !== this.peek().line) {
+      this.arrowLineTerminatorError('No line terminator between async and (', 'async-arrow', start);
+    }
+    this.expect(TokenType.LPAREN, DiagnosticCode.E1009, "Expected '(' before arrow parameters");
+    const params = this.parseParameterList(true).params;
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after arrow parameters");
+    if (this.peek().type === TokenType.ARROW) {
+      const arrow = this.advance();
+      this.rejectedSubset(DiagnosticCode.E1042,
+        'Arrow result annotation is required; write (parameters): R => body', arrow,
+        'arrow-result', 'supported DEAL syntax',
+        'Choose the intended explicit result type; no result type is inferred from the body.',
+        'arrow-result');
+      if (this.peek().type === TokenType.LBRACE) {
+        this.parseBlock();
+        return new LiteralExpr(this.spanOf(arrow), new NullLiteral());
+      }
+      return this.parseAssignment();
+    }
+    this.expect(TokenType.COLON, DiagnosticCode.E1011, 'Expected arrow result annotation');
+    const result = this.parseResultAnnotation();
+    if (result.type === null) {
+      return null;
+    }
+    if (this.peek().line !== this.previous().line) {
+      this.arrowLineTerminatorError('No line terminator before =>', 'arrow', this.previous());
+    }
+    this.expect(TokenType.ARROW, DiagnosticCode.E1012, "Expected '=>' after arrow result");
+    if (result.isAsync !== async) {
+      this.resultNotationError(start, async);
+    }
+    const expressionBody = this.peek().type !== TokenType.LBRACE;
+    let body: Block;
+    if (expressionBody) {
+      const value = this.parseExpression();
+      if (value === null) {
+        return null;
+      }
+      const span = this.expressionSpan(value);
+      const isVoid = result.type instanceof NamedType && result.type.name === 'void';
+      const statements: StatementNode[] = isVoid
+        ? [new ExpressionStatement(span, value), new ReturnStatement(span, null)]
+        : [new ReturnStatement(span, value)];
+      body = new Block(span, statements);
+    } else {
+      body = this.parseBlock();
+    }
+    return new FunctionExpr(this.spanBetween(start, this.previousOrCurrent()), params, result.type,
+      body, result.isAsync, expressionBody);
+  }
+
+  private arrowLineTerminatorError(message: string, rule: string, left: Token): void {
+    const found = this.peek();
+    const context = 'line-terminator.' + rule;
+    const lexeme = found.lexeme;
+    let end = Math.min(80, lexeme.length);
+    if (end > 0 && end < lexeme.length) {
+      const before = lexeme.charCodeAt(end - 1);
+      const after = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const facts = new DiagnosticFacts('syntax.' + context, 'parse.line-terminator',
+      'same source line', 'line terminator',
+      ['Keep these grammar components on one source line, including through comments; do not replace or invent an operand.'])
+      .withSyntax(new SyntaxContext(context, [], found.type.name,
+        lexeme.substring(0, end), lexeme.length, end < lexeme.length));
+    this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1007, 'error', message, found)
+      .withFacts(facts).withNote('Same-line restriction starts here', this.spanOf(left).range()));
+  }
+
   private parseFunctionExpression(): ExpressionNode | null {
     const isAsync = this.match(TokenType.ASYNC);
     const startToken = isAsync ? this.previous() : this.peek();
@@ -1823,7 +1951,7 @@ export class Parser {
     this.advance(); // consumes FUNCTION
 
     const suffix = this.parseFunctionSuffix("Expected '(' after 'function'",
-      "Expected ':' return type annotation on function expression", false);
+      "Expected ':' return type annotation on function expression", false, this.v16Syntax);
     if (suffix === null) {
       return null;
     }

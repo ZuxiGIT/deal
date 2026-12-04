@@ -300,9 +300,9 @@ export class ClassDeclaration extends StatementNode {
 export class Parameter {
   readonly span: Span;
   readonly name: string;
-  readonly type: TypeNode;
+  readonly type: TypeNode | null;
 
-  constructor(span: Span, name: string, type: TypeNode) {
+  constructor(span: Span, name: string, type: TypeNode | null) {
     this.span = span;
     this.name = name;
     this.type = type;
@@ -654,14 +654,16 @@ export class FunctionExpr extends ExpressionNode {
   readonly returnType: TypeNode;
   readonly body: Block;
   readonly isAsync: boolean;
+  readonly expressionBody: boolean;
 
   constructor(span: Span, params: Parameter[], returnType: TypeNode, body: Block,
-              isAsync: boolean) {
+              isAsync: boolean, expressionBody: boolean = false) {
     super(span);
     this.params = params;
     this.returnType = returnType;
     this.body = body;
     this.isAsync = isAsync;
+    this.expressionBody = expressionBody;
   }
 }
 

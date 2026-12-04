@@ -10,7 +10,7 @@ import {
 } from './ir/selectors';
 import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout,
   ExternalFunctionBinding, ExternalExecutionOwner, HostFunctionBinding,
-  DynamicFunctionValueBinding, AdapterBinding } from './ir/execution-binding';
+  DynamicFunctionValueBinding, AdapterBinding, AdaptValueRef } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry
 } from './ir/lowered-module-unit';
@@ -31,7 +31,7 @@ import {
   MemberReadPayload,
   MemberWritePayload, OptionalReadPayload, ReturnPayload, ExportReadPayload, BindingStorePayload,
   AssignPayload,
-  ClosureNewPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
+  ClosureNewPayload, FunctionAdaptPayload, RecursiveGroupInitPayload, CallPayload, CallCalleeStatic,
   CallCalleeIndirect,
   CallCalleeDynamic, DynamicReturnBoundary,
   ModuleInitPayload, ModuleImportPayload, ClassFactoryPayload, FieldReadPayload,
@@ -47,7 +47,7 @@ import { ClassId, SemanticValue } from './ir/ids';
 import { AsyncTokenId, AsyncTokenCanonical, AsyncTokenAlias, AsyncTokenOwner, AsyncLinkKind } from './ir/async-token-id';
 import { FailurePolicyId, BoundaryKind, IndexMode, ModuleImportKind, IterationMode, ParameterBoundaryMode } from './ir/ir-enums';
 import {
-  ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr,
+  ProgramNode, StatementNode, Block, ExpressionNode, IdentifierExpr, LiteralExpr, FunctionExpr,
   UnaryExpr, BinaryExpr, ConditionalExpr, TemplateLiteralExpr, BinaryOp, UnaryOp, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement,
   TryStatement, ThrowStatement, BreakStatement, ContinueStatement, ExpressionStatement,
@@ -63,7 +63,7 @@ import { Span } from '../ast/nodes';
 import {
   ClosedSelector, UnarySelector, BinarySelector, ControlSelector, RuntimeValidation,
   DeleteTargetKind,
-  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider,
+  StdlibFunctionId, SemanticCapability, AssignTargetKind, CallMode, ConstructionProvider, CaptureMode,
   AsyncStartSource
 } from './ir/selectors';
 import {
@@ -1397,6 +1397,9 @@ export class ModuleLowerer {
   }
 
   private lowerExpressionCore(expr: ExpressionNode, slot: ValueId | null): ValueId {
+    if (expr instanceof FunctionExpr && this.closureCore) {
+      return this.lowerClosureExpr(expr as FunctionExpr, slot);
+    }
     if (expr instanceof InstanceofExpr) {
       const test = expr as InstanceofExpr;
       const target = this.checks.instanceofTargets.get(test);
@@ -1492,6 +1495,69 @@ export class ModuleLowerer {
     throw new Error('expression construct outside the ported walker window: '
       + (expr.constructor !== undefined && expr.constructor.name !== undefined
         ? expr.constructor.name : '?') + ' expression');
+  }
+
+  private lowerClosureExpr(functionExpr: FunctionExpr, slot: ValueId | null): ValueId {
+    const bodyBlock = this.allocateBlock();
+    const functionId = this.ids.nextFunctionId(this.module, this.nextOrdinal++, 0);
+    const checkedFunctionType = this.checkedType(functionExpr);
+    if (!(checkedFunctionType instanceof TypeFunc)) {
+      throw new Error('function expression of non-function checked type '
+        + checkedFunctionType.toString() + ' (a checked FunctionExpr must be function-typed)');
+    }
+    const signature = ContainerPayloadDescriptors.resultDescriptorOf(checkedFunctionType) as DescFunc;
+    const bodyOps: SemanticOp[] = [];
+    const captured: CapturedCell[] = [];
+    this.emitTargets.push(bodyOps);
+    this.captureBorders.push(this.bindingScopes.length);
+    this.captureCollectors.push(captured);
+    try {
+      this.checkerScopeNodes.push(functionExpr.body);
+      this.pushBindingFrame();
+      this.pushAssignedNameScope(functionExpr.body.statements);
+      this.blockStack.push(bodyBlock);
+      let reservedClosureContext: FunctionContext | null = null;
+      reservedClosureContext = new FunctionContext(functionId, bodyBlock,
+        signature, this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+        this.ids.nextOpId(this.module, this.nextOrdinal++, 0),
+        ModuleLowerer.parameterTypeSpans(functionExpr.params));
+      this.contextsByFunctionId.set(functionId, reservedClosureContext);
+      this.functionStack.push(reservedClosureContext);
+      this.lowerParameterBindings(bodyBlock, functionExpr.params);
+      let closureBodyComplete = false;
+      try {
+        this.lowerFullStatements(functionExpr.body.statements, false);
+        closureBodyComplete = true;
+      } finally {
+        if (reservedClosureContext !== null) {
+          if (closureBodyComplete
+              && this.exitStateOf(bodyBlock) === BlockExitState.OPEN) {
+            if (!(signature.returnType instanceof DescVoid)) {
+              throw new Error('closure body is not terminated and its return type is not void '
+                + '(implicit completion is resultless only)');
+            }
+            this.lowerImplicitReturn(reservedClosureContext, functionExpr.body.span);
+          }
+          this.functionStack.pop();
+        }
+        this.blockStack.pop();
+        this.popBindingFrame();
+        this.popAssignedNameScope();
+        this.checkerScopeNodes.pop();
+      }
+    } finally {
+      this.captureCollectors.pop();
+      this.captureBorders.pop();
+      this.emitTargets.pop();
+    }
+    const captureIds = ModuleLowerer.captureGenerations(captured);
+    const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    this.emitClosureNew(functionId, result, signature, captureIds, bodyBlock,
+      functionExpr.span, captured, null);
+    for (let i = 0; i < bodyOps.length; i++) {
+      this.emitTarget().push(bodyOps[i]);
+    }
+    return result;
   }
 
   private emitNullOp(kind: SemanticOpKind, payload: KindPayload, span: Span,
@@ -1775,11 +1841,38 @@ export class ModuleLowerer {
       new BindingAllocPayload(binding, this.currentBlock(), true,
         this.cellKinds.cellKindOf(incarnation), 0),
       decl.span, FailurePolicyId.NO_DEAL_FAILURE);
+    if (decl.initializer instanceof FunctionExpr) {
+      this.registerBinding(decl.name, binding, incarnation);
+    }
     this.lowerDeclaredInitializer(decl, binding, incarnation);
   }
 
   private lowerDeclaredInitializer(decl: VariableDeclaration, binding: BindingId,
                                    incarnation: BindingCoreIncarnation): void {
+    const targetType = this.declaredTypeOf(decl);
+    const sourceType = this.checkedType(decl.initializer);
+    if (this.closureCore && targetType instanceof TypeFunc && sourceType instanceof TypeFunc
+        && !Types.equals(targetType, sourceType)
+        && Types.isAssignableFunc(sourceType, targetType)) {
+      const sourceValue = this.lowerExpressionCore(decl.initializer, null);
+      this.registerBinding(decl.name, binding, incarnation);
+      const sourceSignature = ContainerPayloadDescriptors.resultDescriptorOf(sourceType) as DescFunc;
+      const targetSignature = ContainerPayloadDescriptors.resultDescriptorOf(targetType) as DescFunc;
+      const adapterIdentity = this.emitFunctionAdapt(new AdaptValueRef(sourceValue),
+        sourceSignature, targetSignature, decl.span);
+      if (decl.typeAnnotation !== null) {
+        this.emitNullOp(SemanticOpKind.BOUNDARY,
+          new BoundaryPayload(BoundaryKind.VARIABLE_DECLARATION, targetSignature, adapterIdentity,
+            new RuntimeValidation('runtime-validation')),
+          decl.typeAnnotation.span, FailurePolicyId.FUNCTION_SIGNATURE,
+          SourceOriginKind.SYNTHETIC, null);
+      }
+      this.functionIdentity.set(incarnation, adapterIdentity);
+      this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
+        new BindingInitPayload(binding, 0, adapterIdentity), decl.span,
+        FailurePolicyId.NO_DEAL_FAILURE);
+      return;
+    }
     const value = this.lowerExpressionCore(decl.initializer, null);
     this.registerBinding(decl.name, binding, incarnation);
     if (decl.typeAnnotation !== null) {
@@ -1797,6 +1890,23 @@ export class ModuleLowerer {
     this.emitUserNullOp(SemanticOpKind.BINDING_INIT,
       new BindingInitPayload(binding, 0, value),
       decl.span, FailurePolicyId.NO_DEAL_FAILURE);
+  }
+
+  private emitFunctionAdapt(source: AdaptValueRef, sourceSignature: DescFunc,
+                            targetSignature: DescFunc, span: Span): ValueId {
+    const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
+    const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(span),
+      SourceOriginKind.USER, anchor, this.currentParent());
+    const payload = new FunctionAdaptPayload(sourceSignature, targetSignature,
+      CaptureMode.VALUE, source);
+    this.emit(this.buildOpWith(opId, SemanticOpKind.FUNCTION_ADAPT, payload,
+      result, targetSignature, [source.value], [sourceSignature],
+      FailurePolicyId.NO_DEAL_FAILURE, origin));
+    this.registry.registerAdapter(new FunctionAllocationIdentity(result.id), opId,
+      CaptureMode.VALUE, source, sourceSignature, targetSignature);
+    return result;
   }
 
   private variableBoundaryDescriptor(decl: VariableDeclaration): RuntimeDescriptor {
@@ -3135,8 +3245,13 @@ export class ModuleLowerer {
       argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(
         this.checkedType(call.args[i])));
     }
+    const adapter = binding instanceof AdapterBinding ? binding : null;
+    const adapterSource = adapter?.sourceRef instanceof AdaptValueRef
+      ? this.registry.bindingOf(new FunctionAllocationIdentity(adapter.sourceRef.value.id)) : null;
     let expectedParams = 0;
-    if (binding instanceof LoweredBodyBinding) {
+    if (adapter !== null) {
+      expectedParams = adapter.targetSignature.paramTypes.length;
+    } else if (binding instanceof LoweredBodyBinding) {
       const context = this.contextsByFunctionId.get(
         (binding as LoweredBodyBinding).functionId);
       if (context === undefined) {
@@ -3160,31 +3275,35 @@ export class ModuleLowerer {
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
     const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
       SourceOriginKind.USER, anchor, this.currentParent());
+    const body = binding instanceof LoweredBodyBinding ? binding
+      : adapterSource instanceof LoweredBodyBinding ? adapterSource : null;
+    let sourceContext: FunctionContext | null = null;
     let callOpId: OpId;
-    if (binding instanceof LoweredBodyBinding) {
-      const sourceContext = this.contextsByFunctionId.get(
-        (binding as LoweredBodyBinding).functionId);
-      if (sourceContext === undefined) {
+    if (body !== null) {
+      const context = this.contextsByFunctionId.get(body.functionId);
+      if (context === undefined) {
         throw new Error("the LoweredBody binding of '" + calleeName
           + "' has no lowering context (producer defect)");
       }
-      this.assignSourceCallShape(sourceContext);
-      callOpId = sourceContext.callSiteUsed
+      sourceContext = context;
+      if (adapter === null || this.moduleEntryExportName(context) === null) {
+        this.assignSourceCallShape(context);
+      }
+      callOpId = context.callSiteUsed
         ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0)
-        : sourceContext.callSiteOpId;
-      sourceContext.callSiteUsed = true;
+        : context.callSiteOpId;
+      context.callSiteUsed = true;
     } else {
       callOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
     }
     const parameterBoundaryOps: SemanticOp[] = [];
     const parameterBoundaryIds: OpId[] = [];
-    if (binding instanceof LoweredBodyBinding) {
-      const bodyContext = this.contextsByFunctionId.get(
-        (binding as LoweredBodyBinding).functionId);
+    if (binding instanceof LoweredBodyBinding || adapter !== null) {
       for (let i = 0; i < args.length; i++) {
         const boundary = this.buildChildBoundary(BoundaryKind.FUNCTION_PARAMETER,
           signature.paramTypes[i], args[i],
-          bodyContext === undefined ? call.span : bodyContext.parameterSpan(i), callOpId);
+          adapter !== null || sourceContext === null ? call.span : sourceContext.parameterSpan(i),
+          callOpId);
         parameterBoundaryOps.push(boundary);
         parameterBoundaryIds.push(boundary.opId);
       }
@@ -3213,16 +3332,23 @@ export class ModuleLowerer {
     let returnBoundaryOpId: OpId | null = null;
     let externalEntryRef: OpId | null = null;
     let bodyBlock: BlockId | null = null;
-    if (binding instanceof LoweredBodyBinding) {
-      const context = this.contextsByFunctionId.get(
-        (binding as LoweredBodyBinding).functionId);
-      if (context === undefined) {
-        throw new Error("the LoweredBody binding of '" + calleeName
-          + "' has no lowering context (producer defect)");
+    if (sourceContext !== null) {
+      returnBoundaryOpId = sourceContext.returnBoundaryOpId;
+      if (adapter === null) {
+        bodyBlock = sourceContext.bodyBlock;
       }
-      this.assignSourceCallShape(context);
-      returnBoundaryOpId = context.returnBoundaryOpId;
-      bodyBlock = context.bodyBlock;
+    } else if (adapter !== null) {
+      if (adapterSource instanceof ExternalFunctionBinding) {
+        if (adapterSource.executionOwner === ExternalExecutionOwner.SHARED_BODY) {
+          externalEntryRef = this.externalEntryRefOf(adapterSource);
+        } else {
+          returnBoundaryOpId = this.emitExternalReturnBoundary(
+            adapterSource.descriptor, result, call.span, callOpId);
+        }
+      } else {
+        returnBoundaryOpId = this.emitHostReturnBoundary(
+          adapter.sourceSignature, result, call.span, callOpId);
+      }
     } else if (binding instanceof HostFunctionBinding) {
       const hostCrossing = this.buildChildBoundaryWithPolicy(BoundaryKind.HOST_TO_DEAL,
         signature.returnType, FailurePolicyId.HOST_SYNC_RETURN, result, call.span, callOpId);
@@ -4326,7 +4452,7 @@ export class ModuleLowerer {
   private static parameterTypeSpans(params: Parameter[]): (Span | null)[] {
     const spans: (Span | null)[] = [];
     for (let i = 0; i < params.length; i++) {
-      spans.push(params[i].type === null ? null : params[i].type.span);
+      spans.push(params[i].type === null ? params[i].span : params[i].type.span);
     }
     return spans;
   }
@@ -4520,7 +4646,7 @@ export class ModuleLowerer {
 
   private emitClosureNew(functionId: FunctionId, result: ValueId, signature: DescFunc,
                          captures: BindingGeneration[], bodyBlock: BlockId, span: Span,
-                         captured: CapturedCell[], sourceName: string): void {
+                         captured: CapturedCell[], sourceName: string | null): void {
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
     const opId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
     const binding = new LoweredBodyBinding(functionId, bodyBlock);
