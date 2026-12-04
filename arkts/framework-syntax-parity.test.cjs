@@ -125,6 +125,18 @@ test('const, conditional and numeric update emission match the frozen JVM', () =
   assert.equal(actual.trim().split('\n')[1], '133124elsepositive', 'update/order results');
 });
 
+test('exported class publication and source mappings match the frozen JVM', { skip: !hasJvm }, () => {
+  const result = assertSame('exported class', `
+export class Box { value: number; }
+export function main(): void {
+  const box: Box = {value: 7};
+  console.log(String(box.value));
+}
+`);
+  assert.equal(result.arkts.status, 0, result.arkts.stderr);
+  assert.equal(execute(result.arkts.files, 'exported class').trim(), '7');
+});
+
 const rejectedConst = `
 export function main(): void {
   const fixed: number = 4;

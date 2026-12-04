@@ -50,7 +50,7 @@ import { SemanticOpKind } from '../semantic/ir/semantic-op-kind';
 import {
   LoweredModuleUnit, LoweredFunction, ClassFactoryRegistry
 } from '../semantic/ir/lowered-module-unit';
-import { StructuredBodyTable } from '../semantic/ir/module-tail';
+import { SemanticProfile, StructuredBodyTable } from '../semantic/ir/module-tail';
 import { ExternalExecutionOwner } from '../semantic/ir/execution-binding';
 import { SourceSpan, SourceOrigin } from '../semantic/ir/source-origin';
 import { StdlibCatalogEntry, StdlibFunctionCatalog } from '../semantic/stdlib-function-catalog';
@@ -493,9 +493,13 @@ export class JsEmitterSession {
       }
     }
     if (exported.length > 0) {
-      this.emitLine('// The public class surface: the META value, the full-construction C$new,'
-        + ' and (for a @jsonable class)');
-      this.emitLine('// the hidden C$fields descriptor export.');
+      if (unit.semanticProfile === SemanticProfile.DEAL_V1_6_BINARY64) {
+        this.emitLine('// The public class surface: META and full-construction C$new.');
+      } else {
+        this.emitLine('// The public class surface: the META value, the full-construction C$new,'
+          + ' and (for a @jsonable class)');
+        this.emitLine('// the hidden C$fields descriptor export.');
+      }
       for (let i = 0; i < exported.length; i++) {
         const classIdText = exported[i];
         const name = classIdText.substring(classIdText.lastIndexOf('/') + 1);
@@ -2049,9 +2053,12 @@ export class JsEmitterSession {
       this.emitLine('const ' + loaded + ' = $require('
         + JsEmitterSession.jsString(this.importSpecifier(payload.rawSpecifier)) + ');');
       const declaredMap = this.declaredHostMap(payload.resolvedModule.path);
+      const isV16 = module !== undefined
+        && this.units.get(module)?.semanticProfile === SemanticProfile.DEAL_V1_6_BINARY64;
+      const declarationModule = isV16 ? ', ' + JsEmitterSession.jsString(payload.resolvedModule.path) : '';
       const call = '$rt.loadHost(' + loaded + ', ' + declaredMap + ', '
         + JsEmitterSession.jsString(payload.rawSpecifier) + ', '
-        + JsEmitterSession.spanArgs(op) + ')';
+        + JsEmitterSession.spanArgs(op) + declarationModule + ')';
       for (let i = 0; i < payload.aliasCells.length; i++) {
         this.emitLine(JsEmitterSession.cell(payload.aliasCells[i], 0) + ' = ' + call + ';');
       }
