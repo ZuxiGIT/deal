@@ -19,7 +19,8 @@ export class DiagnosticTransportV3 {
     const list: CompilerDiagnostic[] = diagnostics === null ? [] : diagnostics;
     const attached: CompilerDiagnostic[] = sources === null
       ? list : DiagnosticTransportV3.attach(list, sources);
-    const prepared: CompilerDiagnostic[] = DiagnosticOrder.canonical(attached);
+    const prepared: CompilerDiagnostic[] = sources === null
+      ? attached : DiagnosticOrder.canonical(attached);
     const batch: DiagnosticSourceBatch | null = sources === null
       ? null : DiagnosticSourceBatch.observed(sources);
     return DiagnosticJson.encode(

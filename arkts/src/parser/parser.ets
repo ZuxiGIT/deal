@@ -1578,7 +1578,7 @@ export class Parser {
                                templateTokenStartScalarOffset: number,
                                templatePrecedingCount: number): ExpressionNode[] {
     const parts: ExpressionNode[] = [];
-    const scan = TemplateScanner.scan(raw, 0 as number);
+    const scan = TemplateScanner.scan(raw, 0 as number, this.v16Syntax);
 
     let textStart: number = 0;
     for (let i = 0; i < scan.segments.length; i++) {
@@ -2067,11 +2067,7 @@ export class Parser {
     if (Parser.isPropertyName(this.peek())) {
       return this.advance();
     }
-    if (this.v16Syntax) {
-      this.expectedToken(code, message, type);
-    } else {
-      this.error(code, message, this.peek());
-    }
+    this.error(code, message, this.peek());
     return null;
   }
 
@@ -2090,7 +2086,7 @@ export class Parser {
       name = Parser.unescapeString(nameToken.lexeme);
     }
     if (!this.match(TokenType.COLON)) {
-      if (Parser.isPropertyName(nameToken.type)
+      if (Parser.isIdentifier(nameToken.type)
           && (this.peek().type === TokenType.COMMA || this.peek().type === TokenType.RBRACE)) {
         return new Property(this.spanOf(nameToken), name, null,
           new IdentifierExpr(this.spanOf(nameToken), name as string));

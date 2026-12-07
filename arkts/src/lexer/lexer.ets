@@ -386,8 +386,10 @@ export class Lexer {
     const startLine: number = this.cursor.line();
     const startCol: number = this.cursor.column();
     const startOffset: number = this.cursor.scalarOffset();
+    const openerStart = this.cursor.mark();
     this.bump(); // first /
     this.bump(); // *
+    const opener = this.rangeBetween(openerStart, this.cursor.mark());
 
     // D3: an ordinary (block) comment clears the run without anchoring.
     this.pendingDeclarationRun.length = 0;
@@ -418,8 +420,9 @@ export class Lexer {
     }
 
     // Unterminated block comment: comment start through EOF (D5).
-    this.error(DiagnosticCode.E1004, 'Unterminated multi-line comment',
-      this.rangeFromStart(startLine, startCol, startOffset));
+    this.literalError(DiagnosticCode.E1004, 'Unterminated multi-line comment',
+      this.rangeFromStart(startLine, startCol, startOffset), 'syntax.unterminated-comment',
+      '*/', 'end of input', opener);
   }
 
   // =========================================================================
@@ -428,6 +431,7 @@ export class Lexer {
 
   private readNumber(): Token {
     const startPos: number = this.pos;
+    const firstDigit = this.currentComponentRange();
     let hasDot = false;
     let hasExponent = false;
 
@@ -437,9 +441,15 @@ export class Lexer {
     }
 
     if (this.pos - startPos > 1 && this.source.charCodeAt(startPos) === 0x30) {
-      this.error(DiagnosticCode.E1002,
-        'Leading-zero decimal literals are not supported',
-        this.tokenStartRange());
+      if (this.v16Syntax) {
+        this.numberError('Leading-zero decimal literals are not supported', firstDigit,
+          'syntax.number.leading-zero', 'lex.number.integer',
+          'decimal integer without a leading zero');
+      } else {
+        this.error(DiagnosticCode.E1002,
+          'Leading-zero decimal literals are not supported',
+          this.tokenStartRange());
+      }
     }
 
     // Fractional part: '.' followed by digits or a malformed separator.
@@ -536,15 +546,17 @@ export class Lexer {
       const c = this.source.charCodeAt(this.pos);
 
       if (c === 0x0A) {
-        this.error(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
-          this.tokenStartRange());
+        this.literalError(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
+          this.tokenStartRange(), 'syntax.unterminated-string', String.fromCharCode(quote),
+          'line break', opener);
         const lexeme = this.source.substring(startPos, this.pos);
         this.newline();
         return this.makeToken(TokenType.STRING_LITERAL, lexeme);
       }
       if (c === 0x0D) {
-        this.error(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
-          this.tokenStartRange());
+        this.literalError(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
+          this.tokenStartRange(), 'syntax.unterminated-string', String.fromCharCode(quote),
+          'line break', opener);
         const lexeme = this.source.substring(startPos, this.pos);
         this.newline();
         if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x0A) {
@@ -556,8 +568,9 @@ export class Lexer {
       if (c === 0x5C) {
         this.bump(); // backslash
         if (this.pos >= this.source.length) {
-          this.error(DiagnosticCode.E1003, 'Unterminated string literal: escape at end of file',
-            this.tokenStartRange());
+          this.literalError(DiagnosticCode.E1003, 'Unterminated string literal: escape at end of file',
+            this.tokenStartRange(), 'syntax.unterminated-string-escape', 'escape component',
+            'end of input', opener);
           const lexeme = this.source.substring(startPos, this.pos);
           return this.makeToken(TokenType.STRING_LITERAL, lexeme);
         }
@@ -597,8 +610,9 @@ export class Lexer {
     }
 
     // Reached EOF without closing quote
-    this.error(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
-      this.tokenStartRange());
+    this.literalError(DiagnosticCode.E1003, 'Unterminated string literal: missing closing ' + String.fromCharCode(quote),
+      this.tokenStartRange(), 'syntax.unterminated-string', String.fromCharCode(quote),
+      'end of input', opener);
     const lexeme = this.source.substring(startPos, this.pos);
     return this.makeToken(TokenType.STRING_LITERAL, lexeme);
   }
@@ -613,7 +627,7 @@ export class Lexer {
     const opener = this.rangeBetween(openerStart, this.cursor.mark());
     const contentStart: number = this.pos;
 
-    const scan = TemplateScanner.scan(this.source, contentStart);
+    const scan = TemplateScanner.scan(this.source, contentStart, this.v16Syntax);
     this.reportTemplateTrailingBackslashes(scan, opener);
 
     if (scan.status === ScanStatus.TERMINATED) {
@@ -637,9 +651,27 @@ export class Lexer {
       return this.makeToken(TokenType.TEMPLATE_LITERAL, lexeme);
     } else if (scan.status === ScanStatus.EOF || scan.status === ScanStatus.UNTERMINATED_INTERPOLATION) {
       const stop = scan.endIndex;
-      this.error(DiagnosticCode.E1003,
-        'Unterminated template literal: missing closing backtick',
-        this.tokenStartRange());
+      const interpolation = scan.status === ScanStatus.UNTERMINATED_INTERPOLATION;
+      this.literalError(DiagnosticCode.E1003,
+        'Unterminated template literal: missing closing backtick', this.tokenStartRange(),
+        interpolation ? 'syntax.unterminated-interpolation' : 'syntax.unterminated-template',
+        interpolation ? '}' : '`', 'end of input', opener);
+      if (this.v16Syntax && interpolation) {
+        for (let i: number = 0; i < scan.segments.length; i++) {
+          const segment = scan.segments[i];
+          if (!segment.interpolation || !segment.unterminated) {
+            continue;
+          }
+          const entry = this.cursor.mark();
+          const start = this.markAt(segment.start);
+          const end = this.markAt(segment.start + 2);
+          const interpolationOpener = this.rangeBetween(start, end);
+          this.resetCursor(entry);
+          const last = this.diagnostics.length - 1;
+          this.diagnostics[last] = this.diagnostics[last]
+            .withNote('Interpolation opened here', interpolationOpener);
+        }
+      }
       const lexeme = this.source.substring(contentStart, stop);
       this.advanceTo(stop);
       return this.makeToken(TokenType.TEMPLATE_LITERAL, lexeme);
@@ -922,14 +954,12 @@ export class Lexer {
     return kind + hex;
   }
 
-  private numberError(message: string, rejected: DiagnosticRange): void {
-    const componentCode: number = this.source.charCodeAt(rejected.startScalarOffset);
-    let hex: string = componentCode.toString(16).toUpperCase();
-    while (hex.length < 4) { hex = '0' + hex; }
+  private numberError(message: string, rejected: DiagnosticRange,
+                      reason: string = 'syntax.number.component', operation: string = 'lex.number',
+                      expected: string = 'decimal digits; separators only between digits; no identifier suffix'): void {
     this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1002, message,
       this.tokenStartRange()).withFacts(new DiagnosticFacts(
-      'syntax.number.component', 'lex.number',
-      'decimal digits; separators only between digits; no identifier suffix', 'U+' + hex,
+      reason, operation, expected, this.componentText(rejected),
       ['Choose the intended numeric spelling; no value, radix conversion or separator repair is inferred.']))
       .withNote('Rejected numeric component starts here', rejected));
   }
@@ -983,6 +1013,18 @@ export class Lexer {
   // =========================================================================
   // Error reporting
   // =========================================================================
+
+  private literalError(code: DiagnosticCode, message: string, range: DiagnosticRange,
+                       reason: string, expected: string, actual: string, opener: DiagnosticRange): void {
+    if (!this.v16Syntax) {
+      this.error(code, message, range);
+      return;
+    }
+    this.diagnostics.push(CompilerDiagnostic.error(code, message, range)
+      .withFacts(new DiagnosticFacts(reason, 'lex.literal', expected, actual,
+        ['Complete the intended literal or comment without changing its data; no content repair is inferred.']))
+      .withNote('Literal or comment opened here', opener));
+  }
 
   private error(code: DiagnosticCode, message: string, range: DiagnosticRange): void {
     this.diagnostics.push(CompilerDiagnostic.error(code, message, range));

@@ -83,8 +83,8 @@ class InterpolationScan {
 }
 
 export class TemplateScanner {
-  static scan(source: string, start: number): TemplateScan {
-    return TemplateScanner.scanContent(source, start);
+  static scan(source: string, start: number, v16Syntax: boolean = false): TemplateScan {
+    return TemplateScanner.scanContent(source, start, v16Syntax);
   }
 
   static validStringEscape(source: string, pos: number): boolean {
@@ -166,7 +166,7 @@ export class TemplateScanner {
     return out;
   }
 
-  private static scanContent(source: string, start: number): TemplateScan {
+  private static scanContent(source: string, start: number, v16Syntax: boolean): TemplateScan {
     const segments: TemplateSegment[] = [];
     const violations: TemplateViolation[] = [];
     let pos: number = start < 0 ? 0 as number : start;
@@ -175,23 +175,27 @@ export class TemplateScanner {
     while (pos < source.length) {
       const c = source.charCodeAt(pos);
 
-      if (c === 0x0A || c === 0x0D) {
+      if (!v16Syntax && (c === 0x0A || c === 0x0D)) {
         TemplateScanner.addText(segments, textStart, pos);
         return new TemplateScan(ScanStatus.TEXT_LINE_TERMINATOR, pos, segments.slice(), violations.slice());
       }
       if (c === 0x60) {
         TemplateScanner.addText(segments, textStart, pos);
-        TemplateScanner.recordTrailingBackslashes(source, textStart, pos, pos + 1,
-          TemplateDelimiter.CLOSING_BACKTICK, violations);
+        if (!v16Syntax) {
+          TemplateScanner.recordTrailingBackslashes(source, textStart, pos, pos + 1,
+            TemplateDelimiter.CLOSING_BACKTICK, violations);
+        }
         return new TemplateScan(ScanStatus.TERMINATED, pos + 1, segments.slice(), violations.slice());
       }
       if (c === 0x24 && pos + 1 < source.length && source.charCodeAt(pos + 1) === 0x7B) {
         TemplateScanner.addText(segments, textStart, pos);
-        TemplateScanner.recordTrailingBackslashes(source, textStart, pos, pos + 2,
-          TemplateDelimiter.INTERPOLATION_OPENER, violations);
+        if (!v16Syntax) {
+          TemplateScanner.recordTrailingBackslashes(source, textStart, pos, pos + 2,
+            TemplateDelimiter.INTERPOLATION_OPENER, violations);
+        }
         const opener = pos;
         const exprStart = pos + 2;
-        const interp = TemplateScanner.scanInterpolation(source, exprStart);
+        const interp = TemplateScanner.scanInterpolation(source, exprStart, v16Syntax);
         if (interp.terminated) {
           segments.push(new TemplateSegment(opener, interp.index, true, false));
           pos = interp.index + 1;
@@ -208,6 +212,20 @@ export class TemplateScanner {
       }
 
       if (c === 0x5C) {
+        if (v16Syntax) {
+          const next = pos + 1;
+          if (next < source.length
+              && TemplateScanner.invalidEscape(source, next, source.charCodeAt(next))) {
+            violations.push(new TemplateViolation(pos, next + 1, TemplateDelimiter.ESCAPE_PREFIX));
+          }
+          if (next < source.length && source.charCodeAt(next) === 0x0D
+              && next + 1 < source.length && source.charCodeAt(next + 1) === 0x0A) {
+            pos = next + 2;
+          } else {
+            pos = Math.min(next + 1, source.length);
+          }
+          continue;
+        }
         let end = pos + 1;
         while (end < source.length && source.charCodeAt(end) === 0x5C) {
           end++;
@@ -294,7 +312,7 @@ export class TemplateScanner {
     }
   }
 
-  private static scanInterpolation(source: string, start: number): InterpolationScan {
+  private static scanInterpolation(source: string, start: number, v16Syntax: boolean): InterpolationScan {
     let pos = start;
     let depth = 0;
 
@@ -316,7 +334,7 @@ export class TemplateScanner {
       }
       if (c === 0x60) {
         const nestedBacktick = pos;
-        const nested = TemplateScanner.scanContent(source, pos + 1);
+        const nested = TemplateScanner.scanContent(source, pos + 1, v16Syntax);
         if (nested.status === ScanStatus.TERMINATED) {
           pos = nested.endIndex;
           continue;

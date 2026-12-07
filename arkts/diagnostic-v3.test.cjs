@@ -88,6 +88,17 @@ test('canonical report ordering matches the JVM key and keeps exact repeats once
   assert.deepEqual(report.diagnostics.map(value => value.message), ['early', 'late']);
 });
 
+test('standalone v3 serialization preserves supplied phase order and repeated diagnostics', () => {
+  const late = new CompilerDiagnostic('E3001', 'error', 'late',
+    new DiagnosticRange(file, 1, 43, 1, 44, 42, 43, 1, RangeOrigin.SOURCE), null);
+  const early = new CompilerDiagnostic('E1001', 'error', 'early',
+    new DiagnosticRange(file, 1, 1, 1, 2, 0, 1, 1, RangeOrigin.SOURCE), null);
+  const report = JSON.parse(DiagnosticStructuredOutput.toV3Json([late, early, early],
+    null, null, null));
+  assert.deepEqual(report.files, []);
+  assert.deepEqual(report.diagnostics.map(value => value.message), ['late', 'early', 'early']);
+});
+
 test('multi-file references retain the snapshot selected by canonical reindexing', () => {
   const a = root + '/a.deal', b = root + '/b.deal';
   const diagnostics = [

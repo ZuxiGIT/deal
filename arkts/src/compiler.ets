@@ -23,7 +23,9 @@ import { LexResult } from './lexer/lex-result';
 import { Lexer } from './lexer/lexer';
 import { Token } from './lexer/token';
 import { ParseResult, Parser } from './parser/parser';
-import { checkSource, checkSourceWithHostDecls } from './checker/checker-driver';
+import { checkSource, checkSourceWithHostDecls, StdlibStubResolver } from './checker/checker-driver';
+import { NameResolver } from './checker/name-resolver';
+import { TypeChecker } from './checker/type-checker';
 import { CheckResult } from './checker/check-result';
 // Lowering surface — imported so the whole semantic layer participates in the
 // compile graph (the walker is the next milestone phase).
@@ -105,7 +107,7 @@ function dumpDirective(e: CompilerDirective): string {
 // Deterministic lexer dump: one record per line; the JVM-side dump tool
 // (tools/LexerDumpMain.java) emits the identical shape for byte-parity checks.
 export function lexDump(source: string, file: string): string {
-  const lexer = new Lexer(source, file);
+  const lexer = new Lexer(source, file, false, true);
   const result: LexResult = lexer.tokenize();
   const lines: string[] = [];
   for (let i = 0; i < result.tokens.length; i++) {
@@ -171,14 +173,14 @@ function dumpType(type: TypeNode | null): string {
     return '(NamedType' + spanText(type.span) + ' ' + type.name + ')';
   }
   if (type instanceof ArrayTypeNode) {
-    return '(ArrayTypeNode' + spanText(type.span) + ' ' + dumpType(type.elementType) + ')';
+    return '(ArrayType' + spanText(type.span) + ' ' + dumpType(type.elementType) + ')';
   }
   if (type instanceof NullableType) {
     return '(NullableType' + spanText(type.span) + ' ' + dumpType(type.innerType)
       + ' undef=' + (type.undefinedMember ? 'true' : 'false') + ')';
   }
   if (type instanceof FunctionTypeNode) {
-    let out = '(FunctionTypeNode' + spanText(type.span);
+    let out = '(FunctionType' + spanText(type.span);
     for (let i = 0; i < type.params.length; i++) {
       const p = type.params[i];
       out += ' (Param' + spanText(p.span) + ' ' + p.name + ' ' + dumpType(p.type) + ')';
@@ -372,9 +374,9 @@ function dumpStmt(stmt: StatementNode): string {
 // Deterministic parser dump: the program AST as one s-expression line plus
 // the diagnostics records. The JVM ParserDumpMain emits the identical shape.
 export function parseDump(source: string, file: string): string {
-  const lexer = new Lexer(source, file);
+  const lexer = new Lexer(source, file, false, true);
   const lexResult: LexResult = lexer.tokenize();
-  const parser = new Parser(lexResult.tokens, file, lexResult.directiveEvents);
+  const parser = new Parser(lexResult.tokens, file, lexResult.directiveEvents, true);
   const result: ParseResult = parser.parse();
   const lines: string[] = [];
   lines.push(dumpStmt(new Block(result.program.span, result.program.statements)));
@@ -391,10 +393,20 @@ export function parseDump(source: string, file: string): string {
 // pipeline (lex → parse → resolve → check). The JVM CheckDumpMain emits the
 // identical shape.
 export function checkDump(source: string, file: string): string {
-  const result = checkSource(source, file);
+  const lexed = new Lexer(source, file, false, true).tokenize();
+  const diagnostics = lexed.diagnostics.slice();
+  if (!TypeChecker.hasErrors(diagnostics)) {
+    const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
+    diagnostics.push(...parsed.diagnostics);
+    if (!TypeChecker.hasErrors(diagnostics)) {
+      const resolver = new NameResolver(file, new StdlibStubResolver(), null, null);
+      const symbols = resolver.resolve(parsed.program);
+      diagnostics.push(...TypeChecker.check(file, symbols, resolver, parsed.program).diagnostics);
+    }
+  }
   const lines: string[] = [];
-  for (let i = 0; i < result.diagnostics.length; i++) {
-    const d = dumpDiagnostic(result.diagnostics[i]);
+  for (let i = 0; i < diagnostics.length; i++) {
+    const d = dumpDiagnostic(diagnostics[i]);
     for (let j = 0; j < d.length; j++) {
       lines.push(d[j]);
     }

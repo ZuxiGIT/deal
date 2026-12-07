@@ -3,6 +3,8 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
 const test = require('node:test');
 const root = path.resolve(__dirname, '..');
+const { frozenJvmClasses } = require('./test-tools/frozen-jvm.cjs');
+const jvmClasses = frozenJvmClasses();
 const read = file => fs.readFileSync(file, 'utf8');
 const metadata = /^\/\/ @(?:spec|description|expected|features):[^\n]*\n?/gm;
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-object-key-'));
@@ -20,7 +22,7 @@ function compile(side, entry, output, diagnostics) {
   const args = ['compile', entry, '--backend', 'js', '--output', output,
     '--diagnostics-json', diagnostics];
   return side === 'jvm'
-    ? spawnSync('java', ['-cp', 'build', 'deal.Main', ...args],
+    ? spawnSync('java', ['-cp', jvmClasses, 'deal.Main', ...args],
       { cwd: root, encoding: 'utf8', timeout: 120000 })
     : spawnSync('node', ['arkts/host-run.cjs', ...args],
       { cwd: root, encoding: 'utf8', timeout: 120000 });
@@ -73,6 +75,33 @@ for (const fixture of ['object-literal-computed-key.deal', 'object-literal-strin
       Object.keys(result.jvm.files).sort());
     for (const file of Object.keys(result.jvm.files)) {
       assert.deepEqual(result.arkts.files[file], result.jvm.files[file], file);
+    }
+  });
+}
+
+for (const name of ['value', 'async', 'as', 'from', 'of', 'return', 'true', 'class']) {
+  const accepted = ['value', 'async', 'as', 'from', 'of'].includes(name);
+  test(`${name} shorthand admission matches the frozen JVM`, () => {
+    const binding = accepted ? `const ${name}: number = 1;` : '';
+    const directory = project('shorthand-' + name,
+      `export function main(): void { ${binding} const record: Record<string, unknown> = { ${name} }; }`);
+    const output = path.join(directory, 'out');
+    const diagnostics = path.join(directory, 'diagnostics.json');
+    const results = {};
+    for (const side of ['jvm', 'arkts']) {
+      fs.rmSync(output, { recursive: true, force: true });
+      fs.rmSync(diagnostics, { force: true });
+      const result = compile(side, path.join(directory, 'src/main.deal'), output, diagnostics);
+      results[side] = {
+        status: result.status,
+        diagnostics: fs.existsSync(diagnostics) ? fs.readFileSync(diagnostics) : null,
+        files: snapshot(output),
+      };
+    }
+    assert.equal(results.jvm.status, accepted ? 0 : 1);
+    assert.deepEqual(results.arkts, results.jvm);
+    if (!accepted) {
+      assert.ok(JSON.parse(results.arkts.diagnostics).diagnostics.some(item => item.code === 'E1008'));
     }
   });
 }

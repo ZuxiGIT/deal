@@ -287,9 +287,7 @@ export class NameResolver {
   private hoistFunction(fd: FunctionDeclaration): void {
     const name = fd.name;
 
-    if (!(this.isDeclarationFile() && NameResolver.isJsonHelperFunctionName(name))) {
-      this.checkNoDollar(name, fd.span);
-    }
+    this.checkNoDollar(name, fd.span);
 
     if (this.root.containsLocally(name)) {
       if (this.shadowsImport(name, fd.span)) {
