@@ -4452,7 +4452,8 @@ export class ModuleLowerer {
   private static parameterTypeSpans(params: Parameter[]): (Span | null)[] {
     const spans: (Span | null)[] = [];
     for (let i = 0; i < params.length; i++) {
-      spans.push(params[i].type === null ? params[i].span : params[i].type.span);
+      const parameterType = params[i].type;
+      spans.push(parameterType === null ? params[i].span : parameterType.span);
     }
     return spans;
   }

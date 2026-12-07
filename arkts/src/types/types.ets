@@ -136,7 +136,7 @@ export class Types {
     return type;
   }
 
-  static equals(a: DealType, b: DealType): boolean {
+  static equals(a: DealType | null, b: DealType | null): boolean {
     if (a === b) {
       return true;
     }

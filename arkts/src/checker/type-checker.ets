@@ -3471,7 +3471,9 @@ export class TypeChecker {
     let matchingCount = 0;
     for (let scope: SymbolTable | null = this.currentScope; scope !== null; scope = scope.parent()) {
       const entries = scope.symbols();
-      for (const [name, original] of entries) {
+      const names = Array.from(entries.keys());
+      for (let nameIndex = 0; nameIndex < names.length; nameIndex++) {
+        const name = names[nameIndex];
         if (seenNames.has(name)) {
           continue;
         }

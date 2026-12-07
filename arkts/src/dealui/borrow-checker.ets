@@ -219,7 +219,7 @@ export class UiBorrowedValueChecker {
     return new Summary(analyzer.violations, analyzer.returned);
   }
 
-  shape(type: TypeNode): Shape {
+  shape(type: TypeNode | null): Shape {
     if (type instanceof NullableType) {
       return this.shape((type as NullableType).innerType);
     }

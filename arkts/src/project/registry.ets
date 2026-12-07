@@ -525,7 +525,8 @@ export class ModuleRegistry implements ModuleResolver {
         const fn = statement as FunctionDeclaration;
         const spans: (Span | null)[] = [];
         for (let j = 0; j < fn.params.length; j++) {
-          spans.push(fn.params[j].type === null ? null : fn.params[j].type.span);
+          const parameterType = fn.params[j].type;
+          spans.push(parameterType === null ? null : parameterType.span);
         }
         byName.set(fn.name, spans);
       } else if (statement instanceof ClassDeclaration

@@ -318,7 +318,7 @@ export class UiChecker {
       const fn = functions[i];
       const parameters: TypeRef[] = [];
       for (let j = 0; j < fn.params.length; j++) {
-        parameters.push(this.type(fn.params[j].type, false));
+        parameters.push(this.type(fn.params[j].type!, false));
       }
       functionInfos.set(fn.name, new DealFunction(fn.name, parameters,
         this.type(fn.returnType, false), exported.has(fn.name), fn.isAsync,
@@ -347,10 +347,10 @@ export class UiChecker {
           : 'Update and effect policy must be synchronous', file, fn.span.startLine,
           fn.span.startColumn);
       }
-      const state = UiChecker.typeName(fn.params[0].type);
-      const action = UiChecker.typeName(fn.params[1].type);
+      const state = UiChecker.typeName(fn.params[0].type!);
+      const action = UiChecker.typeName(fn.params[1].type!);
       const returned = UiChecker.typeName(fn.returnType);
-      if (failure && UiChecker.typeName(fn.params[2].type) !== 'string') {
+      if (failure && UiChecker.typeName(fn.params[2].type!) !== 'string') {
         throw new UiDiagnostic('UI2044',
           'Effect failure mapper message parameter must be string', file,
           fn.span.startLine, fn.span.startColumn);

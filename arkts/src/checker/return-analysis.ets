@@ -8,7 +8,12 @@ import {
 } from '../ast/nodes';
 
 export class ReturnObligation {
-  constructor(readonly span: Span, readonly explanation: string) {
+  readonly span: Span;
+  readonly explanation: string;
+
+  constructor(span: Span, explanation: string) {
+    this.span = span;
+    this.explanation = explanation;
   }
 }
 

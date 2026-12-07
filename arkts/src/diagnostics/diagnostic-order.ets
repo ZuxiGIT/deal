@@ -45,7 +45,7 @@ export class DiagnosticOrder {
       excerpt.omittedBefore, excerpt.omittedAfter, excerpt.primaryTruncated
     ];
     const occurrence = diagnostic.occurrence;
-    let occurrenceKey: Object[] | null = null;
+    let occurrenceKey: (Object | null)[] | null = null;
     if (occurrence !== null) {
       const files: string[] = [];
       occurrence.sourceRevisions.forEach((revision: string, file: string) => {

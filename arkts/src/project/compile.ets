@@ -375,6 +375,11 @@ export function inspectProjectJson(descriptorJson: string): string {
   }
 }
 
+interface ModuleIdentityRoot {
+  configuredText: string;
+  normalizedPath: string;
+}
+
 class ProjectDescriptor {
   readonly languageVersion?: string;
   readonly projectRoot?: string;
@@ -386,7 +391,7 @@ class ProjectDescriptor {
   readonly externals: Record<string, string>;
   readonly externalSourceFiles?: Record<string, string>;
   readonly resolvedImportTargets?: Record<string, Record<string, string>>;
-  readonly moduleIdentityRoots?: Record<string, { configuredText: string; normalizedPath: string }>;
+  readonly moduleIdentityRoots?: Record<string, ModuleIdentityRoot>;
   readonly moduleCheckOrder?: string[];
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
@@ -508,22 +513,31 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     }
   }
   const externalsMap = new Map<string, string>(Object.entries(descriptor.externals));
+  const externalSources = isV16 && descriptor.externalSourceFiles !== undefined
+    ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null;
+  let resolvedTargets: Map<string, Map<string, string>> | null = null;
+  if (isV16 && descriptor.resolvedImportTargets !== undefined) {
+    resolvedTargets = new Map<string, Map<string, string>>();
+    const importerEntries = Object.entries(descriptor.resolvedImportTargets);
+    for (let i = 0; i < importerEntries.length; i++) {
+      const importer = importerEntries[i][0];
+      const edges = importerEntries[i][1];
+      resolvedTargets.set(importer, new Map<string, string>(Object.entries(edges)));
+    }
+  }
   let registry: ModuleRegistry;
   try {
     registry = new ModuleRegistry(inputs, descriptor.moduleRootText,
-      new StdlibStubResolver(), externalsMap,
-      isV16 && descriptor.externalSourceFiles !== undefined
-        ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null, !isV16,
-      isV16 && descriptor.resolvedImportTargets !== undefined
-        ? new Map<string, Map<string, string>>(Object.entries(descriptor.resolvedImportTargets)
-          .map(([importer, edges]: [string, Record<string, string>]) =>
-            [importer, new Map<string, string>(Object.entries(edges))])) : null);
+      new StdlibStubResolver(), externalsMap, externalSources, !isV16, resolvedTargets);
   } catch (error) {
     if (isV16 && error instanceof CheckFailed) {
       return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, error.diagnostics)
         + ',"modules":null,"internalError":null}';
     }
-    throw error;
+    if (error instanceof Error) {
+      throw error;
+    }
+    throw new Error(String(error));
   }
   try {
     const checkOrder = isV16 && descriptor.moduleCheckOrder !== undefined

@@ -92,7 +92,7 @@ export class DiagnosticJson {
     return result;
   }
 
-  private static put(map: Map<string, Object>, key: string, value: Object): void {
+  private static put(map: Map<string, Object>, key: string, value: Object | null): void {
     if (value === null || value === undefined) {
       return;
     }
