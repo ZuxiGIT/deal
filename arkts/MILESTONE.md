@@ -17,27 +17,38 @@ unavailable.
 From the DEAL repository root:
 
 ```sh
-javac --release 25 -proc:none -cp build -d build/test-classes tools/LexerDumpMain.java tools/ParserDumpMain.java tools/CheckDumpMain.java arkts/test-tools/FrontendOracle.java
+export ARKTS_JVM_CLASSES=/path/to/frozen/classes
 ARKTS_COMPILER=arkts/host-run.cjs tools/parity-js.sh compare
-node --test arkts/parity.test.cjs
+NODE_OPTIONS=--max-old-space-size=512 node --test arkts/parity.test.cjs arkts/object-key-parity.test.cjs arkts/native-parity-suite.test.cjs
 ```
 
-The dump helpers and compiler classes must be built from the frozen reference.
-Deal UI comparisons also require the unchanged `UiDumpMain` test class and UI
-compiler classes used by `tools/ui-dump-jvm.sh`.
+The tests require explicit frozen compiler classes (`DEAL_PARITY_JVM_CLASSES` is
+an alias; conflicting selections fail). ArkTS-owned dump adapters compile into a
+fresh temporary directory with an empty source path. Deal UI comparisons also
+require the unchanged `UiDumpMain` test class and UI compiler classes used by
+`tools/ui-dump-jvm.sh`.
 
 The frontend-only oracle collects the frozen lexer, parser, resolver and checker
-phase results, as production orchestration does. It uses an isolated module
-resolver with the six standard modules; filesystem project imports are exercised
-separately by live project comparisons. CLI dump transport removes exactly the
+phase results, including late resolver diagnostics and error stops. Its isolated
+resolver rejects imports; filesystem project imports are exercised separately by
+live project comparisons. The separate checker-dump adapter parses legacy stdlib
+fixture declarations from `6cec38eac1e79984fc3205cd6d3b6c0d5ad87ad4:std/`, with
+`std/json.d.deal` from `7525125883f9c2c71c282970f820d305fb4288f1`. These fixed resolver
+inputs do not restore production stdlib supply. CLI dump transport removes exactly the
 JVM printer's final newline; artifact and structured-diagnostic comparisons do
 not normalize compiler output. Deal UI comparisons use the existing canonicalizer
 for the reference's process-dependent action identities.
 
+Host artifact publication requires Python 3 with POSIX `fcntl` for JVM-compatible
+interprocess locking. An unavailable coordinator reports an operational
+`publication.stage` failure (exit 1).
+
 ## Native builds and runtime checks
 
-Build the messenger project through `arkui-hvigor` after synchronizing its compiler
-with `tools/sync-compiler.py`. `--check` detects drift without writing files.
+Run `OHOS_SDK=/path/to/sdk node arkts/test-tools/lint-sdk.cjs` for SDK ArkTS 1.1
+lint with its constructor-property positive control. Build the messenger project
+through `arkui-hvigor` after synchronizing its compiler with
+`tools/sync-compiler.py`. `--check` detects drift without writing files.
 `arkts/run.sh` remains the existing device-backed parity transport; device runtime
 checks require a connected compatible device. Host comparisons and successful HAP
 builds do not establish device execution or UI behavior.
