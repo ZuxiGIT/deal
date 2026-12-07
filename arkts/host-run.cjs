@@ -22,7 +22,15 @@ const { Parser } = require('./src/parser/parser.ets');
 const { ModuleShapeValidator } = require('./src/project/module-shape.ets');
 const { ExportDeclaration, ClassDeclaration, ImportDeclaration } = require('./src/ast/nodes.ets');
 const read = file => fs.readFileSync(file, 'utf8');
-const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+const { publishArtifacts, reason: ioReason } = require('./host-publication.cjs');
+const { OperationalDiagnostic } = require('./src/diagnostics/operational-diagnostic.ets');
+function writeDiagnostics(file, text) {
+  try { fs.writeFileSync(file, text); }
+  catch (error) {
+    console.error("deal: cannot write diagnostics JSON to '" + file + "': " + ioReason(error));
+    process.exitCode = 1;
+  }
+}
 function strictUtf8Decode(bytes) {
   let text = '';
   let i = 0;
@@ -652,6 +660,21 @@ function diagnosticBytes(raw) {
   }
   throw Error('Missing diagnostics document');
 }
+function resolvedOutput(file) {
+  const absolute = path.resolve(file);
+  let prefix = path.parse(absolute).root;
+  const components = absolute.slice(prefix.length).split(path.sep).filter(Boolean);
+  let index = 0;
+  for (; index < components.length; index++) {
+    const candidate = path.join(prefix, components[index]);
+    try {
+      if (!fs.statSync(candidate).isDirectory()) break;
+    } catch { break; }
+    prefix = fs.realpathSync(candidate);
+  }
+  return path.join(prefix, ...components.slice(index));
+}
+
 function main(argv) {
   const [command, ...args] = argv;
   if (['lex', 'parse', 'check'].includes(command)) { process.stdout.write(runCommand([command, ...args])); return; }
@@ -664,22 +687,39 @@ function main(argv) {
   if (command !== 'compile') throw Error('Expected compile, lex, parse, check or generate-ui');
   const option = name => { const i = args.indexOf(name); if (i < 0 || i + 1 >= args.length) throw Error('Missing ' + name); return args[i + 1]; };
   if (option('--backend') !== 'js') throw Error('Only the JS backend is supported');
-  const output = path.resolve(option('--output')), diagnostics = path.resolve(option('--diagnostics-json'));
+  const output = resolvedOutput(option('--output')), diagnostics = path.resolve(option('--diagnostics-json'));
   const descriptor = projectInput(args[0], output);
   if (descriptor.diagnosticsJson) {
-    write(diagnostics, descriptor.diagnosticsJson); process.exitCode = 1; return;
+    writeDiagnostics(diagnostics, descriptor.diagnosticsJson); process.exitCode = 1; return;
   }
   const raw = compileProjectJson(JSON.stringify(descriptor));
   const result = JSON.parse(raw);
   if (result.internalError) throw Error(result.internalError);
-  const document = diagnosticBytes(raw), modules = result.modules;
-  if (!modules) { write(diagnostics, document); process.exitCode = 1; return; }
+  let document = diagnosticBytes(raw);
+  const modules = result.modules;
+  if (!modules) { writeDiagnostics(diagnostics, document); process.exitCode = 1; return; }
+  const artifacts = [];
   for (const module of modules) {
-    const target = path.join(output, module.sourcePath);
-    write(target, module.js); write(target.slice(0, -3) + '.deal.map.json', module.mapJson);
+    artifacts.push([module.sourcePath, module.js],
+      [module.sourcePath.slice(0, -3) + '.deal.map.json', module.mapJson]);
   }
-  write(path.join(output, 'deal/runtime.js'), read(path.join(root, 'deal/runtime.js')));
-  write(diagnostics, document);
+  artifacts.push(['deal/runtime.js', read(path.join(root, 'deal/runtime.js'))]);
+  const failure = publishArtifacts(output, artifacts);
+  if (failure) {
+    const message = "deal: cannot publish artifacts to '" + output + "': " + failure.reason;
+    console.error(message);
+    const facts = new DiagnosticFacts(failure.operation + '-failed', failure.operation,
+      'atomic whole-project artifact publication', '', [
+        'No artifact set from this failed compilation was published. '
+        + 'Inspect the output directory and filesystem condition before recompiling.'
+      ]);
+    const diagnostic = new OperationalDiagnostic(failure.operation + '-failed', 'publication',
+      'filesystem', 'CONFIGURATION_CONTRACT', message, facts);
+    document = DiagnosticTransportV3.toCompilerJson([], null, [diagnostic], false,
+      descriptor.projectRoot);
+    process.exitCode = 1;
+  }
+  writeDiagnostics(diagnostics, document);
 }
 module.exports = { main, projectInput, diagnosticBytes };
 if (require.main === module) {

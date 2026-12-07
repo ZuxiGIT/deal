@@ -244,26 +244,27 @@ test('manifest-free projects use the frozen v1.6 defaults', () => {
   });
 });
 
-test('accepted diagnostics wait for artifact publication', () => {
+test('failed publication never produces accepted diagnostics', () => {
   const directory = makeDirectory();
   writeProject(directory,
     '{"languageVersion":"1.6","backend":"js","moduleRoots":["src"]}\n');
   const entry = path.join(directory, 'src/main.deal');
   const output = path.join(directory, 'out');
   const diagnostics = path.join(directory, 'diagnostics.json');
-  const originalWrite = fs.writeFileSync;
-  fs.writeFileSync = (file, ...rest) => {
-    if (String(file).endsWith('/main.js')) {
-      throw new Error('publication failure');
-    }
-    return originalWrite(file, ...rest);
-  };
+  fs.writeFileSync(output, 'prior output');
   try {
-    assert.throws(() => host.main(['compile', entry, '--backend', 'js',
-      '--output', output, '--diagnostics-json', diagnostics]), /publication failure/);
-    assert.equal(fs.existsSync(diagnostics), false);
+    for (const command of [jvmCommand, hostCommand]) {
+      const result = spawnSync(command[0], [...command.slice(1), 'compile', entry,
+        '--backend', 'js', '--output', output, '--diagnostics-json', diagnostics],
+      { cwd: repo, encoding: 'utf8' });
+      assert.equal(result.status, 1, result.stderr);
+      const document = JSON.parse(fs.readFileSync(diagnostics, 'utf8'));
+      assert.equal(document.status, 'failed');
+      assert.equal(document.failures[0].reason, 'publication.replace-failed');
+      assert.equal(fs.readFileSync(output, 'utf8'), 'prior output');
+    }
   } finally {
-    fs.writeFileSync = originalWrite;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
