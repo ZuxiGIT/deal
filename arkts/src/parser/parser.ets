@@ -1623,7 +1623,10 @@ export class Parser {
   private textPart(raw: string, baseLine: number, baseCol: number,
                    templateTokenStartScalarOffset: number,
                    utf16Start: number, utf16End: number): LiteralExpr {
-    const value = raw.substring(utf16Start, utf16End);
+    // V1.6 TemplateText decodes escapes and normalizes CR/CRLF; the legacy
+    // parser keeps the raw slice. Spans always stay on raw source offsets.
+    const text = raw.substring(utf16Start, utf16End);
+    const value = this.v16Syntax ? TemplateScanner.decodeText(text) : text;
     const startRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16Start);
     const endRaw = ScalarSourceCursor.scalarCountRange(raw, 0 as number, utf16End);
     const startPosition = TemplateScalarMap.positionAt(raw, baseLine, baseCol, startRaw);
