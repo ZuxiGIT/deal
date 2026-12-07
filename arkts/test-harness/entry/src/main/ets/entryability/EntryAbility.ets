@@ -1,19 +1,10 @@
-// On-device DEAL compiler parity harness. Runs one compiler dump command and
-// streams the result to hilog (one `DEAL|`-prefixed line per output line) so
-// the host can capture it, since the app's el2 sandbox is not reachable from
-// hdc. The result is also written to filesDir/output.txt for debugging.
-//
-// Intent parameters (passed via `aa start --ps key value`):
-//   cmd    lex | parse | check      (default: check)
-//   code   inline .deal source text (preferred; fallback below)
-//   source source file name under filesDir (used only when code is absent)
-
 import UIAbility from '@ohos.app.ability.UIAbility';
 import Want from '@ohos.app.ability.Want';
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 
 import { runCommand } from '../compiler/main';
+import { createNativeParityToken, runNativeParitySuite } from '../parity/native-parity';
 
 const OUTPUT_NAME: string = 'output.txt';
 
@@ -39,13 +30,20 @@ function writeText(path: string, text: string): void {
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want): void {
-    const cmd = paramString(want.parameters, 'cmd', 'check');
+    const cmd = paramString(want.parameters, 'cmd', '');
     const code64 = paramString(want.parameters, 'code64', '');
     const code = paramString(want.parameters, 'code', '');
     const sourceName = paramString(want.parameters, 'source', 'input.deal');
     const rootDir = paramString(want.parameters, 'root', '');
     const host64 = paramString(want.parameters, 'host64', '');
 
+    if (cmd.length === 0 && code64.length === 0 && code.length === 0) {
+      this.executeNativeParitySuite();
+      this.context.terminateSelf();
+      return;
+    }
+
+    const command = cmd.length > 0 ? cmd : 'check';
     let output: string;
     try {
       let source: string;
@@ -57,7 +55,7 @@ export default class EntryAbility extends UIAbility {
         source = fs.readTextSync(this.context.filesDir + '/' + sourceName);
       }
       const hostDecls = host64.length > 0 ? decodeBase64(host64) : '';
-      output = runCommand([cmd, sourceName, source, rootDir, hostDecls]);
+      output = runCommand([command, sourceName, source, rootDir, hostDecls]);
     } catch (error) {
       output = 'ERROR: ' + (error instanceof Error ? error.message : String(error));
     }
@@ -87,5 +85,26 @@ export default class EntryAbility extends UIAbility {
     }
 
     this.context.terminateSelf();
+  }
+
+  private executeNativeParitySuite(): void {
+    let lines: string[] = [];
+    try {
+      lines = runNativeParitySuite(createNativeParityToken());
+    } catch (error) {
+      const message = 'ERROR: ' + (error instanceof Error ? error.message : String(error));
+      lines.push(message);
+      console.log('DEAL-SUITE-ERROR|' + message);
+    }
+
+    try {
+      writeText(this.context.filesDir + '/' + OUTPUT_NAME, lines.join('\n'));
+      for (let i = 0; i < lines.length; i++) {
+        writeText(this.context.filesDir + '/native-parity-' + i.toString() + '.json', lines[i]);
+      }
+    } catch (error) {
+      console.error('deal-harness: failed to write parity output: '
+        + (error instanceof Error ? error.message : String(error)));
+    }
   }
 }
