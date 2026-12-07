@@ -415,6 +415,10 @@ export class JsEmitterSession {
     }
     this.emitLine('$rt.initModule(' + JsEmitterSession.jsString(module.path) + ', () => {');
     this.indent++;
+    this.input.hostClassLayouts.forEach((layout: ClassLayout, classId: string) => {
+      this.emitLine('$rt.registerClassPlan(' + JsEmitterSession.jsString(classId) + ', '
+        + this.boundaryPlanText(layout) + ');');
+    });
     this.emitModuleInitBody(unit, unit.moduleInit.initBlock);
     this.indent--;
     this.emitLine('});');
@@ -2055,7 +2059,8 @@ export class JsEmitterSession {
       const declaredMap = this.declaredHostMap(payload.resolvedModule.path);
       const isV16 = module !== undefined
         && this.units.get(module)?.semanticProfile === SemanticProfile.DEAL_V1_6_BINARY64;
-      const declarationModule = isV16 ? ', ' + JsEmitterSession.jsString(payload.resolvedModule.path) : '';
+      const declarationModule = isV16
+        ? ', ' + JsEmitterSession.jsString(payload.resolvedModule.path.replace(/\//g, '.')) : '';
       const call = '$rt.loadHost(' + loaded + ', ' + declaredMap + ', '
         + JsEmitterSession.jsString(payload.rawSpecifier) + ', '
         + JsEmitterSession.spanArgs(op) + declarationModule + ')';

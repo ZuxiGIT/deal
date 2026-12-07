@@ -66,14 +66,16 @@ export class ClassSymbol extends Symbol {
   readonly fields: ClassField[];
   readonly modulePath: string;
   readonly identity: CanonicalClassIdentity;
+  readonly declarationRange: DiagnosticRange | null;
 
   constructor(symbolName: string, fields: ClassField[], modulePath: string,
-              identity: CanonicalClassIdentity) {
+              identity: CanonicalClassIdentity, declarationRange: DiagnosticRange | null = null) {
     super();
     this.symbolName = symbolName;
     this.fields = fields;
     this.modulePath = modulePath;
     this.identity = identity;
+    this.declarationRange = declarationRange;
   }
 
   name(): string {

@@ -213,7 +213,7 @@ export class HostDeclModuleResolver implements ModuleResolver {
             cd.fields[j].optional, cd.fields[j].nullable, cd.fields[j].type));
         }
         const symbol = new ClassSymbol(cd.name, fields, modulePath,
-          HostDeclModuleResolver.externalIdentity(modulePath, cd.name));
+          HostDeclModuleResolver.externalIdentity(modulePath, cd.name), cd.span.range());
         classes.set(cd.name, symbol);
         types.set(cd.name, Types.classType(cd.name, symbol.identity, modulePath));
       }

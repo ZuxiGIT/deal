@@ -255,7 +255,7 @@ export class NameResolver {
       }
     }
     const classSymbol = new ClassSymbol(name, cd.fields, this.modulePath,
-      this.classIdentityFor(this.modulePath, name));
+      this.classIdentityFor(this.modulePath, name), cd.span.range());
     this.classDeclarationNodes.set(classSymbol, cd);
     this.define(this.root, name, classSymbol, cd.span);
 
@@ -508,7 +508,7 @@ export class NameResolver {
 
     if (!this.currentScope.containsLocally(name)) {
       const classSymbol = new ClassSymbol(name, cd.fields, this.modulePath,
-        this.classIdentityFor(this.modulePath, name));
+        this.classIdentityFor(this.modulePath, name), cd.span.range());
       this.classDeclarationNodes.set(classSymbol, cd);
       this.define(this.currentScope, name, classSymbol, cd.span);
     }

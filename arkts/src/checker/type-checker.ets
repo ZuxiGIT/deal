@@ -3192,9 +3192,10 @@ export class TypeChecker {
     }
     const expectedClass = TypeChecker.nonNullClassType(expected);
     const name = expectedClass instanceof TypeClass ? expectedClass.name : TypeChecker.typeName(expected);
-    this.error(DiagnosticCode.E3019,
-      "Cannot assign class '" + name + "' across its distinct declarations of the same-named class",
-      span);
+    const actualClass = TypeChecker.nonNullClassType(actual);
+    this.reportClassCrossing(name, expected, actual,
+      expectedClass instanceof TypeClass ? this.resolveClassSymbol(expectedClass) : null,
+      actualClass instanceof TypeClass ? this.resolveClassSymbol(actualClass) : null, span);
     return true;
   }
 
@@ -3207,10 +3208,27 @@ export class TypeChecker {
       return;
     }
     if (targetDecl !== null && valueDecl !== null && targetDecl !== valueDecl) {
-      this.error(DiagnosticCode.E3019,
-        "Cannot assign class '" + targetClass.name
-          + "' across its distinct declarations of the same-named class", span);
+      this.reportClassCrossing(targetClass.name, targetType, valueType, targetDecl, valueDecl, span);
     }
+  }
+
+  private reportClassCrossing(name: string, expected: DealType, actual: DealType,
+                              expectedDeclaration: ClassSymbol | null,
+                              actualDeclaration: ClassSymbol | null, span: Span): void {
+    let diagnostic = CompilerDiagnostic.error(DiagnosticCode.E3019,
+      "Cannot assign class '" + name + "' across its distinct declarations of the same-named class", span.range())
+      .withFacts(new DiagnosticFacts('type.class-provider', 'assignment.nominal',
+        TypeChecker.typeName(expected), TypeChecker.typeName(actual),
+        ['Use a value from the intended class declaration; equal names or fields do not retag nominal values.']));
+    const expectedRange = expectedDeclaration === null ? null : expectedDeclaration.declarationRange;
+    const actualRange = actualDeclaration === null ? null : actualDeclaration.declarationRange;
+    if (expectedRange !== null) {
+      diagnostic = diagnostic.withNote('Expected class declaration', expectedRange);
+    }
+    if (actualRange !== null) {
+      diagnostic = diagnostic.withNote('Actual class declaration', actualRange);
+    }
+    this.diagnostics.push(diagnostic);
   }
 
   private static nonNullClassType(type: DealType): DealType {

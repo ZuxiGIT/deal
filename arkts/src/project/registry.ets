@@ -186,7 +186,7 @@ export class ModuleRegistry implements ModuleResolver {
             cd.fields[j].optional, cd.fields[j].nullable, cd.fields[j].type));
         }
         const symbol = new ClassSymbol(cd.name, fields, specifier,
-          new CanonicalClassIdentity(externalIdentity, cd.name));
+          new CanonicalClassIdentity(externalIdentity, cd.name), cd.span.range());
         classNames.set(cd.name, symbol);
       }
     }

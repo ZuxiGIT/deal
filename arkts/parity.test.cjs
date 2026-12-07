@@ -113,6 +113,21 @@ test('slash host imports and declaration classes preserve JVM ABI', () => compar
   'host/types.d.deal': 'export class Input { id: string; }',
   'host/api.d.deal': 'import * as types from "./types"; export class Output { input: types.Input; } export function read(input: types.Input): Promise<Output>;',
 }, { 'host/api': { declaration: 'host/api.d.deal' }, 'host/types': { declaration: 'host/types.d.deal' } }));
+test('slash host declaration plans seed every implementation artifact', () => compareProject('host-plans', {
+  'src/main.deal': 'import * as child from "./child"; export function main(): void { child.run(); }',
+  'src/child.deal': 'import * as host from "platform/api"; export function run(): void { let input: host.Input = {id:"x"}; let result: number = host.read(input); }',
+  'host/api.d.deal': 'export class Input { id: string; } export class Output { input: Input; } export function read(input: Input): number;',
+}, { 'platform/api': { declaration: 'host/api.d.deal' } }));
+test('cross-module class crossing retains both declaration locations and exact reports', () => compareProject('class-crossing', {
+  'src/main.deal': 'import * as a from "./a"; import * as b from "./b"; export function main(): void { let input: a.Row = a.make(); let result: b.Row = input; }',
+  'src/a.deal': 'export class Row { value: number; } export function make(): Row { return {value:1}; }',
+  'src/b.deal': 'export class Row { value: number; }',
+}, {}, 1));
+test('host class crossing retains declaration locations across external resolvers', () => compareProject('host-class-crossing', {
+  'src/main.deal': 'import * as a from "host/a"; import * as b from "host/b"; export function main(): void { let input: a.Row = {value:1}; let result: b.Row = input; }',
+  'host/a.d.deal': 'export class Row { value: number; }',
+  'host/b.d.deal': 'export class Row { value: number; }',
+}, { 'host/a': { declaration: 'host/a.d.deal' }, 'host/b': { declaration: 'host/b.d.deal' } }, 1));
 test('Deal UI generation matches frozen JVM', () => {
   const framework = Object.fromEntries(['core', 'store', 'actions', 'effects', 'interaction', 'reconcile', 'session'].map(name => [name, read(path.join(root, '../ui/ui', name + '.deal'))]));
   const normalize = text => run('python3', ['tools/ui-parity-canon.py'], text);
