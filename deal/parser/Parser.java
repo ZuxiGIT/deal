@@ -1394,9 +1394,15 @@ public final class Parser {
                 continue;
             }
             if (op.type() == TokenType.AS || op.type() == TokenType.INSTANCEOF) {
+                int diagnosticCount = diagnostics.size();
                 TypeNode target = op.type() == TokenType.AS ? parseType() : parsePrimaryType();
                 if (target == null) return left;
-                Span sp = spanBetween(expressionSpan(left), target.span());
+                // A grouped type returns its inner node. Its final consumed ')' belongs
+                // to the expression, not to that type node's diagnostic span.
+                Token end = previous();
+                Span targetEnd = diagnostics.size() == diagnosticCount && end.type() == TokenType.RPAREN
+                        ? spanOf(end) : target.span();
+                Span sp = spanBetween(expressionSpan(left), targetEnd);
                 left = op.type() == TokenType.AS ? new AssertionExpr(sp, left, target)
                     : new InstanceofExpr(sp, left, target);
                 if (getBinaryPrecedence(peek().type()) == prec) {

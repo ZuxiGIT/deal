@@ -1459,11 +1459,17 @@ export class Parser {
 
       this.advance();
       if (op.type === TokenType.AS || op.type === TokenType.INSTANCEOF) {
+        const diagnosticCount: number = this.diagnostics.length;
         const target = op.type === TokenType.AS ? this.parseType() : this.parsePrimaryType();
         if (target === null) {
           return left;
         }
-        const sp = this.spanBetweenSpans(this.expressionSpan(left), target.span);
+        // A grouped type returns its inner node. Its final consumed ')' belongs
+        // to the expression, not to that type node's diagnostic span.
+        const end: Token = this.previous();
+        const targetEnd: Span = this.diagnostics.length === diagnosticCount && end.type === TokenType.RPAREN
+          ? this.spanOf(end) : target.span;
+        const sp = this.spanBetweenSpans(this.expressionSpan(left), targetEnd);
         left = op.type === TokenType.AS ? new AssertionExpr(sp, left, target)
           : new InstanceofExpr(sp, left, target);
         if (this.getBinaryPrecedence(this.peek().type) === prec) {

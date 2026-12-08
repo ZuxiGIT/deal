@@ -157,14 +157,143 @@ for (const [name, source, expected, failures] of [
   assert.throws(() => parsed.initializerSource(parsed.parsed.program.statements[0]?.initializer), /successful syntax parse/);
 });
 
-test('BLOCKED inherited geometry: grouped assertion target loses closing delimiter in JVM and ArkTS', () => {
-  const source = 'let field = missing as (Row | null);';
+// Expected ranges are computed from authored fixture segments, not either parser.
+function authoredGeometry(source, text, diagnostic = false) {
+  const start = source.indexOf(text);
+  assert.ok(start >= 0, text);
+  const end = start + text.length;
+  const at = offset => {
+    const lines = source.slice(0, offset).split(/\r\n|\r|\n/);
+    return [lines.length, lines.at(-1).length + 1];
+  };
+  // AST span end columns are inclusive; diagnostic end columns are exclusive.
+  return [file, ...at(start), ...at(diagnostic ? end : end - 1), start, end];
+}
+
+function observedTargets(node) {
+  if (node instanceof ast.AssertionExpr || node instanceof ast.InstanceofExpr) {
+    const op = node instanceof ast.AssertionExpr ? 'as' : 'instanceof';
+    return [[op, geometry(node.span), geometry(node.target.span), spellType(node.target)], ...observedTargets(node.value)];
+  }
+  if (node instanceof ast.BinaryExpr) return [...observedTargets(node.left), ...observedTargets(node.right)];
+  if (node instanceof ast.CallExpr) return observedTargets(node.callee);
+  if (node instanceof ast.MemberAccessExpr) return observedTargets(node.obj);
+  if (node instanceof ast.IndexExpr) return observedTargets(node.array);
+  if (node instanceof ast.TemplateLiteralExpr) return node.parts.flatMap(observedTargets);
+  return [];
+}
+
+const templateAssertion = 'missing as (Row /* 🛰️ */\r\n| null)';
+const templateInstanceof = 'missing instanceof ((pkg . Row))';
+const grouped = [
+  ['assertion', 'missing as (Row | null)', [
+    ['as', 'missing as (Row | null)', 'Row | null', '(Row) | null'],
+  ]],
+  ['instanceof', 'missing instanceof (Row)', [
+    ['instanceof', 'missing instanceof (Row)', 'Row', 'Row'],
+  ]],
+  ['nested assertion', '(missing) as ((Row /* inner ) */) /* outer */)', [
+    ['as', '(missing) as ((Row /* inner ) */) /* outer */)', 'Row', 'Row'],
+  ]],
+  ['nested instanceof', 'missing instanceof ((pkg . Row /* ) */))', [
+    ['instanceof', 'missing instanceof ((pkg . Row /* ) */))', 'pkg . Row', 'pkg.Row'],
+  ]],
+  ['grouped type with suffix', 'missing as (Row | null) /* gap */ [] | undefined', [
+    ['as', 'missing as (Row | null) /* gap */ [] | undefined', 'Row | null) /* gap */ [] | undefined', '(((Row) | null)[]) | undefined'],
+  ]],
+  ['ungrouped type with suffix', 'missing as Row /* gap */ [] | undefined', [
+    ['as', 'missing as Row /* gap */ [] | undefined', 'Row /* gap */ [] | undefined', '((Row)[]) | undefined'],
+  ]],
+  ['ungrouped instanceof control', 'missing instanceof pkg . Row', [
+    ['instanceof', 'missing instanceof pkg . Row', 'pkg . Row', 'pkg.Row'],
+  ]],
+  ['group before array suffix', 'missing as (Row /* ) */)[]', [
+    ['as', 'missing as (Row /* ) */)[]', 'Row /* ) */)[]', '(Row)[]'],
+  ]],
+  ['grouped assertion before postfix chain', '(missing as (Row)).field[(index)](argument)', [
+    ['as', 'missing as (Row)', 'Row', 'Row', '(missing as (Row))'],
+  ]],
+  ['grouped instanceof before equality', '(missing instanceof (Row)) === false', [
+    ['instanceof', 'missing instanceof (Row)', 'Row', 'Row', '(missing instanceof (Row))'],
+  ]],
+  ['grouped instanceof ends equality', 'left === missing instanceof (Row)', [
+    ['instanceof', 'missing instanceof (Row)', 'Row', 'Row'],
+  ]],
+  ['both operators in nested templates, CRLF and UTF-16', '`🛰️ head\r\n${' + templateAssertion + '} ${`nested ${' + templateInstanceof + '}`} tail`', [
+    ['as', templateAssertion, 'Row /* 🛰️ */\r\n| null', '(Row) | null'],
+    ['instanceof', templateInstanceof, 'pkg . Row', 'pkg.Row'],
+  ]],
+];
+
+// Optional byte-for-byte evidence retention; no effect on assertions or class selection.
+function retainGrouped(label, source, jvm, arkts, parsed) {
+  const directory = process.env.DEAL_GROUPED_SYNTAX_EVIDENCE;
+  if (!directory) return;
+  const output = path.join(directory, label.replaceAll(/[^a-z0-9]+/g, '-'));
+  fs.writeFileSync(output + '.deal', source);
+  fs.writeFileSync(output + '.jvm.json', jvm);
+  fs.writeFileSync(output + '.arkts.json', JSON.stringify(arkts));
+  fs.writeFileSync(output + '.jvm-diagnostics.json', oracle(source, 'diagnostics'));
+  fs.writeFileSync(output + '.arkts-diagnostics.json', DiagnosticStructuredOutput.toV3Json(parsed.diagnostics(), null, null, null));
+}
+
+function observeGrouped(source) {
   const parsed = SyntaxSource.parse(source, file);
-  assert.deepEqual(parsed.diagnostics(), []);
-  const initializer = parsed.parsed.program.statements[0].initializer;
-  const incomplete = source.slice(initializer.span.startScalarOffset, initializer.span.endScalarOffset);
-  assert.equal(incomplete, 'missing as (Row | null');
-  assert.deepEqual(JSON.parse(oracle(source))[1], [incomplete]);
-  // Neither extending the canonical span nor returning a broken expression is allowed.
-  assert.throws(() => parsed.initializerSource(initializer), /exact source geometry/);
+  const diagnostics = parsed.diagnostics();
+  const bindings = parsed.parsed.program.statements.map(node => {
+    assert.ok(node instanceof ast.VariableDeclaration && node.initializer);
+    let projection = '';
+    if (!diagnostics.length) {
+      try {
+        projection = parsed.initializerSource(node.initializer);
+      } catch (error) {
+        projection = { rejected: error.message };
+      }
+    }
+    return [node.name, projection, geometry(node.initializer.span), observedTargets(node.initializer)];
+  });
+  return { parsed, observed: [bindings, diagnostics.map(d => [d.code, d.message, d.range])] };
+}
+
+for (const [label, expression, targets] of grouped) test(`grouped target: ${label}`, () => {
+  const source = `// 🛰️ before\r\nlet field = /* outside */ ${expression} /* after ) */;`;
+  const { parsed, observed } = observeGrouped(source);
+  const jvm = oracle(source, 'grouped');
+  retainGrouped(label, source, jvm, observed, parsed);
+  const astRows = targets.map(([op, expr, type, spelling]) =>
+    [op, authoredGeometry(source, expr), authoredGeometry(source, type), spelling]);
+  assert.deepEqual(observed, [[['field', expression, authoredGeometry(source, expression), astRows]], []]);
+  assert.deepEqual(JSON.parse(jvm), [[['field', expression, authoredGeometry(source, expression),
+    astRows.map((row, i) => [...row, targets[i][4] ?? targets[i][1]])]], []]);
+  compare(source); // Full expression-envelope table agrees; no change to projection checks.
+});
+
+for (const [label, operator, rhs, priorSpan] of [
+  ['missing closing as', 'as', '(Row', '(Row'],
+  ['missing outer closing as', 'as', '((Row)', '((Row'],
+  ['missing closing instanceof', 'instanceof', '(Row', '(Row'],
+  ['missing outer closing instanceof', 'instanceof', '((Row)', '((Row'],
+]) test(`malformed grouped target: ${label}`, () => {
+  const source = `// 🛰️ before\r\nlet field = missing ${operator} ${rhs} /* ) */;\r\nlet recovered = (later);`;
+  const { parsed, observed } = observeGrouped(source);
+  const jvm = oracle(source, 'grouped');
+  retainGrouped(label, source, jvm, observed, parsed);
+  const targetGeometry = authoredGeometry(source, 'Row');
+  const expressionGeometry = authoredGeometry(source, `missing ${operator} ${priorSpan}`);
+  const [rangeFile, startLine, startColumn, endLine, endColumn, startScalarOffset, endScalarOffset] = authoredGeometry(source, ';', true);
+  const jvmRange = { file: rangeFile, startLine, startColumn, endLine, endColumn, startScalarOffset, endScalarOffset,
+    scalarLength: 1, origin: 'SOURCE' };
+  const diagnostic = ['E1015', "Expected ')' after type"];
+  const recovered = ['recovered', '', authoredGeometry(source, 'later'), []];
+  assert.deepEqual(JSON.parse(jvm), [[['field', '', expressionGeometry,
+    [[operator, expressionGeometry, targetGeometry, 'Row', '']]], recovered], [[...diagnostic, jvmRange]]]);
+  assert.deepEqual(observed[0], [['field', '', expressionGeometry,
+    [[operator, expressionGeometry, targetGeometry, 'Row']]], recovered]);
+  const [actual] = parsed.diagnostics();
+  assert.equal(parsed.diagnostics().length, 1);
+  assert.deepEqual([actual.code, actual.message, geometry(actual.range)],
+    [...diagnostic, [rangeFile, startLine, startColumn, endLine, endColumn, startScalarOffset, endScalarOffset]]);
+  for (const binding of parsed.parsed.program.statements) {
+    assert.throws(() => parsed.initializerSource(binding.initializer), /successful syntax parse/);
+  }
 });
