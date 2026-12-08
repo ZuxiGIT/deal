@@ -31,8 +31,12 @@ import { ScalarSourceCursor } from '../source/scalar-cursor';
 export class ParseResult {
   readonly program: ProgramNode;
   readonly diagnostics: CompilerDiagnostic[];
+  private readonly envelopes: Map<ExpressionNode, Span>;
+  private readonly initializers: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>();
 
-  constructor(program: ProgramNode, diagnostics: CompilerDiagnostic[]) {
+  constructor(program: ProgramNode, diagnostics: CompilerDiagnostic[],
+              expressionEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>(),
+              initializerEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>()) {
     if (program === null) {
       throw new Error('program must not be null');
     }
@@ -41,6 +45,41 @@ export class ParseResult {
     }
     this.program = program;
     this.diagnostics = diagnostics;
+    this.envelopes = ParseResult.copyEnvelopes(expressionEnvelopes);
+    for (const statement of program.statements) {
+      const declaration = statement instanceof ExportDeclaration ? statement.declaration : statement;
+      if (declaration instanceof VariableDeclaration) {
+        const initializer = declaration.initializer;
+        if (initializer !== null) {
+          const span = initializerEnvelopes.get(initializer);
+          if (span !== undefined) this.initializers.set(initializer, ParseResult.copySpan(span));
+        }
+      }
+    }
+  }
+
+  private static copySpan(span: Span): Span {
+    return new Span(span.file, span.startLine, span.startColumn, span.endLine, span.endColumn,
+      span.startScalarOffset, span.endScalarOffset);
+  }
+
+  private static copyEnvelopes(source: Map<ExpressionNode, Span>): Map<ExpressionNode, Span> {
+    const result = new Map<ExpressionNode, Span>();
+    source.forEach((span: Span, node: ExpressionNode): void => {
+      result.set(node, ParseResult.copySpan(span));
+    });
+    return result;
+  }
+
+  // Parentheses widen the authored envelope, not the binding occurrence span.
+  expressionEnvelopes(): Map<ExpressionNode, Span> {
+    return ParseResult.copyEnvelopes(this.envelopes);
+  }
+
+  // Only exact, complete top-level initializer envelopes are projectable.
+  initializerEnvelope(initializer: ExpressionNode): Span | undefined {
+    const span = this.initializers.get(initializer);
+    return span === undefined ? undefined : ParseResult.copySpan(span);
   }
 
   hasErrors(): boolean {
@@ -136,6 +175,7 @@ export class Parser {
   private claimedEvents: CompilerDirective[] = [];
   private readonly v16Syntax: boolean;
   private readonly expressionEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>();
+  private readonly initializerEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>();
 
   constructor(tokens: Token[], file: string, directiveEvents: CompilerDirective[],
               v16Syntax: boolean = false) {
@@ -192,7 +232,8 @@ export class Parser {
     }
 
     const program = new ProgramNode(progSpan, statements.slice(), this.evaluator.build());
-    return new ParseResult(program, this.diagnostics.slice());
+    return new ParseResult(program, this.diagnostics.slice(), this.expressionEnvelopes,
+      this.initializerEnvelopes);
   }
 
   // =======================================================================
@@ -589,10 +630,19 @@ export class Parser {
 
     let init: ExpressionNode | null = null;
     if (this.match(TokenType.EQ_SIGN)) {
+      const start = this.peek();
       init = this.parseExpression();
       if (init === null) {
         this.synchronize();
         return null;
+      }
+      // The expression's own envelope must cover the entire consumed initializer.
+      // For example, existing grouped assertion type spans can omit a final
+      // parenthesis; do not silently print a partial expression or guess a fix.
+      const span = this.expressionSpan(init);
+      if (span.startScalarOffset === start.startScalarOffset
+          && span.endScalarOffset === this.previous().endScalarOffset()) {
+        this.initializerEnvelopes.set(init, span);
       }
     } else if (letToken.type === TokenType.CONST || typeAnnotation === null) {
       this.subsetError(DiagnosticCode.E1013,
@@ -1905,10 +1955,13 @@ export class Parser {
     const subParser = new Parser(adjusted, this.file, [], this.v16Syntax);
     let expr = subParser.parseExpression();
 
-    // 6. Merge sub-parser diagnostics.
+    // 6. Merge diagnostics and envelopes, both already in outer source coordinates.
     for (let i = 0; i < subParser.diagnostics.length; i++) {
       this.diagnostics.push(subParser.diagnostics[i]);
     }
+    subParser.expressionEnvelopes.forEach((span: Span, node: ExpressionNode): void => {
+      this.expressionEnvelopes.set(node, span);
+    });
 
     // 7. Exactly one complete expression.
     if (expr !== null && subParser.peek().type !== TokenType.EOF) {
