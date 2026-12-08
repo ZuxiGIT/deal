@@ -22,14 +22,16 @@ import {
 } from './selectors';
 import {
   KindPayload, ConstPayload, UnaryPayload, BinaryPayload, StringConcatPayload, ArrayNewPayload,
-  TableNewPayload, ArrayLengthPayload, MemberReadPayload, MemberWritePayload, MemberDeletePayload,
+  TableNewPayload, ArrayLengthPayload, ObjectKeysPayload, ArrayElementGetPayload, ArrayHasPayload, ArrayJoinPayload,
+  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload,
+  MemberReadPayload, MemberWritePayload, MemberDeletePayload,
   IndexNormalizePayload, IndexReadPayload, IndexWritePayload, IndexDeletePayload,
   OptionalReadPayload, HasFieldPayload, BoundaryPayload, BindingAllocPayload, BindingInitPayload,
   BindingLoadPayload, BindingStorePayload, RecursiveGroupInitPayload, ClosureNewPayload,
   FunctionAdaptPayload, AssignPayload, DeletePayload, CallPayload, ExternalEntryPayload,
   CallbackInvokePayload, StdlibCallPayload, AsyncStartPayload, AwaitPayload, BranchPayload,
   LoopPayload, ForEachPayload, TryCatchPayload, ThrowPayload, ReturnPayload, BreakPayload,
-  ContinuePayload, DiscardPayload, ClassNewPayload, ClassFactoryPayload, FieldReadPayload,
+  ContinuePayload, DiscardPayload, UnreachablePayload, ClassNewPayload, ClassFactoryPayload, FieldReadPayload,
   FieldWritePayload, FieldDeletePayload, JsonFromClassPayload, JsonToClassPayload,
   ModuleInitPayload, ModuleImportPayload, ExportReadPayload, ExportPublishPayload,
   EntryInvokePayload, CallCallee, CallCalleeStatic, CallCalleeIndirect, CallCalleeDynamic,
@@ -41,7 +43,7 @@ import {
   ClassFieldLayout, ClassLayout, AdaptSourceRef, AdaptValueRef
 } from './execution-binding';
 import {
-  CanonicalJson, CanonicalValue, CanonicalStr, CanonicalInt
+  CanonicalJson, CanonicalValue, CanonicalStr, CanonicalInt, CanonicalEntry
 } from './canonical-json';
 import { OperationContractSnapshot, InternalResultType } from './semantic-op';
 
@@ -437,6 +439,7 @@ export class ContractSnapshotCanonicalizer {
       CanonicalJson.e('constructionProvider', CanonicalJson.str(field.constructionProvider.name)),
       CanonicalJson.e('descriptor', ContractSnapshotCanonicalizer.descriptorText(field.descriptor)),
       CanonicalJson.e('name', CanonicalJson.str(field.name)),
+      CanonicalJson.e('readonly', CanonicalJson.bool(field.readonly)),
       CanonicalJson.e('required', CanonicalJson.bool(field.required))
     ]);
   }
@@ -543,9 +546,29 @@ export class ContractSnapshotCanonicalizer {
       const p = payload as TableNewPayload;
       return obj([e('entries', arrOf(p.entries, ContractSnapshotCanonicalizer.tableEntryJson))]);
     }
+    if (payload instanceof ObjectKeysPayload) {
+      return obj([e('receiver', idJson(payload.receiver))]);
+    }
     if (payload instanceof ArrayLengthPayload) {
       const p = payload as ArrayLengthPayload;
       return obj([e('arrayValue', idJson(p.arrayValue))]);
+    }
+    if (payload instanceof ArrayElementGetPayload || payload instanceof ArrayHasPayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('index', idJson(payload.index))]);
+    }
+    if (payload instanceof ArrayJoinPayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('separator', idJson(payload.separator))]);
+    }
+    if (payload instanceof ArraySearchPayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('fromIndex', idJson(payload.fromIndex)),
+        e('includes', bool(payload.includes)), e('value', idJson(payload.value))]);
+    }
+    if (payload instanceof ArrayConcatPayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('other', idJson(payload.other))]);
+    }
+    if (payload instanceof ArraySlicePayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('end', idJson(payload.end)),
+        e('start', idJson(payload.start))]);
     }
     if (payload instanceof MemberReadPayload) {
       const p = payload as MemberReadPayload;
@@ -612,13 +635,15 @@ export class ContractSnapshotCanonicalizer {
     }
     if (payload instanceof BindingAllocPayload) {
       const p = payload as BindingAllocPayload;
-      return obj([
+      const entries: CanonicalEntry[] = [
         e('binding', idJson(p.binding)),
         e('cellKind', str(p.cellKind.name)),
         e('generation', idValue(p.generation, 'generation')),
         e('mutable', bool(p.mutable)),
         e('scope', idJson(p.scope))
-      ]);
+      ];
+      if (p.delayed) { entries.splice(2, 0, e('delayed', bool(true))); }
+      return obj(entries);
     }
     if (payload instanceof BindingInitPayload) {
       const p = payload as BindingInitPayload;
@@ -768,13 +793,18 @@ export class ContractSnapshotCanonicalizer {
     }
     if (payload instanceof LoopPayload) {
       const p = payload as LoopPayload;
-      return obj([
+      const entries: CanonicalEntry[] = [
         e('bodyBlock', idJson(p.bodyBlock)),
         e('condition', idJson(p.condition)),
         e('initBlock', p.initBlock === null ? nullv() : idJson(p.initBlock)),
         e('selector', str(p.selector.name)),
         e('updateBlock', p.updateBlock === null ? nullv() : idJson(p.updateBlock))
-      ]);
+      ];
+      if (p.perIteration.length > 0) {
+        entries.splice(3, 0, e('perIteration', CanonicalJson.arr(p.perIteration.map((binding: BindingGeneration): CanonicalValue =>
+          ContractSnapshotCanonicalizer.bindingGenerationJson(binding)))));
+      }
+      return obj(entries);
     }
     if (payload instanceof ForEachPayload) {
       const p = payload as ForEachPayload;
@@ -814,6 +844,9 @@ export class ContractSnapshotCanonicalizer {
     if (payload instanceof ContinuePayload) {
       const p = payload as ContinuePayload;
       return obj([e('loopId', idJson(p.loopId))]);
+    }
+    if (payload instanceof UnreachablePayload) {
+      return obj([e('completion', idJson(payload.completion))]);
     }
     if (payload instanceof DiscardPayload) {
       const p = payload as DiscardPayload;

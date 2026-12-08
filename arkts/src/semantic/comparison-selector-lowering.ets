@@ -66,9 +66,9 @@ export class ComparisonSelectorLowering {
       return ComparisonSelectorLowering.relationalPayload(leftType, rightType,
         BinarySelector.STRING_GE, BinarySelector.NUMBER_GE);
     }
-    if (op === BinaryOp.AND || op === BinaryOp.OR) {
-      throw new ComparisonSelectorDefect("the logical operator " + op
-        + " reached the comparison producer: '&&'/'||' never lower to BINARY");
+    if (op === BinaryOp.AND || op === BinaryOp.OR || op === BinaryOp.COALESCE) {
+      throw new ComparisonSelectorDefect("the short-circuit operator " + op
+        + " reached the comparison producer: '&&'/'||'/'??' never lower to BINARY");
     }
     throw new ComparisonSelectorDefect('the arithmetic operator ' + op
       + ' reached the comparison producer (COMPARISON_SELECTOR)');

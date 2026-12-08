@@ -234,6 +234,108 @@ export class ArrayLengthPayload extends KindPayload {
   }
 }
 
+export class ArrayElementGetPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly index: ValueId;
+
+  constructor(arrayValue: ValueId, index: ValueId) {
+    super();
+    if (arrayValue === null || index === null) {
+      throw new Error('arrayValue and index must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.index = index;
+  }
+}
+
+export class ArrayHasPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly index: ValueId;
+
+  constructor(arrayValue: ValueId, index: ValueId) {
+    super();
+    if (arrayValue === null || index === null) {
+      throw new Error('arrayValue and index must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.index = index;
+  }
+}
+
+export class ArrayJoinPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly separator: ValueId;
+
+  constructor(arrayValue: ValueId, separator: ValueId) {
+    super();
+    if (arrayValue === null || separator === null) {
+      throw new Error('arrayValue and separator must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.separator = separator;
+  }
+}
+
+export class ArraySearchPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly value: ValueId;
+  readonly fromIndex: ValueId;
+  readonly includes: boolean;
+
+  constructor(arrayValue: ValueId, value: ValueId, fromIndex: ValueId, includes: boolean) {
+    super();
+    if (arrayValue === null || value === null || fromIndex === null) {
+      throw new Error('arrayValue, value and fromIndex must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.value = value;
+    this.fromIndex = fromIndex;
+    this.includes = includes;
+  }
+}
+
+export class ArrayConcatPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly other: ValueId;
+
+  constructor(arrayValue: ValueId, other: ValueId) {
+    super();
+    if (arrayValue === null || other === null) {
+      throw new Error('arrayValue and other must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.other = other;
+  }
+}
+
+export class ArraySlicePayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly start: ValueId;
+  readonly end: ValueId;
+
+  constructor(arrayValue: ValueId, start: ValueId, end: ValueId) {
+    super();
+    if (arrayValue === null || start === null || end === null) {
+      throw new Error('arrayValue, start and end must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.start = start;
+    this.end = end;
+  }
+}
+
+export class ObjectKeysPayload extends KindPayload {
+  readonly receiver: ValueId;
+
+  constructor(receiver: ValueId) {
+    super();
+    if (receiver === null) {
+      throw new Error('receiver must not be null');
+    }
+    this.receiver = receiver;
+  }
+}
+
 export class MemberReadPayload extends KindPayload {
   readonly table: ValueId;
   readonly key: string;
@@ -444,9 +546,10 @@ export class BindingAllocPayload extends KindPayload {
   readonly mutable: boolean;
   readonly cellKind: BindingCellKind;
   readonly generation: number;
+  readonly delayed: boolean;
 
   constructor(binding: BindingId, scope: BlockId, mutable: boolean,
-              cellKind: BindingCellKind, generation: number) {
+              cellKind: BindingCellKind, generation: number, delayed: boolean = false) {
     super();
     if (binding === null) {
       throw new Error('binding must not be null');
@@ -465,6 +568,7 @@ export class BindingAllocPayload extends KindPayload {
     this.mutable = mutable;
     this.cellKind = cellKind;
     this.generation = generation;
+    this.delayed = delayed;
   }
 }
 
@@ -863,9 +967,10 @@ export class LoopPayload extends KindPayload {
   readonly condition: ValueId;
   readonly bodyBlock: BlockId;
   readonly updateBlock: BlockId | null;
+  readonly perIteration: BindingGeneration[];
 
   constructor(selector: ControlSelector, initBlock: BlockId | null, condition: ValueId,
-              bodyBlock: BlockId, updateBlock: BlockId | null) {
+              bodyBlock: BlockId, updateBlock: BlockId | null, perIteration: BindingGeneration[] = []) {
     super();
     if (selector === null) {
       throw new Error('selector must not be null');
@@ -881,6 +986,7 @@ export class LoopPayload extends KindPayload {
     this.condition = condition;
     this.bodyBlock = bodyBlock;
     this.updateBlock = updateBlock;
+    this.perIteration = perIteration.slice();
   }
 }
 
@@ -997,6 +1103,18 @@ export class ContinuePayload extends KindPayload {
       throw new Error('loopId must not be null');
     }
     this.loopId = loopId;
+  }
+}
+
+export class UnreachablePayload extends KindPayload {
+  readonly completion: ValueId;
+
+  constructor(completion: ValueId) {
+    super();
+    if (completion === null) {
+      throw new Error('completion must not be null');
+    }
+    this.completion = completion;
   }
 }
 

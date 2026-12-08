@@ -430,6 +430,12 @@ export class Lexer {
   // =========================================================================
 
   private readNumber(): Token {
+    if (this.v16Syntax && this.source.charCodeAt(this.pos) === 0x30
+        && this.pos + 1 < this.source.length
+        && (this.source.charCodeAt(this.pos + 1) === 0x78
+          || this.source.charCodeAt(this.pos + 1) === 0x58)) {
+      return this.readHexNumber();
+    }
     const startPos: number = this.pos;
     const firstDigit = this.currentComponentRange();
     let hasDot = false;
@@ -529,6 +535,54 @@ export class Lexer {
 
     const lexeme = this.source.substring(startPos, this.pos);
     return this.makeToken(TokenType.NUMBER_LITERAL, lexeme);
+  }
+
+  // The canonical radix scanner retains malformed suffixes in the same token
+  // and anchors its note at the first rejected component, including EOF.
+  private readHexNumber(): Token {
+    const startPos: number = this.pos;
+    this.bump(); // '0'
+    this.bump(); // 'x' or 'X'
+    let previousDigit: boolean = false;
+    let rejected: DiagnosticRange | null = null;
+    while (this.pos < this.source.length) {
+      const c: number = this.source.charCodeAt(this.pos);
+      if (Lexer.isHexDigit(c)) {
+        previousDigit = true;
+      } else if (c === 0x5F) {
+        if (rejected === null && !(previousDigit && this.pos + 1 < this.source.length
+            && Lexer.isHexDigit(this.source.charCodeAt(this.pos + 1)))) {
+          rejected = this.currentComponentRange();
+        }
+        previousDigit = false;
+      } else {
+        break;
+      }
+      this.bump();
+    }
+    if (!previousDigit && rejected === null) { rejected = this.currentComponentRange(); }
+    if (rejected === null && this.pos < this.source.length
+        && this.source.charCodeAt(this.pos) === 0x6E
+        && (this.pos + 1 === this.source.length
+          || !Lexer.isIdentifierPart(this.source.charCodeAt(this.pos + 1)))) {
+      this.bump();
+      return this.makeToken(TokenType.REJECTED_BIGINT, this.source.substring(startPos, this.pos));
+    }
+    if (this.pos < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) {
+      if (rejected === null) { rejected = this.currentComponentRange(); }
+      while (this.pos < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) {
+        this.bump();
+      }
+    }
+    if (rejected !== null) {
+      this.numberError('Malformed number literal: invalid radix digits or separators', rejected,
+        'syntax.number.radix', 'lex.number.radix', 'base-16 digits; separators only between digits');
+    }
+    return this.makeToken(TokenType.NUMBER_LITERAL, this.source.substring(startPos, this.pos));
+  }
+
+  private static isHexDigit(c: number): boolean {
+    return Lexer.isDigit(c) || c >= 0x61 && c <= 0x66 || c >= 0x41 && c <= 0x46;
   }
 
   // =========================================================================
@@ -749,6 +803,20 @@ export class Lexer {
   private readOperatorOrPunctuation(): Token | null {
     const c = this.source.charCodeAt(this.pos);
 
+    if (this.v16Syntax && (c === 0x2B || c === 0x2D || c === 0x2A || c === 0x2F || c === 0x25)
+        && this.pos + 1 < this.source.length && this.source.charCodeAt(this.pos + 1) === 0x3D) {
+      const text = this.source.substring(this.pos, this.pos + 2);
+      this.bump();
+      this.bump();
+      const type = c === 0x2B ? TokenType.PLUS_ASSIGN : c === 0x2D ? TokenType.MINUS_ASSIGN
+        : c === 0x2A ? TokenType.STAR_ASSIGN : c === 0x2F ? TokenType.SLASH_ASSIGN : TokenType.PERCENT_ASSIGN;
+      return this.makeToken(type, text);
+    }
+    if (this.v16Syntax && c === 0x25) {
+      this.bump();
+      return this.makeToken(TokenType.PERCENT, '%');
+    }
+
     if (c === 0x3D) {
       if (this.pos + 1 < this.source.length) {
         const n = this.source.charCodeAt(this.pos + 1);
@@ -861,6 +929,10 @@ export class Lexer {
     }
     if (c === 0x3F) {
       this.bump();
+      if (this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x3F) {
+        this.bump();
+        return this.makeToken(TokenType.COALESCE, '??');
+      }
       return this.makeToken(TokenType.QUESTION, '?');
     }
     if (c === 0x3A) {

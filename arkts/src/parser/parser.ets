@@ -8,7 +8,7 @@ import {
   Span, BinaryOp, UnaryOp, DeclarationDirective, LiteralValue, NullLiteral, BooleanLiteral,
   NumberLiteral, StringLiteral, FileDirectives, StatementNode, ExpressionNode, TypeNode,
   Block, ClassField, ClassDeclaration, Parameter, FunctionDeclaration, VariableDeclaration,
-  ReturnStatement, ElseIfBranch, ElseBlockBranch, IfStatement, WhileStatement, ForOfStatement,
+  ReturnStatement, ElseIfBranch, ElseBlockBranch, IfStatement, WhileStatement, ForStatement, ForOfStatement,
   BreakStatement, ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, TryStatement, ThrowStatement, LiteralExpr, IdentifierExpr, BinaryExpr,
   UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr,
@@ -441,6 +441,10 @@ export class Parser {
   }
 
   private parseClassField(): ClassField | null {
+    const start = this.peek();
+    const next = this.tokens[Math.min(this.pos + 1, this.tokens.length - 1)];
+    const readonly = this.peek().lexeme === 'readonly' && Parser.isPropertyName(next);
+    if (readonly) this.advance();
     if (!Parser.isPropertyName(this.peek())) {
       this.error(DiagnosticCode.E1007, 'Expected field name (identifier)', this.peek());
       this.advance();
@@ -484,8 +488,8 @@ export class Parser {
     this.optionalSemicolon();
     this.checkTerminator(diagCountBefore);
 
-    const sp = this.spanBetween(nameToken, this.previousOrCurrent());
-    return new ClassField(sp, nameToken.lexeme, optional, nullable, type);
+    const sp = this.spanBetween(start, this.previousOrCurrent());
+    return new ClassField(sp, nameToken.lexeme, optional, nullable, type, readonly);
   }
 
   private parseFunctionDeclaration(): StatementNode | null {
@@ -583,21 +587,18 @@ export class Parser {
       typeAnnotation = this.parseType();
     }
 
-    if (!this.match(TokenType.EQ_SIGN)) {
-      if (letToken.type === TokenType.CONST || typeAnnotation === null) {
-        this.subsetError(DiagnosticCode.E1013,
-          'A binding without an initializer requires let and an annotation', this.peek(),
-          'binding-initializer', 'annotated let or initialized binding',
-          'Assign the intended value before every read or capturing closure creation; no default is inferred.');
-      } else {
-        this.error(DiagnosticCode.E1013, "Expected '=' initializer in variable declaration", this.peek());
+    let init: ExpressionNode | null = null;
+    if (this.match(TokenType.EQ_SIGN)) {
+      init = this.parseExpression();
+      if (init === null) {
+        this.synchronize();
+        return null;
       }
-      this.synchronize();
-      return null;
-    }
-
-    const init = this.parseExpression();
-    if (init === null) {
+    } else if (letToken.type === TokenType.CONST || typeAnnotation === null) {
+      this.subsetError(DiagnosticCode.E1013,
+        'A binding without an initializer requires let and an annotation', this.peek(),
+        'binding-initializer', 'annotated let or initialized binding',
+        'Assign the intended value before every read or capturing closure creation; no default is inferred.');
       this.synchronize();
       return null;
     }
@@ -615,7 +616,11 @@ export class Parser {
     let expr: ExpressionNode | null = null;
     if (!this.isAtEnd() && Parser.canStartExpression(this.peek().type)) {
       if (this.peek().line !== retToken.line) {
-        this.error(DiagnosticCode.E1007, 'No line terminator between return and its operand', this.peek());
+        if (this.v16Syntax) {
+          this.arrowLineTerminatorError('No line terminator between return and its operand', 'return-operand', retToken);
+        } else {
+          this.error(DiagnosticCode.E1007, 'No line terminator between return and its operand', this.peek());
+        }
       }
       expr = this.parseExpression();
     }
@@ -636,7 +641,7 @@ export class Parser {
     }
     this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after if condition");
 
-    const thenBlock = this.parseBlock();
+    const thenBlock = this.v16Syntax ? this.parseControlBody() : this.parseBlock();
 
     let elseBranch: ElseIfBranch | ElseBlockBranch | null = null;
     if (this.match(TokenType.ELSE)) {
@@ -645,6 +650,8 @@ export class Parser {
         if (elseIfStmt instanceof IfStatement) {
           elseBranch = new ElseIfBranch(elseIfStmt as IfStatement);
         }
+      } else if (this.v16Syntax) {
+        elseBranch = new ElseBlockBranch(this.parseControlBody());
       } else if (this.peek().type === TokenType.LBRACE) {
         const elseBlock = this.parseBlock();
         elseBranch = new ElseBlockBranch(elseBlock);
@@ -674,12 +681,66 @@ export class Parser {
     return new WhileStatement(sp, condition, body);
   }
 
+  private parseControlBody(): Block {
+    if (this.peek().type === TokenType.LBRACE) { return this.parseBlock(); }
+    const before = this.diagnostics.length;
+    const start = this.peek();
+    if (start.type === TokenType.LET || start.type === TokenType.CONST
+        || start.type === TokenType.CLASS || start.type === TokenType.FUNCTION
+        || start.type === TokenType.IMPORT || start.type === TokenType.EXPORT
+        || start.type === TokenType.ASYNC && this.pos + 1 < this.tokens.length
+          && this.tokens[this.pos + 1].type === TokenType.FUNCTION) {
+      this.subsetError(DiagnosticCode.E1042, 'Unbraced control-flow bodies cannot contain declarations', start,
+        'unbraced-declaration', 'statement or explicit block',
+        'Put declarations inside an explicit block; no implicit lexical declaration scope is introduced.');
+    }
+    if (start.type === TokenType.RBRACE || start.type === TokenType.ELSE || this.isAtEnd()) {
+      this.error(DiagnosticCode.E1037, 'Expected control-flow body', start);
+      return this.emptyBlock();
+    }
+    const statement = this.parseStatement();
+    if (statement === null) { return this.emptyBlock(); }
+    this.checkStatementTerminator(statement, before);
+    return new Block(statement.span, [statement]);
+  }
+
+  private parseForHeader(forToken: Token): StatementNode {
+    let initializer: StatementNode | null = null;
+    if (this.peek().type === TokenType.LET || this.peek().type === TokenType.CONST) {
+      initializer = this.parseVariableDeclaration();
+      if (this.previous().type !== TokenType.SEMICOLON) {
+        this.expect(TokenType.SEMICOLON, DiagnosticCode.E1053, "Expected ';' after for initializer");
+      }
+    } else {
+      if (this.peek().type !== TokenType.SEMICOLON) {
+        const expression = this.parseExpression();
+        if (expression !== null) { initializer = new ExpressionStatement(expression.span, expression); }
+      }
+      this.expect(TokenType.SEMICOLON, DiagnosticCode.E1053, "Expected ';' after for initializer");
+    }
+    const condition = this.peek().type === TokenType.SEMICOLON ? null : this.parseExpression();
+    this.expect(TokenType.SEMICOLON, DiagnosticCode.E1053, "Expected ';' after for condition");
+    const update = this.peek().type === TokenType.RPAREN ? null : this.parseExpression();
+    this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after for header");
+    const body = this.parseControlBody();
+    return new ForStatement(this.spanBetween(forToken, this.previousOrCurrent()),
+      initializer, condition, update, body);
+  }
+
   private parseForOfStatement(): StatementNode | null {
     const forToken = this.advance();
     this.expect(TokenType.LPAREN, DiagnosticCode.E1014, "Expected '(' after 'for'");
+    let nesting = 0;
+    for (let i = this.pos; i < this.tokens.length; i++) {
+      const kind = this.tokens[i].type;
+      if (kind === TokenType.RPAREN && nesting === 0) { break; }
+      if (kind === TokenType.SEMICOLON && nesting === 0) { return this.parseForHeader(forToken); }
+      if (kind === TokenType.LPAREN || kind === TokenType.LBRACE || kind === TokenType.LBRACKET) { nesting++; }
+      if (kind === TokenType.RPAREN || kind === TokenType.RBRACE || kind === TokenType.RBRACKET) { nesting--; }
+    }
     const isConst = this.match(TokenType.CONST);
     if (!isConst) {
-      this.expect(TokenType.LET, DiagnosticCode.E1007, "Expected 'let' in for-of loop");
+      this.expect(TokenType.LET, DiagnosticCode.E1007, "Expected 'let' or 'const' in for-of loop");
     }
     const name = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, 'Expected iteration variable name');
     if (name === null) {
@@ -830,6 +891,10 @@ export class Parser {
   private parseTryStatement(): StatementNode | null {
     const tryToken = this.advance();
     const tryBlock = this.parseBlock();
+    if (this.v16Syntax && this.peek().type === TokenType.IDENTIFIER && this.peek().lexeme === 'finally') {
+      this.rejectFinally();
+      return null;
+    }
 
     if (!this.match(TokenType.CATCH)) {
       this.error(DiagnosticCode.E1026, "Expected 'catch' after try block", this.peek());
@@ -846,16 +911,35 @@ export class Parser {
     this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after catch variable");
 
     const catchBlock = this.parseBlock();
+    if (this.v16Syntax && this.peek().type === TokenType.IDENTIFIER && this.peek().lexeme === 'finally') {
+      this.rejectFinally();
+    }
 
     const sp = this.spanBetween(tryToken, this.previousOrCurrent());
     return new TryStatement(sp, tryBlock, catchVarToken.lexeme,
       this.spanOf(catchVarToken), catchBlock);
   }
 
+  private rejectFinally(): void {
+    const keyword = this.advance();
+    this.rejectedSubset(DiagnosticCode.E1042,
+      'Finally blocks are not supported; make cleanup control flow explicit', keyword,
+      'finally', 'supported DEAL syntax',
+      'Handle intended success and failure cleanup explicitly with try/catch; preserve returns and rethrows rather than deleting cleanup.',
+      'finally');
+    if (this.peek().type === TokenType.LBRACE) {
+      this.parseBlock();
+    }
+  }
+
   private parseThrowStatement(): StatementNode | null {
     const throwToken = this.advance();
     if (this.peek().line !== throwToken.line) {
-      this.error(DiagnosticCode.E1007, 'No line terminator between throw and its operand', this.peek());
+      if (this.v16Syntax) {
+        this.arrowLineTerminatorError('No line terminator between throw and its operand', 'throw-operand', throwToken);
+      } else {
+        this.error(DiagnosticCode.E1007, 'No line terminator between throw and its operand', this.peek());
+      }
     }
 
     const expr = this.parseExpression();
@@ -1042,11 +1126,23 @@ export class Parser {
   }
 
   private parseArrayTypeNode(): TypeNode | null {
-    const type = this.parsePrimaryType();
-    if (type === null) {
+    const start = this.peek();
+    const next = this.tokens[Math.min(this.pos + 1, this.tokens.length - 1)];
+    const readonly = start.lexeme === 'readonly' && (Parser.isIdentifier(next.type)
+      || next.type === TokenType.LPAREN || next.type === TokenType.NULL);
+    if (readonly) this.advance();
+    const primary = this.parsePrimaryType();
+    if (primary === null) {
       return null;
     }
-    return this.parseArraySuffixes(type);
+    const type = this.parseArraySuffixes(primary);
+    if (readonly) {
+      if (type instanceof ArrayTypeNode) {
+        return new ArrayTypeNode(this.spanBetween(start, this.previousOrCurrent()), type.elementType, true);
+      }
+      this.error(DiagnosticCode.E1031, 'readonly requires an array type', start);
+    }
+    return type;
   }
 
   private parseArraySuffixes(primary: TypeNode): TypeNode {
@@ -1069,8 +1165,8 @@ export class Parser {
       if (inner === null) {
         return null;
       }
-      if (inner instanceof NamedType && (inner as NamedType).name === 'void') {
-        this.error(DiagnosticCode.E1032, 'Parenthesized void is not a data type', lparen);
+      if (inner instanceof NamedType && (inner.name === 'void' || inner.name === 'never')) {
+        this.error(DiagnosticCode.E1032, 'Parenthesized ' + inner.name + ' is not a data type', lparen);
       }
       if (!this.match(TokenType.RPAREN)) {
         this.error(DiagnosticCode.E1015, "Expected ')' after type", this.peek());
@@ -1089,12 +1185,18 @@ export class Parser {
         this.expect(TokenType.LT, DiagnosticCode.E1032, "Expected '<' after Record");
         const key = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected string key type');
         this.expect(TokenType.COMMA, DiagnosticCode.E1032, "Expected ',' in Record type");
-        const value = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected unknown value type');
+        const value = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected unknown or string value type');
         this.expect(TokenType.GT, DiagnosticCode.E1032, "Expected '>' after Record type");
-        if (key === null || key.lexeme !== 'string' || value === null || value.lexeme !== 'unknown') {
-          this.error(DiagnosticCode.E1032, 'Only Record<string, unknown> is supported', first);
+        if (key === null || key.lexeme !== 'string' || value === null
+            || !(value.lexeme === 'unknown' || value.lexeme === 'string')) {
+          this.rejectedSubset(DiagnosticCode.E1042,
+            'Only Record<string, unknown> and Record<string, string> are supported', first,
+            'record-type-parameters', 'supported DEAL syntax',
+            'Record applications are closed builtins; choose a nominal class for fixed typed fields.',
+            'record-type-parameters');
         }
-        return new NamedType(this.spanBetween(first, this.previousOrCurrent()), 'Record<string, unknown>');
+        return new NamedType(this.spanBetween(first, this.previousOrCurrent()),
+          value !== null && value.lexeme === 'string' ? 'Record<string, string>' : 'Record<string, unknown>');
       }
 
       if (this.peek().type === TokenType.DOT) {
@@ -1221,7 +1323,16 @@ export class Parser {
     }
     let left: ExpressionNode = firstLeft;
 
-    if (this.match(TokenType.EQ_SIGN)) {
+    const type = this.peek().type;
+    const operator = type === TokenType.EQ_SIGN ? AssignmentOperator.ASSIGN
+      : !this.v16Syntax ? null
+      : type === TokenType.PLUS_ASSIGN ? AssignmentOperator.ADD
+      : type === TokenType.MINUS_ASSIGN ? AssignmentOperator.SUB
+      : type === TokenType.STAR_ASSIGN ? AssignmentOperator.MUL
+      : type === TokenType.SLASH_ASSIGN ? AssignmentOperator.DIV
+      : type === TokenType.PERCENT_ASSIGN ? AssignmentOperator.REM : null;
+    if (operator !== null) {
+      this.advance();
       const right = this.parseAssignment();
       if (right === null) {
         return left;
@@ -1232,14 +1343,14 @@ export class Parser {
       }
 
       const sp = this.spanBetweenSpans(this.expressionSpan(left), this.expressionSpan(right));
-      return new AssignmentExpr(sp, left, right);
+      return new AssignmentExpr(sp, left, right, operator);
     }
 
     return left;
   }
 
   private parseConditional(): ExpressionNode | null {
-    const condition = this.parseBinary(Parser.PREC_OR);
+    const condition = this.parseShortCircuit();
     if (condition === null || !this.match(TokenType.QUESTION)) {
       return condition;
     }
@@ -1252,6 +1363,34 @@ export class Parser {
     return new ConditionalExpr(
       this.spanBetweenSpans(this.expressionSpan(condition), this.expressionSpan(alternate)),
       condition, consequent, alternate);
+  }
+
+  private parseShortCircuit(): ExpressionNode | null {
+    let left = this.parseBinary(Parser.PREC_EQUALITY);
+    if (left === null) {
+      return null;
+    }
+    if (this.match(TokenType.COALESCE)) {
+      do {
+        const right = this.parseBinary(Parser.PREC_EQUALITY);
+        if (right === null) {
+          return left;
+        }
+        left = new BinaryExpr(this.spanBetweenSpans(this.expressionSpan(left), this.expressionSpan(right)),
+          left, BinaryOp.COALESCE, right);
+      } while (this.match(TokenType.COALESCE));
+      return left;
+    }
+    while (this.peek().type === TokenType.AND || this.peek().type === TokenType.OR) {
+      const operator = this.advance();
+      const right = this.parseBinary(this.getBinaryPrecedence(operator.type) + 1);
+      if (right === null) {
+        return left;
+      }
+      left = new BinaryExpr(this.spanBetweenSpans(this.expressionSpan(left), this.expressionSpan(right)),
+        left, Parser.tokenToBinaryOp(operator.type), right);
+    }
+    return left;
   }
 
   private parseBinary(minPrec: number): ExpressionNode | null {
@@ -1407,6 +1546,7 @@ export class Parser {
         }
         expr = new IndexExpr(sp, expr, index);
       } else if (this.match(TokenType.LPAREN)) {
+        const opener: Token = this.previous();
         const args: ExpressionNode[] = [];
         if (this.peek().type !== TokenType.RPAREN) {
           const first = this.parseExpression();
@@ -1426,7 +1566,9 @@ export class Parser {
             }
           }
         }
-        const rparen = this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after arguments");
+        const rparen = this.v16Syntax
+          ? this.expectCloser(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after arguments", opener)
+          : this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after arguments");
         let sp: Span;
         if (rparen !== null) {
           sp = this.spanBetweenSpans(this.expressionSpan(expr), this.spanOf(rparen));
@@ -1470,9 +1612,22 @@ export class Parser {
       this.advance();
       return new LiteralExpr(this.spanOf(this.previous()), new BooleanLiteral(false));
     }
+    if (token.type === TokenType.REJECTED_BIGINT) {
+      this.advance();
+      this.rejectedSubset(DiagnosticCode.E1042,
+        'BigInt literals are not supported; DEAL numbers are binary64', token,
+        'bigint-literal', 'supported DEAL syntax',
+        'Choose a number only if binary64 precision is suitable, or represent exact integers explicitly; removing n can lose precision.',
+        'bigint-literal');
+      return new LiteralExpr(this.spanOf(token), new NullLiteral());
+    }
     if (token.type === TokenType.NUMBER_LITERAL) {
       this.advance();
-      let value = parseFloat(this.previous().lexeme);
+      const raw: string = this.previous().lexeme;
+      // Number performs whole-string binary64 conversion (one ties-to-even
+      // rounding), unlike parseFloat's decimal prefix or repeated accumulation.
+      const hex: boolean = this.v16Syntax && /^0[xX]/.test(raw);
+      let value: number = hex ? Number(raw.replace(/_/g, '')) : parseFloat(raw);
       if (Number.isNaN(value)) {
         this.error(DiagnosticCode.E1002, 'Invalid number literal: ' + this.previous().lexeme, this.previous());
         value = 0.0;
@@ -1942,7 +2097,7 @@ export class Parser {
       .withSyntax(new SyntaxContext(context, [], found.type.name,
         lexeme.substring(0, end), lexeme.length, end < lexeme.length));
     this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1007, 'error', message, found)
-      .withFacts(facts).withNote('Same-line restriction starts here', this.spanOf(left).range()));
+      .withFacts(facts).withNote('Same-line restriction starts here', left.range(this.file)));
   }
 
   private parseFunctionExpression(): ExpressionNode | null {
@@ -2183,6 +2338,25 @@ export class Parser {
     } else {
       this.error(code, message, this.peek());
     }
+    return null;
+  }
+
+  private expectCloser(kind: TokenType, code: DiagnosticCode, message: string, opener: Token): Token | null {
+    if (this.peek().type === kind) { return this.advance(); }
+    const token: Token = this.peek();
+    const lexeme: string = token.lexeme;
+    let end: number = Math.min(80, lexeme.length);
+    if (end < lexeme.length && end > 0) {
+      const before: number = lexeme.charCodeAt(end - 1);
+      const after: number = lexeme.charCodeAt(end);
+      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+    }
+    const facts: DiagnosticFacts = new DiagnosticFacts('syntax.unclosed-delimiter', 'parse.delimiter',
+      kind.name, token.type.name, ['Close the delimiter opened at the related location.'])
+      .withSyntax(new SyntaxContext('delimiter', [kind.name], token.type.name,
+        lexeme.substring(0, end), lexeme.length, end < lexeme.length));
+    this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token).withFacts(facts)
+      .withNote('Unclosed delimiter opened here', opener.range(this.file)));
     return null;
   }
 
@@ -2501,8 +2675,8 @@ export class Parser {
 
   private static canStartExpression(type: TokenType): boolean {
     return type === TokenType.NULL || type === TokenType.TRUE || type === TokenType.FALSE
-      || type === TokenType.NUMBER_LITERAL || type === TokenType.STRING_LITERAL
-      || type === TokenType.TEMPLATE_LITERAL || type === TokenType.IDENTIFIER
+      || type === TokenType.NUMBER_LITERAL || type === TokenType.REJECTED_BIGINT
+      || type === TokenType.STRING_LITERAL || type === TokenType.TEMPLATE_LITERAL || type === TokenType.IDENTIFIER
       || type === TokenType.BANG || type === TokenType.MINUS || type === TokenType.INCREMENT
       || type === TokenType.DECREMENT
       || type === TokenType.LPAREN
@@ -2532,7 +2706,8 @@ export class Parser {
     if (type === TokenType.PLUS || type === TokenType.MINUS) {
       return Parser.PREC_ADDITIVE;
     }
-    if (type === TokenType.STAR || type === TokenType.SLASH) {
+    if (type === TokenType.STAR || type === TokenType.SLASH
+        || this.v16Syntax && type === TokenType.PERCENT) {
       return Parser.PREC_MULTIPLICATIVE;
     }
     return Parser.PREC_NONE;
@@ -2550,6 +2725,9 @@ export class Parser {
     }
     if (type === TokenType.SLASH) {
       return BinaryOp.DIV;
+    }
+    if (type === TokenType.PERCENT) {
+      return BinaryOp.REM;
     }
     if (type === TokenType.EQ_STRICT) {
       return BinaryOp.EQ;

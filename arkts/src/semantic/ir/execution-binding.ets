@@ -40,9 +40,10 @@ export class ClassFieldLayout {
   readonly descriptor: RuntimeDescriptor;
   readonly required: boolean;
   readonly constructionProvider: ConstructionProvider;
+  readonly readonly: boolean;
 
   constructor(name: string, descriptor: RuntimeDescriptor, required: boolean,
-              constructionProvider: ConstructionProvider) {
+              constructionProvider: ConstructionProvider, readonly: boolean = false) {
     if (name === null) {
       throw new Error('name must not be null');
     }
@@ -56,6 +57,7 @@ export class ClassFieldLayout {
     this.descriptor = descriptor;
     this.required = required;
     this.constructionProvider = constructionProvider;
+    this.readonly = readonly;
   }
 
   readResultDescriptor(): RuntimeDescriptor {

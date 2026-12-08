@@ -1,10 +1,8 @@
-// ReturnAnalysis — port of deal.checker.ReturnAnalysis: definite-return
-// analysis for function bodies (spec §Definite return analysis).
-
+// Definite-return analysis. Termination facts come only from the checked expression type.
 import {
   Span, StatementNode, Block, IfStatement, ElseIfBranch, ElseBlockBranch, TryStatement,
-  WhileStatement, ForOfStatement, ReturnStatement, ThrowStatement, BreakStatement,
-  ContinueStatement, ExpressionNode, LiteralExpr, BooleanLiteral
+  WhileStatement, ForStatement, ForOfStatement, ReturnStatement, ThrowStatement, BreakStatement,
+  ContinueStatement, ExpressionStatement, ExpressionNode, LiteralExpr, BooleanLiteral
 } from '../ast/nodes';
 
 export class ReturnObligation {
@@ -18,27 +16,53 @@ export class ReturnObligation {
 }
 
 export class ReturnAnalysis {
+  static definitelyReturnsBlock(block: Block, terminates: (expression: ExpressionNode) => boolean = () => false): boolean {
+    return new Analysis(terminates).returnsOnAllPaths(block);
+  }
+
+  static definitelyReturnsStmt(stmt: StatementNode): boolean {
+    return new Analysis(() => false).returnsOnAllPaths(stmt);
+  }
+
+  static cannotCompleteNormally(stmt: StatementNode,
+                                terminates: (expression: ExpressionNode) => boolean = () => false): boolean {
+    return new Analysis(terminates).cannotCompleteNormally(stmt);
+  }
+
+  // JVM diagnostic notes intentionally use the syntax-only analysis.
   static unmetObligation(block: Block): ReturnObligation | null {
-    if (ReturnAnalysis.definitelyReturnsBlock(block)) {
+    return new Analysis(() => false).unmetObligation(block);
+  }
+}
+
+class Analysis {
+  private readonly terminates: (expression: ExpressionNode) => boolean;
+
+  constructor(terminates: (expression: ExpressionNode) => boolean) {
+    this.terminates = terminates;
+  }
+
+  unmetObligation(block: Block): ReturnObligation | null {
+    if (this.returnsOnAllPaths(block)) {
       return null;
     }
     let representative: StatementNode = block;
     for (const statement of block.statements) {
       representative = statement;
-      if (ReturnAnalysis.cannotCompleteNormally(statement)) {
+      if (this.cannotCompleteNormally(statement)) {
         break;
       }
     }
-    return ReturnAnalysis.unmetStatementObligation(representative)
+    return this.unmetStatementObligation(representative)
       ?? new ReturnObligation(block.span,
         "Body's final reachable statement does not establish the required return or throw");
   }
 
-  private static unmetStatementObligation(statement: StatementNode): ReturnObligation | null {
+  private unmetStatementObligation(statement: StatementNode): ReturnObligation | null {
     if (statement instanceof Block) {
       return statement.statements.length === 0
         ? new ReturnObligation(statement.span, 'Empty body has no required return or throw')
-        : ReturnAnalysis.unmetObligation(statement);
+        : this.unmetObligation(statement);
     }
     if (statement instanceof IfStatement) {
       const alternative = statement.elseBranch;
@@ -46,16 +70,19 @@ export class ReturnAnalysis {
         return new ReturnObligation(statement.condition.span,
           'Conditional without an else does not establish return or throw on all paths');
       }
-      if (!ReturnAnalysis.definitelyReturnsBlock(statement.thenBlock)) {
-        return ReturnAnalysis.unmetObligation(statement.thenBlock);
+      if (!this.returnsOnAllPaths(statement.thenBlock)) {
+        return this.unmetObligation(statement.thenBlock);
       }
       return alternative instanceof ElseIfBranch
-        ? ReturnAnalysis.unmetStatementObligation(alternative.value)
-        : ReturnAnalysis.unmetObligation((alternative as ElseBlockBranch).value);
+        ? this.unmetStatementObligation(alternative.value)
+        : this.unmetObligation((alternative as ElseBlockBranch).value);
     }
     if (statement instanceof TryStatement) {
-      return ReturnAnalysis.unmetObligation(ReturnAnalysis.definitelyReturnsBlock(statement.tryBlock)
+      return this.unmetObligation(this.returnsOnAllPaths(statement.tryBlock)
         ? statement.catchBlock : statement.tryBlock);
+    }
+    if (statement instanceof ForStatement) {
+      return new ReturnObligation(statement.span, 'Loop does not establish return or throw on every path');
     }
     if (statement instanceof WhileStatement) {
       return new ReturnObligation(statement.condition.span,
@@ -71,269 +98,111 @@ export class ReturnAnalysis {
     return null;
   }
 
-  static definitelyReturnsBlock(block: Block): boolean {
-    return ReturnAnalysis.blockReturns(block.statements);
-  }
-
-  static definitelyReturnsStmt(stmt: StatementNode): boolean {
-    return ReturnAnalysis.returnsOnAllPaths(stmt);
-  }
-
-  private static blockReturns(stmts: StatementNode[]): boolean {
-    for (let i = 0; i < stmts.length; i++) {
-      const stmt = stmts[i];
-      if (!ReturnAnalysis.cannotCompleteNormally(stmt)) {
-        continue;
-      }
-      return ReturnAnalysis.returnsOnAllPaths(stmt);
-    }
-    return false;
-  }
-
-  private static returnsOnAllPaths(stmt: StatementNode): boolean {
-    if (stmt instanceof ReturnStatement) {
+  returnsOnAllPaths(stmt: StatementNode): boolean {
+    if (stmt instanceof ExpressionStatement && this.terminates(stmt.expr)) {
       return true;
     }
-    if (stmt instanceof ThrowStatement) {
+    if (stmt instanceof ReturnStatement || stmt instanceof ThrowStatement) {
       return true;
     }
-    if (stmt instanceof BreakStatement) {
-      return false;
-    }
-    if (stmt instanceof ContinueStatement) {
-      return false;
-    }
     if (stmt instanceof Block) {
-      return ReturnAnalysis.blockReturns(stmt.statements);
-    }
-    if (stmt instanceof IfStatement) {
-      const branch = stmt.elseBranch;
-      if (branch === null) {
-        return false;
-      }
-      if (!ReturnAnalysis.returnsOnAllPaths(stmt.thenBlock)) {
-        return false;
-      }
-      if (branch instanceof ElseIfBranch) {
-        return ReturnAnalysis.returnsOnAllPaths(branch.value);
-      }
-      return ReturnAnalysis.returnsOnAllPaths((branch as ElseBlockBranch).value);
-    }
-    if (stmt instanceof TryStatement) {
-      return ReturnAnalysis.returnsOnAllPaths(stmt.tryBlock)
-        && ReturnAnalysis.returnsOnAllPaths(stmt.catchBlock);
-    }
-    if (stmt instanceof WhileStatement) {
-      return ReturnAnalysis.isLiteralTrue(stmt.condition)
-        && ReturnAnalysis.returnsOnAllPaths(stmt.body)
-        && !ReturnAnalysis.containsBreak(stmt.body);
-    }
-    return false;
-  }
-
-  static returnsViaReturnBlock(block: Block): boolean {
-    return ReturnAnalysis.blockReturnsViaReturn(block.statements);
-  }
-
-  static returnsViaReturnStmt(stmt: StatementNode): boolean {
-    return ReturnAnalysis.returnsOnAllPathsViaReturn(stmt);
-  }
-
-  static tryCatchFallthroughs(block: Block): TryStatement[] {
-    const out: TryStatement[] = [];
-    ReturnAnalysis.collectTryCatchFallthroughs(block.statements, out);
-    return out;
-  }
-
-  private static collectTryCatchFallthroughs(stmts: StatementNode[], out: TryStatement[]): void {
-    for (let i = 0; i < stmts.length; i++) {
-      const stmt = stmts[i];
-      ReturnAnalysis.collectStatementFallthroughs(stmt, out);
-      if (ReturnAnalysis.cannotCompleteNormally(stmt)) {
-        return;
-      }
-    }
-  }
-
-  private static collectStatementFallthroughs(stmt: StatementNode, out: TryStatement[]): void {
-    if (stmt instanceof Block) {
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.statements, out);
-      return;
-    }
-    if (stmt instanceof IfStatement) {
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.thenBlock.statements, out);
-      const branch = stmt.elseBranch;
-      if (branch !== null) {
-        if (branch instanceof ElseIfBranch) {
-          ReturnAnalysis.collectStatementFallthroughs(branch.value, out);
-        } else {
-          ReturnAnalysis.collectTryCatchFallthroughs((branch as ElseBlockBranch).value.statements, out);
+      for (const child of stmt.statements) {
+        if (this.cannotCompleteNormally(child)) {
+          return this.returnsOnAllPaths(child);
         }
       }
-      return;
-    }
-    if (stmt instanceof TryStatement) {
-      if (ReturnAnalysis.returnsViaReturnBlock(stmt.tryBlock)
-          && !ReturnAnalysis.returnsOnAllPaths(stmt.catchBlock)) {
-        out.push(stmt);
-      }
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.tryBlock.statements, out);
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.catchBlock.statements, out);
-      return;
-    }
-    if (stmt instanceof WhileStatement) {
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.body.statements, out);
-      return;
-    }
-    if (stmt instanceof ForOfStatement) {
-      ReturnAnalysis.collectTryCatchFallthroughs(stmt.body.statements, out);
-    }
-  }
-
-  private static returnsOnAllPathsViaReturn(stmt: StatementNode): boolean {
-    if (stmt instanceof ReturnStatement) {
-      return true;
-    }
-    if (stmt instanceof ThrowStatement) {
       return false;
-    }
-    if (stmt instanceof BreakStatement) {
-      return false;
-    }
-    if (stmt instanceof ContinueStatement) {
-      return false;
-    }
-    if (stmt instanceof Block) {
-      return ReturnAnalysis.blockReturnsViaReturn(stmt.statements);
     }
     if (stmt instanceof IfStatement) {
       const branch = stmt.elseBranch;
-      if (branch === null) {
+      if (branch === null || !this.returnsOnAllPaths(stmt.thenBlock)) {
         return false;
       }
-      if (!ReturnAnalysis.returnsOnAllPathsViaReturn(stmt.thenBlock)) {
-        return false;
-      }
-      if (branch instanceof ElseIfBranch) {
-        return ReturnAnalysis.returnsOnAllPathsViaReturn(branch.value);
-      }
-      return ReturnAnalysis.returnsOnAllPathsViaReturn((branch as ElseBlockBranch).value);
+      return branch instanceof ElseIfBranch ? this.returnsOnAllPaths(branch.value)
+        : this.returnsOnAllPaths((branch as ElseBlockBranch).value);
     }
     if (stmt instanceof TryStatement) {
-      return ReturnAnalysis.returnsOnAllPathsViaReturn(stmt.tryBlock)
-        && ReturnAnalysis.returnsOnAllPathsViaReturn(stmt.catchBlock);
+      return this.returnsOnAllPaths(stmt.tryBlock) && this.returnsOnAllPaths(stmt.catchBlock);
+    }
+    if (stmt instanceof ForStatement) {
+      return (stmt.condition === null || this.isLiteralTrue(stmt.condition))
+        && this.returnsOnAllPaths(stmt.body) && !this.containsBreak(stmt.body);
     }
     if (stmt instanceof WhileStatement) {
-      return ReturnAnalysis.isLiteralTrue(stmt.condition)
-        && ReturnAnalysis.returnsOnAllPathsViaReturn(stmt.body)
-        && !ReturnAnalysis.containsBreak(stmt.body);
+      return this.isLiteralTrue(stmt.condition) && this.returnsOnAllPaths(stmt.body)
+        && !this.containsBreak(stmt.body);
     }
     return false;
   }
 
-  private static blockReturnsViaReturn(stmts: StatementNode[]): boolean {
-    for (let i = 0; i < stmts.length; i++) {
-      const stmt = stmts[i];
-      if (!ReturnAnalysis.cannotCompleteNormally(stmt)) {
-        continue;
-      }
-      return ReturnAnalysis.returnsOnAllPathsViaReturn(stmt);
-    }
-    return false;
-  }
-
-  static cannotCompleteNormally(stmt: StatementNode): boolean {
-    if (stmt instanceof ReturnStatement) {
+  cannotCompleteNormally(stmt: StatementNode): boolean {
+    if (stmt instanceof ExpressionStatement && this.terminates(stmt.expr)) {
       return true;
     }
-    if (stmt instanceof ThrowStatement) {
-      return true;
-    }
-    if (stmt instanceof BreakStatement) {
-      return true;
-    }
-    if (stmt instanceof ContinueStatement) {
+    if (stmt instanceof ReturnStatement || stmt instanceof ThrowStatement
+        || stmt instanceof BreakStatement || stmt instanceof ContinueStatement) {
       return true;
     }
     if (stmt instanceof Block) {
-      return ReturnAnalysis.blockCannotComplete(stmt.statements);
-    }
-    if (stmt instanceof IfStatement) {
-      const branch = stmt.elseBranch;
-      if (branch === null) {
-        return false;
-      }
-      if (!ReturnAnalysis.cannotCompleteNormally(stmt.thenBlock)) {
-        return false;
-      }
-      if (branch instanceof ElseIfBranch) {
-        return ReturnAnalysis.cannotCompleteNormally(branch.value);
-      }
-      return ReturnAnalysis.cannotCompleteNormally((branch as ElseBlockBranch).value);
-    }
-    if (stmt instanceof TryStatement) {
-      return ReturnAnalysis.cannotCompleteNormally(stmt.tryBlock)
-        && ReturnAnalysis.cannotCompleteNormally(stmt.catchBlock);
-    }
-    if (stmt instanceof WhileStatement) {
-      return ReturnAnalysis.isLiteralTrue(stmt.condition)
-        && ReturnAnalysis.cannotCompleteNormally(stmt.body)
-        && !ReturnAnalysis.containsBreak(stmt.body);
-    }
-    return false;
-  }
-
-  private static blockCannotComplete(stmts: StatementNode[]): boolean {
-    for (let i = 0; i < stmts.length; i++) {
-      if (ReturnAnalysis.cannotCompleteNormally(stmts[i])) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static isLiteralTrue(expression: ExpressionNode): boolean {
-    if (expression instanceof LiteralExpr) {
-      const literal = expression as LiteralExpr;
-      if (literal.value instanceof BooleanLiteral) {
-        return (literal.value as BooleanLiteral).value;
-      }
-    }
-    return false;
-  }
-
-  private static containsBreak(stmt: StatementNode): boolean {
-    if (stmt instanceof BreakStatement) {
-      return true;
-    }
-    if (stmt instanceof Block) {
-      for (let i = 0; i < stmt.statements.length; i++) {
-        const child = stmt.statements[i];
-        if (ReturnAnalysis.containsBreak(child)) {
+      for (const child of stmt.statements) {
+        if (this.cannotCompleteNormally(child)) {
           return true;
         }
-        if (ReturnAnalysis.cannotCompleteNormally(child)) {
+      }
+      return false;
+    }
+    if (stmt instanceof IfStatement) {
+      const branch = stmt.elseBranch;
+      if (branch === null || !this.cannotCompleteNormally(stmt.thenBlock)) {
+        return false;
+      }
+      return branch instanceof ElseIfBranch ? this.cannotCompleteNormally(branch.value)
+        : this.cannotCompleteNormally((branch as ElseBlockBranch).value);
+    }
+    if (stmt instanceof TryStatement) {
+      return this.cannotCompleteNormally(stmt.tryBlock) && this.cannotCompleteNormally(stmt.catchBlock);
+    }
+    if (stmt instanceof ForStatement) {
+      return (stmt.condition === null || this.isLiteralTrue(stmt.condition))
+        && this.cannotCompleteNormally(stmt.body) && !this.containsBreak(stmt.body);
+    }
+    if (stmt instanceof WhileStatement) {
+      return this.isLiteralTrue(stmt.condition) && this.cannotCompleteNormally(stmt.body)
+        && !this.containsBreak(stmt.body);
+    }
+    return false;
+  }
+
+  private isLiteralTrue(expression: ExpressionNode): boolean {
+    return expression instanceof LiteralExpr && expression.value instanceof BooleanLiteral
+      && expression.value.value;
+  }
+
+  private containsBreak(stmt: StatementNode): boolean {
+    if (stmt instanceof BreakStatement) {
+      return true;
+    }
+    if (stmt instanceof Block) {
+      for (const child of stmt.statements) {
+        if (this.containsBreak(child)) {
+          return true;
+        }
+        if (this.cannotCompleteNormally(child)) {
           return false;
         }
       }
       return false;
     }
     if (stmt instanceof IfStatement) {
-      if (ReturnAnalysis.containsBreak(stmt.thenBlock)) {
+      if (this.containsBreak(stmt.thenBlock)) {
         return true;
       }
       const branch = stmt.elseBranch;
-      if (branch === null) {
-        return false;
-      }
-      if (branch instanceof ElseIfBranch) {
-        return ReturnAnalysis.containsBreak(branch.value);
-      }
-      return ReturnAnalysis.containsBreak((branch as ElseBlockBranch).value);
+      return branch === null ? false : branch instanceof ElseIfBranch
+        ? this.containsBreak(branch.value) : this.containsBreak((branch as ElseBlockBranch).value);
     }
     if (stmt instanceof TryStatement) {
-      return ReturnAnalysis.containsBreak(stmt.tryBlock)
-        || ReturnAnalysis.containsBreak(stmt.catchBlock);
+      return this.containsBreak(stmt.tryBlock) || this.containsBreak(stmt.catchBlock);
     }
     return false;
   }

@@ -90,6 +90,7 @@ export class BinaryOp {
   static readonly SUB: BinaryOp = new BinaryOp('SUB');
   static readonly MUL: BinaryOp = new BinaryOp('MUL');
   static readonly DIV: BinaryOp = new BinaryOp('DIV');
+  static readonly REM: BinaryOp = new BinaryOp('REM');
   static readonly POW: BinaryOp = new BinaryOp('POW');
   static readonly EQ: BinaryOp = new BinaryOp('EQ');
   static readonly NEQ: BinaryOp = new BinaryOp('NEQ');
@@ -99,6 +100,7 @@ export class BinaryOp {
   static readonly GTE: BinaryOp = new BinaryOp('GTE');
   static readonly AND: BinaryOp = new BinaryOp('AND');
   static readonly OR: BinaryOp = new BinaryOp('OR');
+  static readonly COALESCE: BinaryOp = new BinaryOp('COALESCE');
 }
 
 export class UnaryOp {
@@ -125,6 +127,11 @@ export class AssignmentOperator {
   }
 
   static readonly ASSIGN: AssignmentOperator = new AssignmentOperator('ASSIGN', '=', null);
+  static readonly ADD: AssignmentOperator = new AssignmentOperator('ADD', '+=', BinaryOp.ADD);
+  static readonly SUB: AssignmentOperator = new AssignmentOperator('SUB', '-=', BinaryOp.SUB);
+  static readonly MUL: AssignmentOperator = new AssignmentOperator('MUL', '*=', BinaryOp.MUL);
+  static readonly DIV: AssignmentOperator = new AssignmentOperator('DIV', '/=', BinaryOp.DIV);
+  static readonly REM: AssignmentOperator = new AssignmentOperator('REM', '%=', BinaryOp.REM);
   static readonly PRE_INCREMENT: AssignmentOperator =
     new AssignmentOperator('PRE_INCREMENT', '++', BinaryOp.ADD);
   static readonly PRE_DECREMENT: AssignmentOperator =
@@ -265,13 +272,16 @@ export class ClassField {
   readonly optional: boolean;
   readonly nullable: boolean;
   readonly type: TypeNode;
+  readonly readonly: boolean;
 
-  constructor(span: Span, name: string, optional: boolean, nullable: boolean, type: TypeNode) {
+  constructor(span: Span, name: string, optional: boolean, nullable: boolean, type: TypeNode,
+              readonly: boolean = false) {
     this.span = span;
     this.name = name;
     this.optional = optional;
     this.nullable = nullable;
     this.type = type;
+    this.readonly = readonly;
   }
 }
 
@@ -332,11 +342,11 @@ export class FunctionDeclaration extends StatementNode {
 export class VariableDeclaration extends StatementNode {
   readonly name: string;
   readonly typeAnnotation: TypeNode | null;
-  readonly initializer: ExpressionNode;
+  readonly initializer: ExpressionNode | null;
   readonly isConst: boolean;
 
   constructor(span: Span, name: string, typeAnnotation: TypeNode | null,
-              initializer: ExpressionNode, isConst: boolean = false) {
+              initializer: ExpressionNode | null, isConst: boolean = false) {
     super(span);
     this.name = name;
     this.typeAnnotation = typeAnnotation;
@@ -391,6 +401,22 @@ export class WhileStatement extends StatementNode {
   constructor(span: Span, condition: ExpressionNode, body: Block) {
     super(span);
     this.condition = condition;
+    this.body = body;
+  }
+}
+
+export class ForStatement extends StatementNode {
+  readonly initializer: StatementNode | null;
+  readonly condition: ExpressionNode | null;
+  readonly update: ExpressionNode | null;
+  readonly body: Block;
+
+  constructor(span: Span, initializer: StatementNode | null, condition: ExpressionNode | null,
+              update: ExpressionNode | null, body: Block) {
+    super(span);
+    this.initializer = initializer;
+    this.condition = condition;
+    this.update = update;
     this.body = body;
   }
 }
@@ -727,10 +753,12 @@ export class NamedType extends TypeNode {
 
 export class ArrayTypeNode extends TypeNode {
   readonly elementType: TypeNode;
+  readonly readonly: boolean;
 
-  constructor(span: Span, elementType: TypeNode) {
+  constructor(span: Span, elementType: TypeNode, readonly: boolean = false) {
     super(span);
     this.elementType = elementType;
+    this.readonly = readonly;
   }
 }
 

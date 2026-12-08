@@ -8,11 +8,11 @@ import {
   ModuleIdentityBuiltin, ModuleIdentityExternal, ModuleIdentityProject, CanonicalClassIdentity
 } from '../identity/identity';
 import {
-  TypeClass, TypeFunc, TypeArray, TypeNull, TypeUndefined, TypeUnknown, TypeVoid,
+  TypeClass, TypeFunc, TypeArray, TypeNull, TypeUndefined, TypeUnknown, TypeVoid, TypeNever,
   TypeBoolean, TypeNumber, TypeString, TypeTable, TypeErrorType, TypeNullable, DealType
 } from '../types/types';
 import {
-  DescNull, DescUndefined, DescUnknown, DescVoid, DescBoolean, DescNumber, DescString,
+  DescNull, DescUndefined, DescUnknown, DescVoid, DescNever, DescBoolean, DescNumber, DescString,
   DescTable, DescClass, DescArray, DescNullable, DescFunc, RuntimeDescriptor
 } from './ir/runtime-descriptor';
 import { ClassId } from './ir/ids';
@@ -102,6 +102,9 @@ export class DescriptorService {
     if (type instanceof TypeVoid) {
       return DescVoid.INSTANCE;
     }
+    if (type instanceof TypeNever) {
+      return DescNever.INSTANCE;
+    }
     if (type instanceof TypeBoolean) {
       return DescBoolean.INSTANCE;
     }
@@ -112,7 +115,7 @@ export class DescriptorService {
       return DescString.INSTANCE;
     }
     if (type instanceof TypeTable) {
-      return DescTable.INSTANCE;
+      return type === TypeTable.STRING ? DescTable.STRING : DescTable.INSTANCE;
     }
     if (type instanceof TypeErrorType) {
       throw new DescriptorDefect(
@@ -124,7 +127,7 @@ export class DescriptorService {
       return DescriptorService.describeClass(type as TypeClass);
     }
     if (type instanceof TypeArray) {
-      return new DescArray(DescriptorService.describe((type as TypeArray).element));
+      return new DescArray(DescriptorService.describe((type as TypeArray).element), type.readonly);
     }
     if (type instanceof TypeNullable) {
       const n = type as TypeNullable;

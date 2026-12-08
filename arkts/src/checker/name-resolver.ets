@@ -6,7 +6,7 @@
 import {
   Span, StatementNode, ExpressionNode, TypeNode, Block, ClassField, ClassDeclaration,
   FunctionDeclaration, VariableDeclaration, IfStatement, ElseIfBranch, ElseBlockBranch,
-  WhileStatement, ForOfStatement, TryStatement, BreakStatement, ContinueStatement,
+  WhileStatement, ForStatement, ForOfStatement, TryStatement, BreakStatement, ContinueStatement,
   ReturnStatement, ExpressionStatement, DeleteStatement, ThrowStatement, ImportDeclaration,
   ExportDeclaration, Parameter, FunctionExpr, BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr,
   InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
@@ -21,10 +21,11 @@ import {
   ModuleIdentityProject, ProjectModuleIdentity
 } from '../identity/identity';
 import {
-  DealType, TypeNull, TypeUndefined, TypeUnknown, TypeVoid, TypeBoolean, TypeNumber,
+  DealType, TypeNull, TypeUndefined, TypeUnknown, TypeVoid, TypeNever, TypeBoolean, TypeNumber,
   TypeString, TypeTable, TypeErrorType, TypeArray, TypeNullable, TypeClass, TypeFunc, Types
 } from '../types/types';
 import { BuiltinErrorDeclaration } from './builtin-error';
+import { DeclarationNode } from './checked-selections';
 import { ModuleNotFoundException, ModuleResolver } from './module-resolver';
 import {
   ClassSymbol, FunctionSymbol, IntrinsicResolverContract, IntrinsicSymbol, ModuleSymbol,
@@ -54,6 +55,11 @@ class NumberConversionIntrinsic implements IntrinsicResolverContract {
 export type ModuleClassification = (path: string) => CanonicalModuleIdentity | null;
 
 export class NameResolver {
+  readonly selectedDeclarations = new Map<DeclarationNode, Symbol>();
+  readonly selectedAnnotations = new Map<TypeNode, DealType>();
+  readonly selectedTypes = new Map<TypeNode, Symbol>();
+  readonly selectedNamespaces = new Map<QualifiedType, ModuleSymbol>();
+
   private modulePath: string;
   private moduleResolver: ModuleResolver;
   private moduleClassification: ModuleClassification;
@@ -208,7 +214,9 @@ export class NameResolver {
       const exports = this.moduleResolver.resolveModule(path, this.modulePath, this.modulesInProgress);
       const importedClasses = this.moduleResolver.resolveModuleClassSymbols(path, this.modulePath, this.modulesInProgress);
       const importedFunctions = this.moduleResolver.resolveModuleFunctionSymbols(path, this.modulePath, this.modulesInProgress);
-      this.define(this.root, alias, new ModuleSymbol(alias, exports, imp.span, importedClasses, importedFunctions), imp.span);
+      const symbol = new ModuleSymbol(alias, exports, imp.span, importedClasses, importedFunctions);
+      this.define(this.root, alias, symbol, imp.span);
+      this.selectedDeclarations.set(imp, symbol);
     } catch (e) {
       if (e instanceof ModuleNotFoundException) {
         this.error(DiagnosticCode.E2003, "Module not found: '" + path + "'", imp.span);
@@ -258,6 +266,7 @@ export class NameResolver {
       this.classIdentityFor(this.modulePath, name), cd.span.range());
     this.classDeclarationNodes.set(classSymbol, cd);
     this.define(this.root, name, classSymbol, cd.span);
+    this.selectedDeclarations.set(cd, classSymbol);
 
     for (let i = 0; i < cd.fields.length; i++) {
       this.checkPropertyName(cd.fields[i].name, cd.fields[i].span);
@@ -309,7 +318,9 @@ export class NameResolver {
     for (let i = 0; i < fd.params.length; i++) {
       paramNodes.push(fd.params[i].type as TypeNode);
     }
-    this.define(this.root, name, new FunctionSymbol(name, ft, paramNodes, this.modulePath, fd), fd.span);
+    const symbol = new FunctionSymbol(name, ft, paramNodes, this.modulePath, fd);
+    this.define(this.root, name, symbol, fd.span);
+    this.selectedDeclarations.set(fd, symbol);
   }
 
   private shadowsImport(name: string, declSpan: Span): boolean {
@@ -362,6 +373,8 @@ export class NameResolver {
       this.walkIf(stmt);
     } else if (stmt instanceof WhileStatement) {
       this.walkWhile(stmt);
+    } else if (stmt instanceof ForStatement) {
+      this.walkFor(stmt);
     } else if (stmt instanceof ForOfStatement) {
       this.walkForOf(stmt);
     } else if (stmt instanceof TryStatement) {
@@ -474,10 +487,17 @@ export class NameResolver {
           vd.isConst, vd.span.range()), vd.span);
       this.walkExpression(functionExpr);
     } else {
-      this.walkExpression(vd.initializer);
+      if (vd.initializer !== null) { this.walkExpression(vd.initializer); }
       this.define(this.currentScope, name,
         new VariableSymbol(name, type, false, declaredClass, typeAnnotation,
           vd.isConst, vd.span.range()), vd.span);
+    }
+    this.selectDeclaration(vd, this.currentScope.resolveLocal(name));
+  }
+
+  selectDeclaration(node: DeclarationNode, symbol: Symbol | null): void {
+    if (symbol !== null) {
+      this.selectedDeclarations.set(node, symbol);
     }
   }
 
@@ -511,6 +531,7 @@ export class NameResolver {
         this.classIdentityFor(this.modulePath, name), cd.span.range());
       this.classDeclarationNodes.set(classSymbol, cd);
       this.define(this.currentScope, name, classSymbol, cd.span);
+      this.selectedDeclarations.set(cd, classSymbol);
     }
   }
 
@@ -541,8 +562,9 @@ export class NameResolver {
       for (let i = 0; i < fd.params.length; i++) {
         paramNodes.push(fd.params[i].type as TypeNode);
       }
-      this.define(this.currentScope, fd.name,
-        new FunctionSymbol(fd.name, ft, paramNodes, this.modulePath, fd), fd.span);
+      const symbol = new FunctionSymbol(fd.name, ft, paramNodes, this.modulePath, fd);
+      this.define(this.currentScope, fd.name, symbol, fd.span);
+      this.selectedDeclarations.set(fd, symbol);
     }
 
     const saved = this.currentScope;
@@ -575,8 +597,10 @@ export class NameResolver {
       parametersByName.set(name, p);
       const paramType = p.type === null
         ? TypeErrorType.INSTANCE : this.resolveTypeNode(p.type);
-      this.define(this.currentScope, name, new VariableSymbol(name, paramType,
-        true, this.declaredClassSymbolOf(p.type), p.type), p.span);
+      const symbol = new VariableSymbol(name, paramType,
+        true, this.declaredClassSymbolOf(p.type), p.type);
+      this.define(this.currentScope, name, symbol, p.span);
+      this.selectedDeclarations.set(p, symbol);
     }
   }
 
@@ -601,6 +625,19 @@ export class NameResolver {
     }
   }
 
+  private walkFor(loop: ForStatement): void {
+    const saved = this.currentScope;
+    this.currentScope = this.currentScope.enterScope();
+    this.scopeMap.set(loop, this.currentScope);
+    if (loop.initializer !== null) { this.walkStatement(loop.initializer); }
+    if (loop.condition !== null) { this.walkExpression(loop.condition); }
+    if (loop.update !== null) { this.walkExpression(loop.update); }
+    this.loopDepth++;
+    this.walkBlock(loop.body);
+    this.loopDepth--;
+    this.currentScope = saved;
+  }
+
   private walkWhile(ws: WhileStatement): void {
     this.walkExpression(ws.condition);
     this.loopDepth++;
@@ -622,6 +659,7 @@ export class NameResolver {
     this.define(this.currentScope, fos.varName,
       new VariableSymbol(fos.varName, varType, false, varDeclaredClass, forVarType,
         fos.isConst, fos.span.range()), fos.span);
+    this.selectDeclaration(fos, this.currentScope.resolveLocal(fos.varName));
 
     this.loopDepth++;
     this.walkBlock(fos.body);
@@ -639,6 +677,7 @@ export class NameResolver {
     this.scopeMap.set(ts, this.currentScope);
     this.define(this.currentScope, ts.catchVar,
       new VariableSymbol(ts.catchVar, TypeUnknown.INSTANCE, true, null, null), ts.catchVarSpan);
+    this.selectDeclaration(ts, this.currentScope.resolveLocal(ts.catchVar));
     this.walkBlock(ts.catchBlock);
     this.currentScope = saved;
   }
@@ -712,9 +751,9 @@ export class NameResolver {
 
   private rejectVoidDataAnnotation(node: TypeNode): void {
     if (node instanceof NamedType) {
-      if (node.name === 'void') {
+      if (node.name === 'void' || node.name === 'never') {
         this.error(DiagnosticCode.E3005,
-          'void is allowed only in function result positions', node.span);
+          node.name + ' is allowed only in function result positions', node.span);
       }
     } else if (node instanceof ArrayTypeNode) {
       this.rejectVoidDataAnnotation(node.elementType);
@@ -725,7 +764,7 @@ export class NameResolver {
         this.rejectVoidDataAnnotation(node.params[i].type);
       }
       const ret = node.returnType;
-      if (!(ret instanceof NamedType && ret.name === 'void')) {
+      if (!(ret instanceof NamedType && (ret.name === 'void' || ret.name === 'never'))) {
         this.rejectVoidDataAnnotation(ret);
       }
     } else if (node instanceof QualifiedType) {
@@ -737,14 +776,23 @@ export class NameResolver {
     if (tn instanceof NamedType && tn.name === 'void') {
       return TypeVoid.INSTANCE;
     }
+    if (tn instanceof NamedType && tn.name === 'never') {
+      return TypeNever.INSTANCE;
+    }
     return this.resolveTypeNode(tn);
   }
 
   resolveTypeNode(tn: TypeNode): DealType {
+    const resolved = this.resolveTypeNodeSelected(tn);
+    this.selectedAnnotations.set(tn, resolved);
+    return resolved;
+  }
+
+  private resolveTypeNodeSelected(tn: TypeNode): DealType {
     if (tn instanceof NamedType) {
-      if (tn.name === 'void') {
+      if (tn.name === 'void' || tn.name === 'never') {
         this.error(DiagnosticCode.E3005,
-          'void is allowed only in function result positions', tn.span);
+          tn.name + ' is allowed only in function result positions', tn.span);
         return TypeErrorType.INSTANCE;
       }
       return this.resolveNamedType(tn);
@@ -757,7 +805,7 @@ export class NameResolver {
       if (elem === TypeErrorType.INSTANCE) {
         return TypeErrorType.INSTANCE;
       }
-      return Types.array(elem);
+      return Types.array(elem, tn.readonly);
     }
     if (tn instanceof NullableType) {
       let nested: TypeNode = tn.innerType;
@@ -807,6 +855,11 @@ export class NameResolver {
       return TypeErrorType.INSTANCE;
     }
     const moduleSym = sym as ModuleSymbol;
+    this.selectedNamespaces.set(qt, moduleSym);
+    const selected = moduleSym.classSymbols.get(qt.typeName);
+    if (selected !== undefined) {
+      this.selectedTypes.set(qt, selected);
+    }
     const exportType = moduleSym.exports.get(qt.typeName);
     if (exportType === undefined) {
       const available: string[] = [];
@@ -837,6 +890,9 @@ export class NameResolver {
     if (name === 'Record<string, unknown>') {
       return TypeTable.INSTANCE;
     }
+    if (name === 'Record<string, string>') {
+      return TypeTable.STRING;
+    }
     if (name === 'undefined') {
       return TypeUndefined.INSTANCE;
     }
@@ -852,6 +908,7 @@ export class NameResolver {
 
     const sym = this.currentScope.resolve(name);
     if (sym instanceof ClassSymbol) {
+      this.selectedTypes.set(nt, sym);
       return Types.classType(sym.name(), sym.identity,
         Types.providerModuleOf(sym.modulePath));
     }

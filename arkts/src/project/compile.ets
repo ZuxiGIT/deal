@@ -34,14 +34,18 @@ import { ConstructionProvider } from '../semantic/ir/selectors';
 import { ClassFactoryPayload } from '../semantic/ir/kind-payload';
 import { LoweredModuleUnit, ClassFactoryRegistry } from '../semantic/ir/lowered-module-unit';
 import { StructuredBodyTable } from '../semantic/ir/module-tail';
+import { validateArrayJoinContracts, validateForEachContracts } from '../semantic/ir/semantic-op';
 import {
-  JsEmissionInput, JsSourceFile, JsProjectEmission, emitProductionProject
+  JsEmissionInput, JsSourceFile, JsProjectEmission, InvalidArtifactPathFailure, emitProductionProject
 } from '../backend/js-emitter';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticStructuredOutput } from '../diagnostics/diagnostic-structured-output';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
+import { DiagnosticFacts, LoweringContext } from '../diagnostics/diagnostic-facts';
+import { DiagnosticRange } from '../diagnostics/range';
 import { SourceMapGenerator, SourceMapPaths } from '../backend/source-map';
 import { ModuleShapeValidator } from './module-shape';
+import { ModuleDependencyOrder } from './dependency-order';
 
 export class ModuleFacts {
   readonly imports: ResolvedImport[];
@@ -215,48 +219,39 @@ class ProjectLowering {
   readonly tables: Map<ModuleId, StructuredBodyTable>;
   readonly registries: Map<ModuleId, ClassFactoryRegistry>;
   readonly message: string;
+  readonly diagnostics: CompilerDiagnostic[];
 
   constructor(units: Map<ModuleId, LoweredModuleUnit> | null,
               tables: Map<ModuleId, StructuredBodyTable>,
-              registries: Map<ModuleId, ClassFactoryRegistry>, message: string) {
+              registries: Map<ModuleId, ClassFactoryRegistry>, message: string,
+              diagnostics: CompilerDiagnostic[] = []) {
     this.units = units;
     this.tables = tables;
     this.registries = registries;
     this.message = message;
+    this.diagnostics = diagnostics.slice();
   }
 }
 
 function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
-                             profile: SemanticProfile, interfaceHash: string,
+                             selectedEntry: string, profile: SemanticProfile, interfaceHash: string,
                              capabilityRegistryHash: string,
                              allocator: SemanticIdAllocator,
                              externalsMap: Map<string, string>,
-                             hostClassLayouts: Map<string, ClassLayout>): ProjectLowering {
+                             hostClassLayouts: Map<string, ClassLayout>,
+                             constructionEntries: Map<string, Map<string, number>>): ProjectLowering {
   const tables = new Map<ModuleId, StructuredBodyTable>();
   const registries = new Map<ModuleId, ClassFactoryRegistry>();
   const units = new Map<ModuleId, LoweredModuleUnit>();
   const calleeEntries = new Map<string, Map<string, OpId>>();
   const paramIndex = new Map<string, Map<string, (Span | null)[]>>();
+  const paramSourceIds = new Map<string, string>();
   for (let i = 0; i < ordered.length; i++) {
     paramIndex.set(ordered[i], registry.declaredParameterIndex(ordered[i]));
+    paramSourceIds.set(ordered[i], registry.sourceFileOf(ordered[i]));
   }
   let currentStage = '';
   const projectClassFacts = new Map<string, ProjectClassFact>();
-  const constructionEntries = new Map<string, Map<string, number>>();
-  let nextConstructionEntry: number = 0;
-  for (let i = 0; i < ordered.length; i++) {
-    const entries = new Map<string, number>();
-    const statements = registry.programOf(ordered[i]).statements;
-    for (let j = 0; j < statements.length; j++) {
-      const statement = statements[j];
-      if (!(statement instanceof ExportDeclaration)) { continue; }
-      const declaration = (statement as ExportDeclaration).declaration;
-      if (declaration instanceof ClassDeclaration) {
-        entries.set((declaration as ClassDeclaration).name, nextConstructionEntry++);
-      }
-    }
-    constructionEntries.set(ordered[i], entries);
-  }
   try {
     for (let i = 0; i < ordered.length; i++) {
       const probe = registry.checkedResultOf(ordered[i]);
@@ -281,12 +276,12 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
         (raw: string): string | null => registry.resolveSpecifier(raw, path));
       const lowerer = new ModuleLowerer(moduleId, registry.sourceFileOf(path),
         checks as never, allocator, true, true, true, false, false, false,
-        program.span, true, true, profile);
+        program.span, true, true, profile, path === selectedEntry);
       lowerer.setConstructionEntries(constructionEntries.get(path) as Map<string, number>);
       lowerer.setModuleImports(facts.imports);
       lowerer.setModuleExports(facts.exports);
       lowerer.setCalleeExternalEntries(calleeEntries);
-      lowerer.setDeclaredParameterAnnotations(paramIndex);
+      lowerer.setDeclaredParameterAnnotations(paramIndex, paramSourceIds);
       lowerer.setProjectClassFacts(projectClassFacts);
       lowerer.setHostClassLayouts(hostClassLayouts);
       lowerer.lowerModuleBody(program.statements);
@@ -296,6 +291,13 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       }
       const builtUnit = lowerer.buildUnit(imports, profile, interfaceHash,
         capabilityRegistryHash);
+      const contractFailure = validateArrayJoinContracts(builtUnit.ops, path,
+        profile.name, builtUnit.formatVersion)
+        || validateForEachContracts(builtUnit.ops, lowerer.bodyTableOf(), path,
+          profile.name, builtUnit.formatVersion);
+      if (contractFailure !== null) {
+        return new ProjectLowering(null, tables, registries, '', [contractFailure]);
+      }
       units.set(moduleId, builtUnit);
       tables.set(moduleId, lowerer.bodyTableOf());
       registries.set(moduleId, builtUnit.classFactories);
@@ -378,6 +380,22 @@ export function inspectProjectJson(descriptorJson: string): string {
 interface ModuleIdentityRoot {
   configuredText: string;
   normalizedPath: string;
+  relativeComponents?: string[];
+}
+
+class ProjectDependencyGraph {
+  readonly nodes: string[];
+  readonly edges: Record<string, string[]>;
+  readonly implementations: Record<string, string>;
+  readonly declarations: Record<string, string>;
+
+  constructor(nodes: string[], edges: Record<string, string[]>,
+              implementations: Record<string, string>, declarations: Record<string, string>) {
+    this.nodes = nodes;
+    this.edges = edges;
+    this.implementations = implementations;
+    this.declarations = declarations;
+  }
 }
 
 class ProjectDescriptor {
@@ -393,6 +411,7 @@ class ProjectDescriptor {
   readonly resolvedImportTargets?: Record<string, Record<string, string>>;
   readonly moduleIdentityRoots?: Record<string, ModuleIdentityRoot>;
   readonly moduleCheckOrder?: string[];
+  readonly dependencyGraph?: ProjectDependencyGraph;
 
   constructor(moduleRootText: string, outputRoot: string, modules: Record<string, string>,
               sourceFiles: Record<string, string>, externals: Record<string, string>) {
@@ -402,6 +421,170 @@ class ProjectDescriptor {
     this.sourceFiles = sourceFiles;
     this.externals = externals;
   }
+}
+
+class ProjectOrder {
+  readonly implementations: string[];
+  readonly constructionEntries: Map<string, Map<string, number>>;
+
+  constructor(implementations: string[], constructionEntries: Map<string, Map<string, number>>) {
+    this.implementations = implementations;
+    this.constructionEntries = constructionEntries;
+  }
+}
+
+function projectOrder(descriptor: ProjectDescriptor, registry: ModuleRegistry,
+                      paths: string[]): ProjectOrder {
+  const graph = descriptor.dependencyGraph;
+  const programs = new Map<string, ProgramNode>();
+  const implementationIds = new Map<string, string>();
+  const declarationIds = new Map<string, string>();
+  const edges = new Map<string, string[]>();
+  const nodes: string[] = [];
+  if (graph !== undefined) {
+    nodes.push(...graph.nodes);
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const implementation = graph.implementations[node];
+      const declaration = graph.declarations[node];
+      if ((implementation === undefined) === (declaration === undefined)) {
+        throw new Error('dependency node must have exactly one provider: ' + node);
+      }
+      if (implementation !== undefined) { implementationIds.set(node, implementation); }
+      else { declarationIds.set(node, declaration); }
+      edges.set(node, graph.edges[node] === undefined ? [] : graph.edges[node]);
+    }
+  } else {
+    // Descriptor callers retain their explicit frontend check-order contract.
+    // Semantic allocation still follows the complete resolved graph, not the
+    // registry's demand-driven checker completion order.
+    for (let i = 0; i < paths.length; i++) {
+      const node = 'implementation:' + paths[i];
+      nodes.push(node);
+      implementationIds.set(node, paths[i]);
+    }
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const implementation = implementationIds.get(node);
+    const declaration = declarationIds.get(node);
+    let program: ProgramNode;
+    if (implementation !== undefined) {
+      const file = registry.sourceFileOf(implementation);
+      const lexed = new Lexer(registry.sourceOf(implementation), file, false, true).tokenize();
+      program = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse().program;
+    } else {
+      if (declaration === undefined) { throw new Error('missing declaration provider: ' + node); }
+      program = registry.externalProgramOf(declaration);
+    }
+    programs.set(node, program);
+    if (graph !== undefined) { continue; }
+    const targets: string[] = [];
+    for (let j = 0; j < program.statements.length; j++) {
+      const statement = program.statements[j];
+      if (!(statement instanceof ImportDeclaration)) { continue; }
+      const raw = statement.modulePath;
+      if (registry.externalModuleIds().includes(raw)) {
+        const target = 'declaration:' + raw;
+        if (!declarationIds.has(target)) {
+          nodes.push(target);
+          declarationIds.set(target, raw);
+        }
+        targets.push(target);
+      } else {
+        const selected = registry.resolveSpecifier(raw,
+          implementation === undefined ? declaration as string : implementation);
+        if (selected !== null) { targets.push('implementation:' + selected); }
+      }
+    }
+    edges.set(node, targets);
+  }
+  const order = ModuleDependencyOrder.initializationOrder(nodes, edges);
+  const ids = order.map((node: string) => new ModuleId(node));
+  // This is the checked-project builder's allocator, deliberately separate
+  // from the implementation lowering allocator. Coordinates are statement
+  // ordinal / CLASS_FACTORY / synthetic ordinal 0, including HOST exports.
+  const allocator = SemanticIdAllocator.over(ids);
+  const implementations: string[] = [];
+  const constructionEntries = new Map<string, Map<string, number>>();
+  for (let i = 0; i < order.length; i++) {
+    const node = order[i];
+    const implementation = implementationIds.get(node);
+    const entries = new Map<string, number>();
+    const program = programs.get(node);
+    if (program === undefined) { throw new Error('missing module facts: ' + node); }
+    for (let j = 0; j < program.statements.length; j++) {
+      const statement = program.statements[j];
+      if (!(statement instanceof ExportDeclaration)) { continue; }
+      const declaration = statement.declaration;
+      if (declaration instanceof ClassDeclaration) {
+        if (entries.has(declaration.name)) { throw new Error('duplicate exported class: ' + declaration.name); }
+        entries.set(declaration.name, allocator.nextClassFactoryId(ids[i], j, 0).id);
+      }
+    }
+    if (implementation !== undefined) {
+      implementations.push(implementation);
+      constructionEntries.set(implementation, entries);
+    }
+  }
+  return new ProjectOrder(implementations, constructionEntries);
+}
+
+// RuntimeDeclarationProjection's export map only: Java String comparison is
+// UTF-16 code-unit order, not locale or Unicode scalar order. Class/field plans
+// and construction entries are deliberately not sorted here.
+export function runtimeDeclaredExports(exports: Map<string, DealType>): Map<string, RuntimeDescriptor> {
+  const entry = new Map<string, RuntimeDescriptor>();
+  const names = Array.from(exports.keys()).sort((left: string, right: string): number => {
+    const length = Math.min(left.length, right.length);
+    for (let j = 0; j < length; j++) {
+      const difference = left.charCodeAt(j) - right.charCodeAt(j);
+      if (difference !== 0) { return difference; }
+    }
+    return left.length - right.length;
+  });
+  for (let j = 0; j < names.length; j++) {
+    const type = exports.get(names[j]);
+    if (type === undefined) { throw new Error('missing declared export: ' + names[j]); }
+    entry.set(names[j], ContainerPayloadDescriptors.resultDescriptorOf(type));
+  }
+  return entry;
+}
+
+function projectCycleDiagnostics(descriptor: ProjectDescriptor): CompilerDiagnostic[] {
+  const graph = descriptor.dependencyGraph;
+  if (graph === undefined) { return []; }
+  const edges = new Map<string, string[]>();
+  const edgeSpans = new Map<string, Map<string, Span>>();
+  const programSpans = new Map<string, Span>();
+  for (let i = 0; i < graph.nodes.length; i++) {
+    const node = graph.nodes[i];
+    const implementation = graph.implementations[node];
+    const declaration = graph.declarations[node];
+    const provider = implementation === undefined ? declaration : implementation;
+    const source = implementation === undefined ? descriptor.externals[provider] : descriptor.modules[provider];
+    if (source === undefined) { throw new Error('missing dependency source: ' + node); }
+    const lexed = new Lexer(source, node, false, true).tokenize();
+    const parsed = new Parser(lexed.tokens, node, lexed.directiveEvents, true).parse();
+    programSpans.set(node, parsed.program.span);
+    const targets = graph.edges[node] === undefined ? [] : graph.edges[node];
+    edges.set(node, targets);
+    const spans = new Map<string, Span>();
+    const resolved = descriptor.resolvedImportTargets === undefined
+      ? undefined : descriptor.resolvedImportTargets[provider];
+    for (let j = 0; j < parsed.program.statements.length; j++) {
+      const statement = parsed.program.statements[j];
+      if (!(statement instanceof ImportDeclaration)) { continue; }
+      const target = resolved === undefined ? undefined : resolved[statement.modulePath];
+      for (let k = 0; k < targets.length; k++) {
+        if (graph.implementations[targets[k]] === target || graph.declarations[targets[k]] === target) {
+          if (target !== undefined) { spans.set(targets[k], statement.span); }
+        }
+      }
+    }
+    edgeSpans.set(node, spans);
+  }
+  return ModuleDependencyOrder.importCycleDiagnostics(graph.nodes, edges, edgeSpans, programSpans);
 }
 
 function projectDiagnostics(descriptor: ProjectDescriptor,
@@ -466,7 +649,8 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
       ? undefined : descriptor.moduleIdentityRoots[moduleKeys[i]];
     inputs.push(new ProjectModuleInput(moduleKeys[i], descriptor.modules[moduleKeys[i]], file,
       root === undefined ? '' : root.configuredText,
-      root === undefined ? '' : root.normalizedPath));
+      root === undefined ? '' : root.normalizedPath,
+      root === undefined || root.relativeComponents === undefined ? null : root.relativeComponents));
   }
   const ordered: string[] = [];
   const diagnostics: CompilerDiagnostic[] = [];
@@ -512,6 +696,13 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
       diagnostics.push(...entryDiagnostics(entryProgram));
     }
   }
+  if (isV16) {
+    const cycles = projectCycleDiagnostics(descriptor);
+    if (cycles.length > 0) {
+      return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, diagnostics.concat(cycles))
+        + ',"modules":null,"internalError":null}';
+    }
+  }
   const externalsMap = new Map<string, string>(Object.entries(descriptor.externals));
   const externalSources = isV16 && descriptor.externalSourceFiles !== undefined
     ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null;
@@ -548,7 +739,7 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
         diagnostics.push(checked.diagnostics[j]);
       }
     }
-    ordered.push(...registry.checkedOrder());
+    // Completion order is not semantic allocation order.
   } catch (error) {
     if (error instanceof CheckFailed) {
       const failed = error as CheckFailed;
@@ -568,6 +759,8 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     return reportStart + '"diagnostics":' + emptyDoc + ',"modules":null,'
       + '"internalError":null}';
   }
+  const plan = projectOrder(descriptor, registry, paths);
+  ordered.push(...plan.implementations);
   const allocator = SemanticIdAllocator.over(ordered.map((p: string) => new ModuleId(p)));
   const units = new Map<ModuleId, LoweredModuleUnit>();
   const tables = new Map<ModuleId, StructuredBodyTable>();
@@ -584,14 +777,19 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
       const layouts: ClassFieldLayout[] = [];
       for (let j = 0; j < fields.length; j++) {
         layouts.push(new ClassFieldLayout(fields[j].name, fields[j].descriptor,
-          fields[j].required, ConstructionProvider.HOST_DECLARATION));
+          fields[j].required, ConstructionProvider.HOST_DECLARATION, fields[j].readonly));
       }
       hostClassLayouts.set('@$external/' + specifier + '/' + name,
         new ClassLayout(new ClassId('@$external/' + specifier, name), layouts));
     });
   }
-  const lowered = lowerProjectModules(registry, ordered, profile, interfaceHash,
-    capabilityRegistryHash, allocator, externalsMap, hostClassLayouts);
+  const emittingEntry = isV16 ? entry : ordered[ordered.length - 1];
+  const lowered = lowerProjectModules(registry, ordered, emittingEntry, profile, interfaceHash,
+    capabilityRegistryHash, allocator, externalsMap, hostClassLayouts, plan.constructionEntries);
+  if (lowered.diagnostics.length > 0) {
+    return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, lowered.diagnostics)
+      + ',"modules":null,"internalError":null}';
+  }
   if (lowered.units === null) {
     return reportStart + '"diagnostics":'
       + emptyDoc + ',"modules":null,"internalError":'
@@ -610,15 +808,31 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
   const hostDeclarations = new Map<string, Map<string, RuntimeDescriptor>>();
   for (let i = 0; i < registry.externalModuleIds().length; i++) {
     const specifier = registry.externalModuleIds()[i];
-    const entry = new Map<string, RuntimeDescriptor>();
-    registry.externalExportTypesOf(specifier).forEach((type: DealType, name: string) => {
-      entry.set(name, ContainerPayloadDescriptors.resultDescriptorOf(type));
-    });
-    hostDeclarations.set(specifier, entry);
+    hostDeclarations.set(specifier, runtimeDeclaredExports(registry.externalExportTypesOf(specifier)));
   }
-  const emission = emitProductionProject(new JsEmissionInput(units, tables, registries,
-    sourceFiles, new ModuleId(isV16 ? entry : ordered[ordered.length - 1]), true, hostDeclarations,
-    hostClassLayouts));
+  let emission: JsProjectEmission;
+  try {
+    emission = emitProductionProject(new JsEmissionInput(units, tables, registries,
+      sourceFiles, new ModuleId(emittingEntry), true, hostDeclarations, hostClassLayouts));
+  } catch (error) {
+    if (!(error instanceof InvalidArtifactPathFailure)) {
+      if (error instanceof Error) { throw error; }
+      throw new Error(String(error));
+    }
+    // ProductionProjectEmission owns projection of this originless structural
+    // artifact rejection. It is not a filesystem/publication failure.
+    const origin = 'ProductionProjectEmission SHARED_EMITTER_COVERAGE (' + error.message + ')';
+    const irVersion = LoweredModuleUnit.FORMAT_VERSION;
+    const diagnostic = CompilerDiagnostic.error(DiagnosticCode.E6005,
+      "Common semantic lowering failed: module '" + emittingEntry
+        + "', capability MODULES, validatorRule SHARED_EMITTER_COVERAGE, semanticProfile " + profile.name
+        + ', irVersion ' + irVersion + ', origin ' + origin, DiagnosticRange.synthetic(''))
+      .withFacts(new DiagnosticFacts('lowering.contract-violation', 'lowering', '', '', [])
+        .withLowering(new LoweringContext(emittingEntry, 'MODULES', 'SHARED_EMITTER_COVERAGE',
+          profile.name, irVersion, origin)));
+    return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, [diagnostic])
+      + ',"modules":null,"internalError":null}';
+  }
   let modulesJson = '[';
   for (let i = 0; i < emission.modules.length; i++) {
     const artifact = emission.modules[i];

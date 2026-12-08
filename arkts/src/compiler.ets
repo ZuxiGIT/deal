@@ -6,7 +6,7 @@
 import {
   Span, StatementNode, ExpressionNode, TypeNode, Block, ClassField, ClassDeclaration,
   Parameter, FunctionDeclaration, VariableDeclaration, ReturnStatement, ElseIfBranch,
-  ElseBlockBranch, IfStatement, WhileStatement, ForOfStatement, BreakStatement,
+  ElseBlockBranch, IfStatement, WhileStatement, ForStatement, ForOfStatement, BreakStatement,
   ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, TryStatement, ThrowStatement, LiteralExpr, IdentifierExpr, BinaryExpr,
   UnaryExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr,
@@ -39,6 +39,7 @@ import { SemanticIdAllocator } from './semantic/ir/id-allocator';
 import { LoweredModuleUnit } from './semantic/ir/lowered-module-unit';
 import { RuntimeDescriptor } from './semantic/ir/runtime-descriptor';
 import { CanonicalJson } from './semantic/ir/canonical-json';
+import { JavaDouble } from './backend/java-double';
 import {
   JsEmissionInput, JsProjectEmission, JsModuleArtifact, JsSourceFile, emitProductionProject
 } from './backend/js-emitter';
@@ -63,6 +64,14 @@ function escapeDump(text: string): string {
       out += '\\n';
     } else if (c === 0x0D) {
       out += '\\r';
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length
+        && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+      out += text.substring(i, i + 2);
+      i++;
+    } else if (c >= 0xd800 && c <= 0xdfff) {
+      // JVM dump printers encode lone UTF-16 units with the UTF-8 encoder's
+      // default '?' replacement. Structured diagnostic JSON escapes them instead.
+      out += '?';
     } else {
       out += String.fromCharCode(c);
     }
@@ -134,8 +143,8 @@ function spanText(sp: Span): string {
     + '/' + sp.startScalarOffset + '-' + sp.endScalarOffset;
 }
 
-// Shared number rendering with the JVM dump (Java Double.toString with the
-// integral ".0" suffix; corpus numbers stay inside the plain-decimal range).
+// ParserDumpMain preserves plain small integral values, even where the
+// emitter's Double.toString uses scientific notation; other values use Java rendering.
 function formatDouble(value: number): string {
   if (Number.isNaN(value)) {
     return 'NaN';
@@ -146,7 +155,7 @@ function formatDouble(value: number): string {
   if (value === Math.trunc(value) && Math.abs(value) < 1e15) {
     return String(Math.trunc(value)) + '.0';
   }
-  return String(value);
+  return JavaDouble.toString(value);
 }
 
 function escapeSexpr(text: string): string {
@@ -173,7 +182,8 @@ function dumpType(type: TypeNode | null): string {
     return '(NamedType' + spanText(type.span) + ' ' + type.name + ')';
   }
   if (type instanceof ArrayTypeNode) {
-    return '(ArrayType' + spanText(type.span) + ' ' + dumpType(type.elementType) + ')';
+    return '(ArrayType' + spanText(type.span) + (type.readonly ? ' readonly=true' : '')
+      + ' ' + dumpType(type.elementType) + ')';
   }
   if (type instanceof NullableType) {
     return '(NullableType' + spanText(type.span) + ' ' + dumpType(type.innerType)
@@ -296,7 +306,8 @@ function dumpStmt(stmt: StatementNode): string {
     for (let i = 0; i < stmt.fields.length; i++) {
       const f = stmt.fields[i];
       out += ' (Field' + spanText(f.span) + ' ' + f.name + ' opt=' + (f.optional ? 'true' : 'false')
-        + ' null=' + (f.nullable ? 'true' : 'false') + ' ' + dumpType(f.type) + ')';
+        + ' null=' + (f.nullable ? 'true' : 'false') + (f.readonly ? ' readonly=true' : '')
+        + ' ' + dumpType(f.type) + ')';
     }
     return out + ')';
   }
@@ -315,7 +326,7 @@ function dumpStmt(stmt: StatementNode): string {
     const typeAnn = stmt.typeAnnotation;
     return '(Let' + spanText(stmt.span) + ' ' + stmt.name + ' '
       + (typeAnn === null ? '-' : dumpType(typeAnn)) + ' '
-      + dumpExpr(stmt.initializer) + ')';
+      + (stmt.initializer === null ? '(Expr?)' : dumpExpr(stmt.initializer)) + ')';
   }
   if (stmt instanceof ReturnStatement) {
     const retExpr = stmt.expr;
@@ -336,6 +347,12 @@ function dumpStmt(stmt: StatementNode): string {
   }
   if (stmt instanceof WhileStatement) {
     return '(While' + spanText(stmt.span) + ' ' + dumpExpr(stmt.condition) + ' ' + dumpStmt(stmt.body) + ')';
+  }
+  if (stmt instanceof ForStatement) {
+    return '(For' + spanText(stmt.span) + ' '
+      + (stmt.initializer === null ? '-' : dumpStmt(stmt.initializer)) + ' '
+      + (stmt.condition === null ? '-' : dumpExpr(stmt.condition)) + ' '
+      + (stmt.update === null ? '-' : dumpExpr(stmt.update)) + ' ' + dumpStmt(stmt.body) + ')';
   }
   if (stmt instanceof ForOfStatement) {
     const forVarType = stmt.varType;

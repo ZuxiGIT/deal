@@ -7,7 +7,7 @@ import { ProgramNode, ExpressionNode, StatementNode, InstanceofExpr } from '../a
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
-  DealType, TypeBoolean, TypeNumber, TypeString, TypeTable, TypeUnknown, TypeVoid,
+  DealType, TypeBoolean, TypeNumber, TypeString, TypeTable, TypeUnknown, TypeVoid, TypeNever,
   TypeFunc, TypeNullable, TypeNull, TypeUndefined, TypeClass, Types
 } from '../types/types';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
@@ -20,7 +20,7 @@ import { ModuleClassification } from './name-resolver';
 import { CanonicalModuleIdentity } from '../identity/identity';
 import {
   TypeNode, NamedType, ArrayTypeNode, NullableType, ExportDeclaration,
-  ClassDeclaration, FunctionDeclaration, ClassField
+  ClassDeclaration, FunctionDeclaration, ClassField, FunctionTypeNode
 } from '../ast/nodes';
 import {
   CanonicalClassIdentity, ModuleIdentityExternal
@@ -210,7 +210,7 @@ export class HostDeclModuleResolver implements ModuleResolver {
         const fields: ClassField[] = [];
         for (let j = 0; j < cd.fields.length; j++) {
           fields.push(new ClassField(cd.fields[j].span, cd.fields[j].name,
-            cd.fields[j].optional, cd.fields[j].nullable, cd.fields[j].type));
+            cd.fields[j].optional, cd.fields[j].nullable, cd.fields[j].type, cd.fields[j].readonly));
         }
         const symbol = new ClassSymbol(cd.name, fields, modulePath,
           HostDeclModuleResolver.externalIdentity(modulePath, cd.name), cd.span.range());
@@ -269,6 +269,9 @@ export class HostDeclModuleResolver implements ModuleResolver {
       if (name === 'Record<string, unknown>') {
         return TypeTable.INSTANCE;
       }
+      if (name === 'Record<string, string>') {
+        return TypeTable.STRING;
+      }
       if (name === 'unknown') {
         return TypeUnknown.INSTANCE;
       }
@@ -278,15 +281,26 @@ export class HostDeclModuleResolver implements ModuleResolver {
       if (name === 'void') {
         return TypeVoid.INSTANCE;
       }
+      if (name === 'never') {
+        return TypeNever.INSTANCE;
+      }
       const symbol = classes.get(name);
       if (symbol !== undefined) {
         return Types.classType(name, symbol.identity, symbol.modulePath);
       }
       return TypeUnknown.INSTANCE;
     }
+    if (typeNode instanceof FunctionTypeNode) {
+      const parameters: DealType[] = [];
+      for (const parameter of typeNode.params) {
+        parameters.push(HostDeclModuleResolver.resolveDeclType(parameter.type, classes));
+      }
+      return new TypeFunc(parameters,
+        HostDeclModuleResolver.resolveDeclType(typeNode.returnType, classes), typeNode.isAsync);
+    }
     if (typeNode instanceof ArrayTypeNode) {
       return Types.array(HostDeclModuleResolver.resolveDeclType(
-        (typeNode as ArrayTypeNode).elementType, classes));
+        (typeNode as ArrayTypeNode).elementType, classes), typeNode.readonly);
     }
     if (typeNode instanceof NullableType) {
       return new TypeNullable(HostDeclModuleResolver.resolveDeclType(

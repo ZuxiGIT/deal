@@ -74,8 +74,8 @@ export class ConstructKind {
     'allocation, initializer, boundary, initialization',
     [SemanticOpKind.BINDING_ALLOC, SemanticOpKind.BINDING_INIT, SemanticOpKind.BOUNDARY]);
   static readonly RETURN_EXPRESSION_STATEMENT: ConstructKind = new ConstructKind('RETURN_EXPRESSION_STATEMENT',
-    'RETURN (D13) or DISCARD',
-    [SemanticOpKind.RETURN, SemanticOpKind.DISCARD]);
+    'RETURN, DISCARD, or UNREACHABLE',
+    [SemanticOpKind.RETURN, SemanticOpKind.DISCARD, SemanticOpKind.UNREACHABLE]);
   static readonly IF_WHILE_FOR_FOR_OF: ConstructKind = new ConstructKind('IF_WHILE_FOR_FOR_OF',
     'BRANCH, LOOP, or FOR_EACH',
     [SemanticOpKind.BRANCH, SemanticOpKind.LOOP, SemanticOpKind.FOR_EACH]);

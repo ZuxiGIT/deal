@@ -45,7 +45,6 @@ export class CanonicalStr extends CanonicalValue {
     if (value === null) {
       throw new Error('value must not be null');
     }
-    CanonicalJson.requireUnicodeScalars(value);
     this.value = value;
   }
 }
@@ -76,7 +75,6 @@ export class CanonicalEntry {
     if (key === null) {
       throw new Error('key must not be null');
     }
-    CanonicalJson.requireUnicodeScalars(key);
     if (value === null) {
       throw new Error('value must not be null');
     }
@@ -287,7 +285,10 @@ export class CanonicalJson {
         esc = '\\r';
       } else if (cp === 0x09) {
         esc = '\\t';
-      } else if (cp < 0x20) {
+      } else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length
+          && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdfff) {
+        i++; // Keep paired UTF-16 units together in the unchanged output run.
+      } else if (cp < 0x20 || cp >= 0xd800 && cp <= 0xdfff) {
         esc = '\\u' + ('000' + cp.toString(16)).slice(-4);
       }
       if (esc !== null) {

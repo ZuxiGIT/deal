@@ -144,6 +144,7 @@ export class FailurePolicyId {
   static readonly NO_DEAL_FAILURE: FailurePolicyId = new FailurePolicyId('NO_DEAL_FAILURE');
   static readonly TYPE_DESCRIPTOR: FailurePolicyId = new FailurePolicyId('TYPE_DESCRIPTOR');
   static readonly ARRAY_ELEMENT_DESCRIPTOR: FailurePolicyId = new FailurePolicyId('ARRAY_ELEMENT_DESCRIPTOR');
+  static readonly ARRAY_PRESENT_ELEMENT: FailurePolicyId = new FailurePolicyId('ARRAY_PRESENT_ELEMENT');
   static readonly ARRAY_READ_INDEX_THEN_DESCRIPTOR: FailurePolicyId = new FailurePolicyId('ARRAY_READ_INDEX_THEN_DESCRIPTOR');
   static readonly ARRAY_WRITE_BOUNDS_THEN_ELEMENT: FailurePolicyId = new FailurePolicyId('ARRAY_WRITE_BOUNDS_THEN_ELEMENT');
   static readonly ARRAY_DELETE_BOUNDS: FailurePolicyId = new FailurePolicyId('ARRAY_DELETE_BOUNDS');

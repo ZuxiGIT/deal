@@ -125,7 +125,7 @@ export class UiDealGenerator {
           + '(state: app.' + this.program.rootStateType + ', action: UiAction): '
           + (isAsync ? 'Promise<UiAction>' : 'UiAction') + ' { let value: app.'
           + name + ' | undefined = action.nominal' + this.actionIds.get(name)
-          + '; if (value === undefined) { throw { code: "UI3002", '
+          + '; if (value === undefined) { throw { name: "UI3002", '
           + 'message: "Missing action" }; } else { let result: app.'
           + handler.returnType + ' = ' + (isAsync ? 'await ' : '') + 'app.'
           + handler.name + '(state, value); return { slot: -1, nominal'
@@ -139,14 +139,14 @@ export class UiDealGenerator {
         out += 'export function bridgeEffectFailure' + id + '(state: app.'
           + this.program.rootStateType + ', action: UiAction, message: string): UiAction '
           + '{ let value: app.' + name + ' | undefined = action.nominal'
-          + this.actionIds.get(name) + '; if (value === undefined) { throw { code: '
+          + this.actionIds.get(name) + '; if (value === undefined) { throw { name: '
           + '"UI3002", message: "Missing action" }; } else { let result: app.'
           + handler.returnType + ' = app.' + handler.name
           + '(state, value, message); return { slot: -1, nominal'
           + this.actionIds.get(handler.returnType) + ': result }; } }\n';
       });
     }
-    out += 'export function main(): null { return null; }\n';
+    out += 'export function main(): void { return; }\n';
     let augmentation = '';
     this.program.views.forEach((view: View) => {
       const scope = new Map<string, TypeRef>();
@@ -438,7 +438,7 @@ export class UiDealGenerator {
         + '; if (valid' + id + ' !== undefined) { matches = matches + 1; }\n';
     });
     text += '  let routeValue: actions.Route = route(action); if (matches !== 1 || '
-      + 'routeValue.actionId < 0) { throw { code: "UI3004", message: "Malformed '
+      + 'routeValue.actionId < 0) { throw { name: "UI3004", message: "Malformed '
       + 'nominal action" }; } return routeValue;\n}\n\n'
       + 'export function nextState(state: app.' + this.program.rootStateType
       + ', action: UiAction): app.' + this.program.rootStateType + ' {\n'
@@ -449,15 +449,15 @@ export class UiDealGenerator {
       const handler = this.program.updates.get(name) as Handler;
       text += (first ? '  if' : '  else if') + ' (routeValue.updateId === ' + id
         + ') { let value: app.' + name + ' | undefined = action.nominal' + id
-        + '; if (value === undefined) { throw { code: "UI3002", message: "Missing '
+        + '; if (value === undefined) { throw { name: "UI3002", message: "Missing '
         + 'nominal action" }; } else { candidate = app.' + handler.name
         + '(state, value); } }\n';
       first = false;
     });
     if (first) {
-      text += '  throw { code: "UI3001", message: "Unknown closed action" };\n';
+      text += '  throw { name: "UI3001", message: "Unknown closed action" };\n';
     } else {
-      text += '  else { throw { code: "UI3001", message: "Unknown closed action" }; }\n';
+      text += '  else { throw { name: "UI3001", message: "Unknown closed action" }; }\n';
     }
     text += '  return candidate;\n}\n\n'
       + 'export function transitionFromCandidate(candidate: app.'
@@ -481,7 +481,7 @@ export class UiDealGenerator {
       const id = this.actionIds.get(name) as number;
       text += (first ? '  if' : '  else if') + ' (routeValue.actionId === ' + id
         + ') { let value: app.' + name + ' | undefined = action.nominal' + id
-        + '; if (value === undefined) { throw { code: "UI3002", message: "Missing '
+        + '; if (value === undefined) { throw { name: "UI3002", message: "Missing '
         + 'nominal action" }; } else { let command: app.EffectCommand = app.'
         + handler.name + '(state, value); return { operation: command.operation, key: '
         + 'command.key, delayMillis: command.delayMillis, cancellationMode: '

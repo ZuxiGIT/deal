@@ -39,6 +39,7 @@ export class TokenType {
 
   // -- Literals --
   static readonly NUMBER_LITERAL: TokenType = new TokenType('NUMBER_LITERAL');
+  static readonly REJECTED_BIGINT: TokenType = new TokenType('REJECTED_BIGINT');
   static readonly STRING_LITERAL: TokenType = new TokenType('STRING_LITERAL');
   static readonly TEMPLATE_LITERAL: TokenType = new TokenType('TEMPLATE_LITERAL');
 
@@ -52,6 +53,12 @@ export class TokenType {
   static readonly DECREMENT: TokenType = new TokenType('DECREMENT');
   static readonly STAR: TokenType = new TokenType('STAR');
   static readonly SLASH: TokenType = new TokenType('SLASH');
+  static readonly PERCENT: TokenType = new TokenType('PERCENT');
+  static readonly PLUS_ASSIGN: TokenType = new TokenType('PLUS_ASSIGN');
+  static readonly MINUS_ASSIGN: TokenType = new TokenType('MINUS_ASSIGN');
+  static readonly STAR_ASSIGN: TokenType = new TokenType('STAR_ASSIGN');
+  static readonly SLASH_ASSIGN: TokenType = new TokenType('SLASH_ASSIGN');
+  static readonly PERCENT_ASSIGN: TokenType = new TokenType('PERCENT_ASSIGN');
 
   static readonly EQ_STRICT: TokenType = new TokenType('EQ_STRICT');
   static readonly NEQ_STRICT: TokenType = new TokenType('NEQ_STRICT');
@@ -73,6 +80,7 @@ export class TokenType {
 
   static readonly DOT: TokenType = new TokenType('DOT');
   static readonly QUESTION: TokenType = new TokenType('QUESTION');
+  static readonly COALESCE: TokenType = new TokenType('COALESCE');
   static readonly COLON: TokenType = new TokenType('COLON');
   static readonly SEMICOLON: TokenType = new TokenType('SEMICOLON');
   static readonly COMMA: TokenType = new TokenType('COMMA');

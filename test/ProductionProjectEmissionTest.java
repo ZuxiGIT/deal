@@ -3942,8 +3942,15 @@ public class ProductionProjectEmissionTest {
             """;
         try (PublishedEmitter nonentry = publishedEmitter(Backend.LUAJIT, libMain, CONSOLE_EMITTER_APP)) {
             for (ModuleId module : List.of(LIB, new ModuleId("app"))) {
-                checkEq(1L, nonentry.lowering().project().modules().get(module).ops().stream()
-                    .filter(op -> op.kind() == SemanticOpKind.ENTRY_INVOKE).count(), "nonvacuous main delegation " + module);
+                checkEq(module.equals(new ModuleId("app")) ? 1L : 0L,
+                    nonentry.lowering().project().modules().get(module).ops().stream()
+                        .filter(op -> op.kind() == SemanticOpKind.ENTRY_INVOKE).count(),
+                    "only selected main has entry delegation " + module);
+                checkEq(module.equals(LIB) ? 1L : 0L,
+                    nonentry.lowering().project().modules().get(module).ops().stream()
+                        .filter(op -> op.payload() instanceof KindPayload.ExternalEntryPayload external
+                            && external.exportName().equals("main")).count(),
+                    "ordinary library main retains its external-call identity " + module);
             }
             checkEq(1, countOccurrences(nonentry.source(), "\"START\", \"ENTRY_INVOKE\""), "only entry delegation emitted");
             assertEmitterRun("non-entry main skipped", runPublished(nonentry, null), 0, "PROBE|MAIN-ONCE\n");

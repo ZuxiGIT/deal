@@ -20,8 +20,25 @@ const { DiagnosticTransportV3 } = require('./src/diagnostics/diagnostic-transpor
 const { Lexer } = require('./src/lexer/lexer.ets');
 const { Parser } = require('./src/parser/parser.ets');
 const { ModuleShapeValidator } = require('./src/project/module-shape.ets');
+const { ModuleDependencyOrder } = require('./src/project/dependency-order.ets');
 const { ExportDeclaration, ClassDeclaration, ImportDeclaration } = require('./src/ast/nodes.ets');
 const read = file => fs.readFileSync(file, 'utf8');
+// JVM plaintext dump stdout uses the UTF-8 encoder's '?' replacement for lone
+// UTF-16 units. Keep this transport behavior separate from structured JSON.
+function encodePlaintextDump(text) {
+  let encoded = '';
+  for (let index = 0; index < text.length; index++) {
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < text.length
+        && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) {
+      encoded += text.substring(index, index + 2);
+      index++;
+    } else {
+      encoded += unit >= 0xd800 && unit <= 0xdfff ? '?' : text[index];
+    }
+  }
+  return Buffer.from(encoded, 'utf8');
+}
 const { publishArtifacts, reason: ioReason } = require('./host-publication.cjs');
 const { OperationalDiagnostic } = require('./src/diagnostics/operational-diagnostic.ets');
 function writeDiagnostics(file, text) {
@@ -395,15 +412,12 @@ function discoverProject(entry, roots, externals, projectRoot) {
       }
       const resolved = discoverImport(statement, file, roots, externals);
       if (typeof resolved === 'string') {
-        // Externals are authoritative declarations, not project implementation
-        // modules. The registry already indexes them by their raw specifier.
+        // Retain every resolved edge, including authoritative declarations:
+        // a declaration can itself reach an implementation dependency.
         const lexical = path.resolve(resolved);
-        const targetIsExternal = Object.values(externals).includes(fs.realpathSync(lexical));
-        if (!targetIsExternal) {
-          let targetCanonical = lexical;
-          try { targetCanonical = fs.realpathSync(lexical); } catch (error) {}
-          imports.set(statement.modulePath, targetCanonical);
-        }
+        let targetCanonical = lexical;
+        try { targetCanonical = fs.realpathSync(lexical); } catch (error) {}
+        imports.set(statement.modulePath, targetCanonical);
         // Keep declaration files in the discovery queue so their own relative
         // imports receive the same diagnostics as the JVM traversal.
         pending.push(lexical);
@@ -577,7 +591,9 @@ function projectInput(entryArgument, output) {
       externals[externalSpecifier] = graph.sources.get(file);
       continue;
     }
-    const selected = selectedProjectRoot(file, rootCandidates);
+    // ModuleIdentityResolver.classify consumes the canonical source, while
+    // CompilationOrchestrator.modulePathFor retains the lexical wiring path.
+    const selected = selectedProjectRoot(canonicalFile, rootCandidates);
     const id = projectModuleId(file, selected, manifestBytes);
     const previous = idToFile.get(id);
     if (previous !== undefined && previous !== file) {
@@ -591,40 +607,51 @@ function projectInput(entryArgument, output) {
     discoveryOrder.push(id);
     if (selected !== null) {
       moduleIdentityRoots[id] = { configuredText: selected.text, normalizedPath: selected.path };
+      if (canonicalFile !== file) {
+        const relative = path.relative(selected.path, canonicalFile);
+        moduleIdentityRoots[id].relativeComponents = relative.length === 0
+          ? [path.basename(canonicalFile)] : relative.split(path.sep);
+      }
     }
   }
   const resolvedImportTargets = Object.create(null);
   for (const [file, imports] of graph.edges) {
-    const importerId = fileToId.get(file);
+    const importerId = fileToId.get(file) ?? seenDeclarations.get(fs.realpathSync(file));
     if (importerId === undefined) continue;
     resolvedImportTargets[importerId] = Object.create(null);
     for (const [raw, targetFile] of imports) {
-      const targetId = fileToId.get(targetFile);
+      const targetId = fileToId.get(targetFile) ?? seenDeclarations.get(targetFile);
       if (targetId !== undefined) resolvedImportTargets[importerId][raw] = targetId;
     }
   }
+  const dependencyNodes = Array.from(graph.files);
+  // SourceModuleResolver.publish memoizes physical identity but retains the
+  // first resolved lexical location. Discovery has already chosen that one
+  // representative; edges must name it, not an undiscovered realpath spelling.
+  const representatives = new Map();
+  for (const file of dependencyNodes) {
+    representatives.set(fs.realpathSync(file), file);
+  }
+  const dependencyEdges = Object.create(null);
   const dependencies = new Map();
-  for (const importerId of Object.keys(resolvedImportTargets)) {
-    dependencies.set(importerId, new Set(Object.values(resolvedImportTargets[importerId])));
-  }
-  const moduleCheckOrder = [];
-  const admitted = new Set();
-  let madeProgress = true;
-  while (madeProgress) {
-    madeProgress = false;
-    for (const id of discoveryOrder) {
-      if (admitted.has(id)) continue;
-      const deps = dependencies.get(id) || new Set();
-      if (Array.from(deps).every(dependency => admitted.has(dependency))) {
-        admitted.add(id);
-        moduleCheckOrder.push(id);
-        madeProgress = true;
+  for (const [file, imports] of graph.edges) {
+    const targets = Array.from(imports.values(), canonical => {
+      const representative = representatives.get(canonical);
+      if (representative === undefined) {
+        throw Error('Resolved dependency missing from discovered graph: ' + canonical);
       }
-    }
+      return representative;
+    });
+    dependencyEdges[file] = targets;
+    dependencies.set(file, targets);
   }
-  for (const id of discoveryOrder) {
-    if (!admitted.has(id)) moduleCheckOrder.push(id);
-  }
+  // Cycles are diagnosed by the pure compiler before checking/allocation,
+  // with entry-validation diagnostics retained. Do not Kahn-order a cyclic
+  // graph or replace its source diagnostic with a host exception.
+  const completeOrder = ModuleDependencyOrder.importCycles(dependencyNodes, dependencies).length > 0
+    ? [] : ModuleDependencyOrder.initializationOrder(dependencyNodes, dependencies);
+  const moduleCheckOrder = completeOrder.map(file => fileToId.get(file))
+    .filter(id => id !== undefined);
   const entryId = fileToId.get(entryReal);
   if (entryId === undefined) {
     throw Error('Entry module missing from discovered graph: ' + entryReal);
@@ -644,7 +671,19 @@ function projectInput(entryArgument, output) {
     externalSourceFiles: externalSourceFiles,
     resolvedImportTargets: resolvedImportTargets,
     moduleIdentityRoots: moduleIdentityRoots,
-    moduleCheckOrder: moduleCheckOrder
+    moduleCheckOrder: moduleCheckOrder,
+    dependencyGraph: {
+      nodes: dependencyNodes,
+      edges: dependencyEdges,
+      implementations: Object.fromEntries(Array.from(graph.files)
+        .filter(file => fileToId.has(file)).map(file => [file, fileToId.get(file)])),
+      declarations: Object.fromEntries(Array.from(graph.files)
+        .filter(file => !fileToId.has(file)).map(file => {
+          let canonical = file;
+          try { canonical = fs.realpathSync(file); } catch (error) {}
+          return [file, seenDeclarations.get(canonical)];
+        }))
+    }
   };
 }
 // Extract the diagnostics JSON value without changing its whitespace/ordering.
@@ -677,7 +716,10 @@ function resolvedOutput(file) {
 
 function main(argv) {
   const [command, ...args] = argv;
-  if (['lex', 'parse', 'check'].includes(command)) { process.stdout.write(runCommand([command, ...args])); return; }
+  if (['lex', 'parse', 'check'].includes(command)) {
+    process.stdout.write(encodePlaintextDump(runCommand([command, ...args])));
+    return;
+  }
   if (command === 'generate-ui') {
     const directory = args[0], framework = {};
     for (const name of ['core', 'store', 'actions', 'effects', 'interaction', 'reconcile', 'session']) framework[name] = read(path.join(root, '../ui/ui', name + '.deal'));

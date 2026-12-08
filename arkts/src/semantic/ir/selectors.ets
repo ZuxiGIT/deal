@@ -21,6 +21,8 @@ export class UnarySelector implements ClosedSelector {
   static readonly NUMBER_TO_STRING: UnarySelector = new UnarySelector('NUMBER_TO_STRING');
   static readonly TYPEOF: UnarySelector = new UnarySelector('TYPEOF');
   static readonly INSTANCEOF: UnarySelector = new UnarySelector('INSTANCEOF');
+  static readonly IS_NULLISH: UnarySelector = new UnarySelector('IS_NULLISH');
+  static readonly NON_NULLISH: UnarySelector = new UnarySelector('NON_NULLISH');
 
   toString(): string {
     return this.name;
@@ -38,6 +40,7 @@ export class BinarySelector implements ClosedSelector {
   static readonly NUMBER_SUB: BinarySelector = new BinarySelector('NUMBER_SUB');
   static readonly NUMBER_MUL: BinarySelector = new BinarySelector('NUMBER_MUL');
   static readonly NUMBER_DIV_IEEE: BinarySelector = new BinarySelector('NUMBER_DIV_IEEE');
+  static readonly NUMBER_REM: BinarySelector = new BinarySelector('NUMBER_REM');
   static readonly NUMBER_EQ: BinarySelector = new BinarySelector('NUMBER_EQ');
   static readonly NUMBER_NE: BinarySelector = new BinarySelector('NUMBER_NE');
   static readonly NUMBER_LT: BinarySelector = new BinarySelector('NUMBER_LT');
@@ -83,6 +86,7 @@ export class ControlSelector {
   static readonly CONDITIONAL: ControlSelector = new ControlSelector('CONDITIONAL');
   static readonly LOGICAL_AND: ControlSelector = new ControlSelector('LOGICAL_AND');
   static readonly LOGICAL_OR: ControlSelector = new ControlSelector('LOGICAL_OR');
+  static readonly FOR: ControlSelector = new ControlSelector('FOR');
   static readonly WHILE: ControlSelector = new ControlSelector('WHILE');
   static readonly TRY_CATCH: ControlSelector = new ControlSelector('TRY_CATCH');
 
@@ -318,9 +322,17 @@ export class StdlibFunctionId implements ClosedSelector {
   static readonly CONSOLE_ERROR: StdlibFunctionId = new StdlibFunctionId('CONSOLE_ERROR');
   static readonly STRING_LENGTH: StdlibFunctionId = new StdlibFunctionId('STRING_LENGTH');
   static readonly STRING_SUBSTRING: StdlibFunctionId = new StdlibFunctionId('STRING_SUBSTRING');
+  static readonly STRING_SLICE: StdlibFunctionId = new StdlibFunctionId('STRING_SLICE');
+  static readonly STRING_INDEX_OF: StdlibFunctionId = new StdlibFunctionId('STRING_INDEX_OF');
+  static readonly STRING_LAST_INDEX_OF: StdlibFunctionId = new StdlibFunctionId('STRING_LAST_INDEX_OF');
+  static readonly STRING_TO_LOWER_CASE: StdlibFunctionId = new StdlibFunctionId('STRING_TO_LOWER_CASE');
+  static readonly STRING_TO_UPPER_CASE: StdlibFunctionId = new StdlibFunctionId('STRING_TO_UPPER_CASE');
   static readonly STRING_CONTAINS: StdlibFunctionId = new StdlibFunctionId('STRING_CONTAINS');
   static readonly STRING_STARTS_WITH: StdlibFunctionId = new StdlibFunctionId('STRING_STARTS_WITH');
   static readonly STRING_ENDS_WITH: StdlibFunctionId = new StdlibFunctionId('STRING_ENDS_WITH');
+  static readonly STRING_INCLUDES_POSITION: StdlibFunctionId = new StdlibFunctionId('STRING_INCLUDES_POSITION');
+  static readonly STRING_STARTS_WITH_POSITION: StdlibFunctionId = new StdlibFunctionId('STRING_STARTS_WITH_POSITION');
+  static readonly STRING_ENDS_WITH_POSITION: StdlibFunctionId = new StdlibFunctionId('STRING_ENDS_WITH_POSITION');
   static readonly STRING_REPLACE: StdlibFunctionId = new StdlibFunctionId('STRING_REPLACE');
   static readonly STRING_SPLIT: StdlibFunctionId = new StdlibFunctionId('STRING_SPLIT');
   static readonly STRING_TRIM: StdlibFunctionId = new StdlibFunctionId('STRING_TRIM');
@@ -332,6 +344,11 @@ export class StdlibFunctionId implements ClosedSelector {
   static readonly MATH_CEIL: StdlibFunctionId = new StdlibFunctionId('MATH_CEIL');
   static readonly MATH_SQRT: StdlibFunctionId = new StdlibFunctionId('MATH_SQRT');
   static readonly MATH_ABS_NUMBER: StdlibFunctionId = new StdlibFunctionId('MATH_ABS_NUMBER');
+  static readonly MATH_MIN: StdlibFunctionId = new StdlibFunctionId('MATH_MIN');
+  static readonly MATH_MAX: StdlibFunctionId = new StdlibFunctionId('MATH_MAX');
+  static readonly MATH_ROUND: StdlibFunctionId = new StdlibFunctionId('MATH_ROUND');
+  static readonly MATH_POW: StdlibFunctionId = new StdlibFunctionId('MATH_POW');
+  static readonly ARRAY_IS_ARRAY: StdlibFunctionId = new StdlibFunctionId('ARRAY_IS_ARRAY');
   static readonly NUMBER_IS_FINITE: StdlibFunctionId = new StdlibFunctionId('NUMBER_IS_FINITE');
   static readonly NUMBER_IS_NAN: StdlibFunctionId = new StdlibFunctionId('NUMBER_IS_NAN');
   static readonly TIME_NOW_MILLIS: StdlibFunctionId = new StdlibFunctionId('TIME_NOW_MILLIS');

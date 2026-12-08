@@ -1220,7 +1220,8 @@ public final class SemanticLowerer {
                 ownInterface, comparisonFacts, headAdmission, ahead,
                 inProjectFactoryFacts, inProjectProviderFacts,
                 providerConstructionEntries, declaredParameterAnnotations,
-                projectAmbiguousClassIds, jsonPlanFacts, dependencyLayouts);
+                projectAmbiguousClassIds, jsonPlanFacts, dependencyLayouts,
+                checkedProject.entryModule());
             if (lowered.hasErrors()) {
                 return projectFailureResult(lowered.diagnostics());
             }
@@ -1409,11 +1410,12 @@ public final class SemanticLowerer {
             Map<ModuleId, DeclaredParameterAnnotations> declaredParameterAnnotations,
             java.util.Set<ClassId> projectAmbiguousClassIds,
             JsonPlanFacts jsonPlanFacts,
-            ClassConstructionValidator.JsonSchemaContext dependencyLayouts) {
+            ClassConstructionValidator.JsonSchemaContext dependencyLayouts,
+            ModuleId selectedEntry) {
         ModuleLowerer lowerer = new ModuleLowerer(module.moduleId(), module.sourceId(),
             module.checks(), allocator, true, true, true, false, false, false,
             module.ast().span(), true, true, ownInterface,
-            Map.copyOf(sharedFactories));
+            Map.copyOf(sharedFactories), module.moduleId().equals(selectedEntry));
         lowerer.setDeclaredParameterAnnotations(declaredParameterAnnotations);
         lowerer.setModuleImports(module.imports());
         lowerer.setRegistrationSeeds(seeds);
@@ -2401,6 +2403,7 @@ public final class SemanticLowerer {
     public static final class ModuleLowerer {
 
         private final ModuleId module;
+        private final boolean selectedEntry;
         private final String sourceId;
         private final CheckResult checks;
         private final SemanticIdAllocator ids;
@@ -3159,7 +3162,22 @@ public final class SemanticLowerer {
                              boolean fullProgram, boolean classCore,
                              deal.semantic.ir.ExternalModuleInterface ownInterface,
                              Map<ClassId, SharedFactoryFacts> sharedFactories) {
+            // Compatibility: isolated full-program APIs select their sole module.
+            this(module, sourceId, checks, ids, bindingCore, closureCore, groupCore,
+                proofAnalysis, creationRuleAnalysis, shapeMapAnalysis, programSpan,
+                fullProgram, classCore, ownInterface, sharedFactories, true);
+        }
 
+        public ModuleLowerer(ModuleId module, String sourceId, CheckResult checks,
+                             SemanticIdAllocator ids, boolean bindingCore,
+                             boolean closureCore, boolean groupCore,
+                             boolean proofAnalysis, boolean creationRuleAnalysis,
+                             boolean shapeMapAnalysis, Span programSpan,
+                             boolean fullProgram, boolean classCore,
+                             deal.semantic.ir.ExternalModuleInterface ownInterface,
+                             Map<ClassId, SharedFactoryFacts> sharedFactories,
+                             boolean selectedEntry) {
+            this.selectedEntry = selectedEntry;
             this.module = Objects.requireNonNull(module, "module must not be null");
             this.sourceId = Objects.requireNonNull(sourceId, "sourceId must not be null");
             this.checks = Objects.requireNonNull(checks, "checks must not be null");
@@ -3825,7 +3843,7 @@ public final class SemanticLowerer {
                             bodyBlock, signature, returnBoundaryOpId, callSiteOpId,
                             parameterTypeSpans(function.params()));
                         if (e7Calls && isExported(function.name())
-                                && !"main".equals(function.name())) {
+                                && !isSelectedEntryMain(function.name())) {
                             // The exported function's reserved shape op
                             // identity (its EXTERNAL_ENTRY or
                             // CALLBACK_INVOKE op) — the RETURN ops'
@@ -11646,7 +11664,7 @@ public final class SemanticLowerer {
                     continue;
                 }
                 emitExportPublish(name, context);
-                if ("main".equals(name)) {
+                if (isSelectedEntryMain(name)) {
                     // The ENTRY_INVOKE delegation owns main's single
                     // invocation shape; no EXTERNAL_ENTRY/CALLBACK_INVOKE
                     // record for the entry function.
@@ -11868,7 +11886,16 @@ public final class SemanticLowerer {
          * main's call site. {@code delegatedFrom} is the caller's
          * message clause naming the delegation site.
          */
+        private boolean isSelectedEntryMain(String name) {
+            return selectedEntry && "main".equals(name) && isExported(name);
+        }
+
         private FunctionContext entryMainForDelegation(String delegatedFrom) {
+            // Pre-E7 isolated carrier slices have no export facts and retain
+            // their module-init main call. E7/project startup requires an export.
+            if (!selectedEntry || (e7Calls && !isSelectedEntryMain("main"))) {
+                return null;
+            }
             FunctionContext main = moduleFunctionContexts.get("main");
             if (main == null) {
                 return null;

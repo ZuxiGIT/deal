@@ -214,8 +214,10 @@ export class FieldInterface {
   readonly declaredType: string;
   readonly optional: boolean;
   readonly nullable: boolean;
+  readonly readonly: boolean;
 
-  constructor(name: string, declaredType: string, optional: boolean, nullable: boolean) {
+  constructor(name: string, declaredType: string, optional: boolean, nullable: boolean,
+              readonly: boolean = false) {
     if (name === null) {
       throw new Error('name must not be null');
     }
@@ -226,6 +228,7 @@ export class FieldInterface {
     this.declaredType = declaredType;
     this.optional = optional;
     this.nullable = nullable;
+    this.readonly = readonly;
   }
 
   toCanonicalJson(): CanonicalValue {
@@ -233,7 +236,8 @@ export class FieldInterface {
       CanonicalJson.e('name', CanonicalJson.str(this.name)),
       CanonicalJson.e('declaredType', CanonicalJson.str(this.declaredType)),
       CanonicalJson.e('optional', CanonicalJson.bool(this.optional)),
-      CanonicalJson.e('nullable', CanonicalJson.bool(this.nullable))
+      CanonicalJson.e('nullable', CanonicalJson.bool(this.nullable)),
+      CanonicalJson.e('readonly', CanonicalJson.bool(this.readonly))
     ]);
   }
 }

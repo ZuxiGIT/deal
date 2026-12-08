@@ -1,6 +1,7 @@
 // JS emitter — port of deal.codegen.js.JsSemanticEmitter: the JavaScript
 // semantic-IR renderer (byte-parity target).
 
+import { JavaDouble } from './java-double';
 import {
   BindingId, BlockId, ClassFactoryId, ClassId, FunctionId, ModuleId, OpId, ValueId
 } from '../semantic/ir/ids';
@@ -17,7 +18,9 @@ import {
 } from '../semantic/ir/scalar-value';
 import {
   KindPayload, ConstPayload, UnaryPayload, BinaryPayload, StringConcatPayload,
-  ArrayNewPayload, TableNewPayload, ArrayLengthPayload, MemberReadPayload,
+  ArrayNewPayload, TableNewPayload, ArrayLengthPayload, ObjectKeysPayload, ArrayElementGetPayload, ArrayHasPayload, ArrayJoinPayload,
+  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload,
+  MemberReadPayload,
   MemberWritePayload, MemberDeletePayload, IndexNormalizePayload, IndexReadPayload,
   IndexWritePayload, IndexDeletePayload, OptionalReadPayload, HasFieldPayload,
   BoundaryPayload, BindingAllocPayload, BindingInitPayload, BindingLoadPayload,
@@ -94,6 +97,7 @@ export class JsModuleArtifact {
     if (mappings === null) {
       throw new Error('mappings must not be null');
     }
+    JsProjectEmission.requireStagerRelativePath(artifactRelativePath);
     this.moduleId = moduleId;
     this.artifactRelativePath = artifactRelativePath;
     this.source = source;
@@ -112,8 +116,40 @@ export class JsProjectEmission {
     if (modules === null) {
       throw new Error('modules must not be null');
     }
+    JsProjectEmission.requireStagerRelativePath(entryArtifactRelativePath);
     this.entryArtifactRelativePath = entryArtifactRelativePath;
     this.modules = modules.slice();
+  }
+
+  static requireStagerRelativePath(path: string): void {
+    if (path.length === 0) {
+      throw new InvalidArtifactPathFailure('a stager-relative artifact path must not be empty');
+    }
+    if (path.startsWith('/') || path.startsWith('\\') || path.includes('\\') || path.includes('\0')) {
+      throw new InvalidArtifactPathFailure("the artifact path '" + path
+        + "' is not a stager-relative path: a relative '/' separated spelling inside the output root is required");
+    }
+    if (path.endsWith('/')) {
+      throw new InvalidArtifactPathFailure("the artifact path '" + path + "' names a directory, not an artifact");
+    }
+    if (path.length >= 2 && path.charAt(1) === ':') {
+      throw new InvalidArtifactPathFailure("the artifact path '" + path
+        + "' carries a drive-letter prefix and is not a stager-relative path");
+    }
+    const segments = path.split('/');
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i];
+      if (segment.length === 0 || segment === '.' || segment === '..') {
+        throw new InvalidArtifactPathFailure("the artifact path '" + path + "' carries the invalid segment '"
+          + segment + "': artifact paths are canonical relative paths inside the output root");
+      }
+    }
+  }
+}
+
+export class InvalidArtifactPathFailure extends Error {
+  constructor(message: string) {
+    super(message);
   }
 }
 
@@ -182,7 +218,7 @@ export class JsEmitterSession {
       if (l.name !== r.name
           || l.required !== r.required
           || l.descriptor.canonicalSpecText() !== r.descriptor.canonicalSpecText()
-          || l.constructionProvider.name !== r.constructionProvider.name) {
+          || l.constructionProvider.name !== r.constructionProvider.name || l.readonly !== r.readonly) {
         return false;
       }
     }
@@ -201,7 +237,7 @@ export class JsEmitterSession {
   private readonly producerByValue = new Map<number, SemanticOp>();
   private readonly importKinds = new Map<string, ModuleImportKind>();
   private readonly stdlibSurfaces = new Map<string, string>();
-  private readonly hostOccurrences = new Map<ModuleId, BindingId>();
+  private readonly hostOccurrences = new Map<string, BindingId>();
   private readonly closureBindings = new Map<number, string>();
   private readonly functions = new Map<number, LoweredFunction>();
   private readonly functionParameters = new Map<number, BindingId[]>();
@@ -240,7 +276,29 @@ export class JsEmitterSession {
       }
       this.registerUnit(unit);
     });
+    this.markNonEntryModuleDelegations();
     this.sourceMapRecorder = input.sourceMap ? new SourceMapRecorder(this.displaySourceNames()) : null;
+  }
+
+  private markNonEntryModuleDelegations(): void {
+    this.units.forEach((unit: LoweredModuleUnit, module: ModuleId) => {
+      if (module.path === this.input.entryModule.path) {
+        return;
+      }
+      for (let i = 0; i < unit.ops.length; i++) {
+        const op = unit.ops[i];
+        if (op.kind.name !== 'ENTRY_INVOKE') {
+          continue;
+        }
+        this.skippedOps.add(op.opId);
+        for (let j = 0; j < unit.ops.length; j++) {
+          const candidate = unit.ops[j];
+          if (candidate.origin.parentOpId === op.opId) {
+            this.skippedOps.add(candidate.opId);
+          }
+        }
+      }
+    });
   }
 
   private displaySourceNames(): Map<ModuleId, string> {
@@ -314,12 +372,6 @@ export class JsEmitterSession {
         if (!this.importKinds.has(importPayload.resolvedModule.path)) {
           this.importKinds.set(importPayload.resolvedModule.path, importPayload.kind);
         }
-        if (importPayload.kind === ModuleImportKind.HOST
-            && importPayload.aliasCells.length > 0
-            && !this.hostOccurrences.has(importPayload.resolvedModule)) {
-          this.hostOccurrences.set(importPayload.resolvedModule,
-            importPayload.aliasCells[0]);
-        }
       }
     }
     unit.functions.forEach((fn: LoweredFunction, id: FunctionId) => {
@@ -388,6 +440,23 @@ export class JsEmitterSession {
     chainIndex.registerChainOperandOwners(this.ownedChildren);
   }
 
+  // HOST occurrences belong to one artifact, in recorded source order. ModuleId
+  // is a value record on the JVM, so group equivalent native keys by path here.
+  private indexArtifactImports(unit: LoweredModuleUnit): void {
+    this.hostOccurrences.clear();
+    for (let i = 0; i < unit.ops.length; i++) {
+      const op = unit.ops[i];
+      if (op.kind.name !== 'MODULE_IMPORT' || !(op.payload instanceof ModuleImportPayload)) {
+        continue;
+      }
+      const payload = op.payload as ModuleImportPayload;
+      if (payload.kind === ModuleImportKind.HOST && payload.aliasCells.length > 0
+          && !this.hostOccurrences.has(payload.resolvedModule.path)) {
+        this.hostOccurrences.set(payload.resolvedModule.path, payload.aliasCells[0]);
+      }
+    }
+  }
+
   private emitModule(module: ModuleId): JsModuleArtifact {
     const unit = this.units.get(module);
     if (unit === undefined) {
@@ -397,6 +466,7 @@ export class JsEmitterSession {
     this.out = [];
     this.line = 1;
     this.indent = 0;
+    this.indexArtifactImports(unit);
     const sourceFile = this.sourceFiles.get(module);
     const displayName = sourceFile === undefined ? module.path : sourceFile.displayName;
     this.emitLine('// Generated by DEAL compiler — JavaScript semantic-IR renderer. DO NOT EDIT.');
@@ -763,6 +833,22 @@ export class JsEmitterSession {
       case 'ARRAY_NEW': this.emitArrayNew(op); break;
       case 'TABLE_NEW': this.emitTableNew(op); break;
       case 'ARRAY_LENGTH': this.emitArrayLength(op); break;
+      case 'ARRAY_ELEMENT_GET': this.emitArrayElementGet(op); break;
+      case 'ARRAY_JOIN': this.emitArrayJoin(op); break;
+      case 'ARRAY_SEARCH': this.emitArraySearch(op); break;
+      case 'ARRAY_CONCAT': this.emitArrayConcat(op); break;
+      case 'ARRAY_SLICE': this.emitArraySlice(op); break;
+      case 'ARRAY_HAS': {
+        const payload = op.payload as ArrayHasPayload;
+        this.emitLine(this.slotOf(op) + ' = $rt.arrayPositionPresent('
+          + JsEmitterSession.slot(payload.arrayValue) + ', '
+          + JsEmitterSession.numeric(JsEmitterSession.slot(payload.index)) + ');');
+        break;
+      }
+      case 'OBJECT_KEYS':
+        this.emitLine(this.slotOf(op) + ' = $rt.objectKeys('
+          + JsEmitterSession.slot((op.payload as ObjectKeysPayload).receiver) + ');');
+        break;
       case 'MEMBER_READ': this.emitMemberRead(op); break;
       case 'MEMBER_WRITE': this.emitMemberWrite(op); break;
       case 'MEMBER_DELETE': this.emitMemberDelete(op); break;
@@ -794,6 +880,9 @@ export class JsEmitterSession {
       case 'BREAK': this.emitBreakContinue(op, true); break;
       case 'CONTINUE': this.emitBreakContinue(op, false); break;
       case 'DISCARD': this.emitDiscard(op); break;
+      case 'UNREACHABLE':
+        this.emitLine('$rt.fail("E8001", "expected never", ' + JsEmitterSession.spanArgs(op) + ', "never", "undefined");');
+        break;
       case 'MODULE_IMPORT': this.emitModuleImport(op); break;
       case 'EXPORT_READ': this.emitExportRead(op); break;
       case 'STDLIB_CALL': this.emitStdlibCall(op); break;
@@ -864,8 +953,14 @@ export class JsEmitterSession {
         + ')';
     } else if (selector === UnarySelector.NUMBER_TO_STRING) {
       expression = 'String(' + JsEmitterSession.numeric(operand) + ')';
-    } else {
+    } else if (selector === UnarySelector.IS_NULLISH) {
+      expression = '(' + operand + ' === null || ' + operand + ' === undefined)';
+    } else if (selector === UnarySelector.NON_NULLISH) {
+      expression = operand;
+    } else if (selector === UnarySelector.NUMBER_NEG) {
       expression = '-' + JsEmitterSession.numeric(operand);
+    } else {
+      throw new Error('unary selector outside the closed emission rows');
     }
     this.emitLine(this.slotOf(op) + ' = ' + expression + ';');
   }
@@ -885,6 +980,8 @@ export class JsEmitterSession {
       expression = '(' + num(left) + ' * ' + num(right) + ')';
     } else if (selector === BinarySelector.NUMBER_DIV_IEEE) {
       expression = '(' + num(left) + ' / ' + num(right) + ')';
+    } else if (selector === BinarySelector.NUMBER_REM) {
+      expression = '(' + num(left) + ' % ' + num(right) + ')';
     } else if (selector === BinarySelector.NUMBER_EQ) {
       expression = '(' + num(left) + ' === ' + num(right) + ')';
     } else if (selector === BinarySelector.BOOLEAN_EQ || selector === BinarySelector.REFERENCE_EQ
@@ -1002,7 +1099,7 @@ export class JsEmitterSession {
     }
     const descriptor = op.resultType as RuntimeDescriptor;
     const valueDescriptor = descriptor instanceof DescTable
-      ? 'unknown' : descriptor.canonicalSpecText();
+      ? descriptor.valueDescriptor.canonicalSpecText() : descriptor.canonicalSpecText();
     expression += '}, ' + JsEmitterSession.jsString(valueDescriptor) + ')';
     this.emitLine(this.slotOf(op) + ' = ' + expression + ';');
   }
@@ -1013,11 +1110,62 @@ export class JsEmitterSession {
       + JsEmitterSession.slot(payload.arrayValue) + ');');
   }
 
+  private emitArrayElementGet(op: SemanticOp): void {
+    const payload = op.payload as ArrayElementGetPayload;
+    this.emitLine(this.slotOf(op) + ' = $rt.arrayElementGet('
+      + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.numeric(JsEmitterSession.slot(payload.index)) + ', '
+      + JsEmitterSession.jsString((op.resultType as RuntimeDescriptor).canonicalSpecText())
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArrayJoin(op: SemanticOp): void {
+    const payload = op.payload as ArrayJoinPayload;
+    this.emitLine(this.slotOf(op) + ' = $rt.arrayJoin('
+      + JsEmitterSession.slot(payload.arrayValue) + ', ' + JsEmitterSession.slot(payload.separator)
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArraySearch(op: SemanticOp): void {
+    const payload = op.payload;
+    if (!(payload instanceof ArraySearchPayload)) {
+      throw new Error('ARRAY_SEARCH requires ArraySearchPayload (producer defect)');
+    }
+    const element = (op.operandTypes[0] as DescArray).element;
+    this.emitLine(this.slotOf(op) + ' = $rt.arraySearch(' + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.slot(payload.value) + ', ' + JsEmitterSession.numeric(JsEmitterSession.slot(payload.fromIndex))
+      + ', ' + payload.includes + ', ' + JsEmitterSession.jsString(element.canonicalSpecText())
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArrayConcat(op: SemanticOp): void {
+    const payload = op.payload;
+    if (!(payload instanceof ArrayConcatPayload)) {
+      throw new Error('ARRAY_CONCAT requires ArrayConcatPayload (producer defect)');
+    }
+    const element = (op.operandTypes[0] as DescArray).element;
+    this.emitLine(this.slotOf(op) + ' = $rt.arrayConcat(' + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.slot(payload.other) + ', ' + JsEmitterSession.jsString(element.canonicalSpecText())
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArraySlice(op: SemanticOp): void {
+    const payload = op.payload;
+    if (!(payload instanceof ArraySlicePayload)) {
+      throw new Error('ARRAY_SLICE requires ArraySlicePayload (producer defect)');
+    }
+    const element = (op.operandTypes[0] as DescArray).element;
+    this.emitLine(this.slotOf(op) + ' = $rt.arraySlice(' + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.numeric(JsEmitterSession.slot(payload.start)) + ', '
+      + JsEmitterSession.numeric(JsEmitterSession.slot(payload.end)) + ', '
+      + JsEmitterSession.jsString(element.canonicalSpecText()) + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
   private emitMemberRead(op: SemanticOp): void {
     const payload = op.payload as MemberReadPayload;
     const target = this.slotOf(op);
-    this.emitLine(target + ' = ' + JsEmitterSession.slot(payload.table) + '.get('
-      + JsEmitterSession.jsString(payload.key) + ');');
+    this.emitLine(target + ' = $rt.tableGet(' + JsEmitterSession.slot(payload.table) + ', '
+      + JsEmitterSession.jsString(payload.key) + ', ' + JsEmitterSession.spanArgs(op) + ');');
     const boundary = this.boundaryChildOf(op);
     if (boundary !== null && !this.defersContextualRead(boundary)) {
       this.emitBoundaryCheck(boundary, target, this.descriptorOf(boundary));
@@ -1026,9 +1174,9 @@ export class JsEmitterSession {
 
   private emitMemberWrite(op: SemanticOp): void {
     const payload = op.payload as MemberWritePayload;
-    this.emitLine(JsEmitterSession.slot(payload.table) + '.set('
+    this.emitLine('$rt.tableSet(' + JsEmitterSession.slot(payload.table) + ', '
       + JsEmitterSession.jsString(payload.key) + ', ' + JsEmitterSession.slot(payload.value)
-      + ');');
+      + ', ' + JsEmitterSession.spanArgs(op) + ');');
   }
 
   private emitMemberDelete(op: SemanticOp): void {
@@ -1052,7 +1200,8 @@ export class JsEmitterSession {
     const target = this.slotOf(op);
     const mode = this.normalizeMode(payload.slot);
     if (mode === IndexMode.TABLE_READ) {
-      this.emitLine(target + ' = $rt.tableGet(' + container + ', ' + index + ');');
+      this.emitLine(target + ' = $rt.tableGet(' + container + ', ' + index + ', '
+        + JsEmitterSession.spanArgs(op) + ');');
     } else {
       const length = this.normalizeLengthSlot(payload.slot);
       this.emitLine('if (!Number.isInteger(' + index + ') || ' + index + ' < 0 || ' + index
@@ -1927,6 +2076,32 @@ export class JsEmitterSession {
     }
     const label = JsEmitterSession.loopLabel(op.opId);
     const condition = JsEmitterSession.slot(payload.condition);
+    if (payload.selector === ControlSelector.FOR) {
+      const copies: string[] = [];
+      for (const binding of payload.perIteration) {
+        this.emitLine('const $seed' + binding.binding.id + ' = '
+          + JsEmitterSession.cell(binding.binding, binding.generation) + ';');
+        copies.push(JsEmitterSession.cell(binding.binding, binding.generation) + ' = $seed' + binding.binding.id);
+      }
+      this.emitLine('let $first' + op.opId.id + ' = true;');
+      this.emitLine(label + ': for (' + (copies.length === 0 ? '' : 'let ' + copies.join(', ')) + '; ; ) {');
+      this.indent++;
+      this.emitLine('if ($first' + op.opId.id + ') { $first' + op.opId.id + ' = false; } else {');
+      this.indent++;
+      if (payload.updateBlock !== null) { this.emitScopedBlock(unit, payload.updateBlock); }
+      this.indent--;
+      this.emitLine('}');
+      if (payload.initBlock !== null) { this.emitScopedBlock(unit, payload.initBlock); }
+      this.emitLine('if (!' + condition + ') break ' + label + ';');
+      this.emitLine('$cont' + op.opId.id + ': {');
+      this.indent++;
+      this.emitScopedBlock(unit, payload.bodyBlock);
+      this.indent--;
+      this.emitLine('}');
+      this.indent--;
+      this.emitLine('}');
+      return;
+    }
     this.emitLine(label + ': while (true) {');
     this.indent++;
     if (payload.initBlock !== null) {
@@ -2022,7 +2197,13 @@ export class JsEmitterSession {
   private emitBreakContinue(op: SemanticOp, isBreak: boolean): void {
     const loopId = isBreak ? (op.payload as BreakPayload).loopId
       : (op.payload as ContinuePayload).loopId;
-    this.emitLine((isBreak ? 'break ' : 'continue ') + JsEmitterSession.loopLabel(loopId) + ';');
+    const target = this.opsById.get(loopId);
+    if (!isBreak && target !== undefined && target.payload instanceof LoopPayload
+        && target.payload.selector === ControlSelector.FOR) {
+      this.emitLine('break $cont' + loopId.id + ';');
+    } else {
+      this.emitLine((isBreak ? 'break ' : 'continue ') + JsEmitterSession.loopLabel(loopId) + ';');
+    }
   }
 
   private emitDiscard(op: SemanticOp): void {
@@ -2165,16 +2346,31 @@ export class JsEmitterSession {
     const payload = op.payload as StdlibCallPayload;
     const row = this.stdlibRowOf(op, payload.function);
     const parameterBoundaries = this.stdlibParamBoundaries(op);
+    if (!(op.resultType instanceof RuntimeDescriptor)
+        || op.resultType.canonicalSpecText() !== row.returnDescriptor.canonicalSpecText()
+        || payload.args.length !== row.parameterDescriptors.length
+        || parameterBoundaries.length !== payload.args.length) {
+      throw new SharedEmissionFailure('the STDLIB_CALL ' + op.opId
+        + ' disagrees with its closed catalog signature (producer defect)');
+    }
     const callArguments: string[] = [];
     for (let i = 0; i < parameterBoundaries.length; i++) {
       const boundary = parameterBoundaries[i];
       const boundaryPayload = boundary.payload as BoundaryPayload;
+      if (boundaryPayload.input !== payload.args[i]
+          || boundaryPayload.descriptor.canonicalSpecText() !== row.parameterDescriptors[i].canonicalSpecText()) {
+        throw new SharedEmissionFailure('the STDLIB_CALL ' + op.opId
+          + ' parameter cell disagrees with argument ' + (i + 1) + ' (producer defect)');
+      }
       this.emitBoundaryCheck(boundary, JsEmitterSession.slot(boundaryPayload.input),
         boundaryPayload.descriptor);
       callArguments.push(JsEmitterSession.slot(boundaryPayload.input));
     }
     callArguments.push(JsEmitterSession.spanArgs(op));
-    if (payload.function === StdlibFunctionId.CONSOLE_LOG
+    if (payload.function === StdlibFunctionId.JSON_STRINGIFY) {
+      this.emitLine(this.slotOf(op) + ' = $rt.jsonStringifyText('
+        + callArguments[0] + ', [], ' + JsEmitterSession.spanArgs(op) + ');');
+    } else if (payload.function === StdlibFunctionId.CONSOLE_LOG
         || payload.function === StdlibFunctionId.CONSOLE_ERROR) {
       this.emitLine('console.' + row.exportName + '(' + callArguments[0] + ');');
       this.emitLine(this.slotOf(op) + ' = undefined;');
@@ -2182,10 +2378,43 @@ export class JsEmitterSession {
         || payload.function === StdlibFunctionId.NUMBER_IS_NAN) {
       this.emitLine(this.slotOf(op) + ' = Number.' + row.exportName + '('
         + callArguments[0] + ');');
-    } else if (payload.function === StdlibFunctionId.MATH_FLOOR) {
-      this.emitLine(this.slotOf(op) + ' = Math.floor(' + callArguments[0] + ');');
+    } else if (payload.function === StdlibFunctionId.ARRAY_IS_ARRAY) {
+      this.emitLine(this.slotOf(op) + ' = $rt.isArray(' + callArguments[0] + ');');
+    } else if (row.modulePath === 'builtin.math') {
+      this.emitLine(this.slotOf(op) + ' = Math.' + row.exportName + '('
+        + callArguments.slice(0, parameterBoundaries.length).join(', ') + ');');
+    } else if (((payload.function === StdlibFunctionId.STRING_CONTAINS
+        || payload.function === StdlibFunctionId.STRING_STARTS_WITH
+        || payload.function === StdlibFunctionId.STRING_ENDS_WITH)
+        && !this.stdlibSurfaces.has(row.modulePath))
+        || payload.function === StdlibFunctionId.STRING_INCLUDES_POSITION
+        || payload.function === StdlibFunctionId.STRING_STARTS_WITH_POSITION
+        || payload.function === StdlibFunctionId.STRING_ENDS_WITH_POSITION) {
+      const method = payload.function === StdlibFunctionId.STRING_CONTAINS ? 'includes' : row.exportName;
+      this.emitLine(this.slotOf(op) + ' = ' + callArguments[0] + '.' + method + '('
+        + callArguments.slice(1, parameterBoundaries.length).join(', ') + ');');
+    } else if (payload.function === StdlibFunctionId.STRING_TO_LOWER_CASE
+        || payload.function === StdlibFunctionId.STRING_TO_UPPER_CASE) {
+      this.emitLine(this.slotOf(op) + ' = $rt.stringChangeCase(' + callArguments[0] + ', '
+        + (payload.function === StdlibFunctionId.STRING_TO_UPPER_CASE ? 'true' : 'false') + ');');
+    } else if (payload.function === StdlibFunctionId.STRING_INDEX_OF
+        || payload.function === StdlibFunctionId.STRING_LAST_INDEX_OF) {
+      this.emitLine(this.slotOf(op) + ' = ' + callArguments[0] + '.' + row.exportName + '('
+        + callArguments[1] + ', ' + callArguments[2] + ');');
     } else if (payload.function === StdlibFunctionId.STRING_TO_NUMBER) {
       this.emitLine(this.slotOf(op) + ' = Number(' + callArguments[0] + ');');
+    } else if (payload.function === StdlibFunctionId.STRING_SLICE) {
+      this.emitLine(this.slotOf(op) + ' = ' + callArguments[0] + '.slice('
+        + callArguments[1] + ', ' + callArguments[2] + ');');
+    } else if (payload.function === StdlibFunctionId.STRING_SUBSTRING
+        || payload.function === StdlibFunctionId.STRING_SPLIT
+        || payload.function === StdlibFunctionId.STRING_TRIM) {
+      let expression = callArguments[0] + '.' + row.exportName + '('
+        + callArguments.slice(1, parameterBoundaries.length).join(', ') + ')';
+      if (payload.function === StdlibFunctionId.STRING_SPLIT) {
+        expression = '$rt.tagArray(' + expression + ", 'string')";
+      }
+      this.emitLine(this.slotOf(op) + ' = ' + expression + ';');
     } else if (payload.function === StdlibFunctionId.STRING_LENGTH
         && !this.stdlibSurfaces.has(row.modulePath)) {
       this.emitLine(this.slotOf(op) + ' = ' + callArguments[0] + '.length;');
@@ -2196,10 +2425,17 @@ export class JsEmitterSession {
         + callArguments.join(', ') + ');');
     }
     const returnBoundary = this.stdlibReturnBoundary(op);
-    if (returnBoundary !== null) {
-      const boundaryPayload = returnBoundary.payload as BoundaryPayload;
-      this.emitBoundaryCheck(returnBoundary, this.slotOf(op), boundaryPayload.descriptor);
+    if (returnBoundary === null) {
+      throw new SharedEmissionFailure('the STDLIB_CALL ' + op.opId
+        + ' has no STDLIB_RETURN cell (producer defect)');
     }
+    const returnPayload = returnBoundary.payload as BoundaryPayload;
+    if (returnPayload.input !== op.result
+        || returnPayload.descriptor.canonicalSpecText() !== row.returnDescriptor.canonicalSpecText()) {
+      throw new SharedEmissionFailure('the STDLIB_CALL ' + op.opId
+        + ' return cell disagrees with its closed catalog signature (producer defect)');
+    }
+    this.emitBoundaryCheck(returnBoundary, this.slotOf(op), returnPayload.descriptor);
   }
 
   private stdlibRowOf(op: SemanticOp, functionId: StdlibFunctionId): StdlibCatalogEntry {
@@ -2365,8 +2601,8 @@ export class JsEmitterSession {
 
   private declaredHostClassOf(classId: ClassId): BindingId {
     let found: BindingId | null = null;
-    this.hostOccurrences.forEach((cell: BindingId, module: ModuleId) => {
-      if (found === null && classId.text() === '@$external/' + module.path + '/'
+    this.hostOccurrences.forEach((cell: BindingId, modulePath: string) => {
+      if (found === null && classId.text() === '@$external/' + modulePath + '/'
           + classId.name) {
         found = cell;
       }
@@ -2384,24 +2620,25 @@ export class JsEmitterSession {
       throw new SharedEmissionFailure('the SHARED_FACTORY CLASS_NEW ' + op.opId
         + ' carries no classFactoryRef (producer defect)');
     }
-    let factoryOp: SemanticOp | null = null;
-    let ownerPath = '';
-    this.units.forEach((unit: LoweredModuleUnit, module: ModuleId) => {
-      if (factoryOp === null) {
-        const opId = unit.classFactories.factoryFor(factoryRef);
-        if (opId !== null) {
-          const candidate = this.opsById.get(opId);
-          if (candidate !== undefined && candidate.kind.name === 'CLASS_FACTORY') {
-            factoryOp = candidate;
-            ownerPath = module.path;
-          }
-        }
-      }
-    });
-    if (factoryOp === null) {
-      throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
-        + ' classFactoryRef ' + factoryRef.id + ' resolves in no module\'s registry');
+    let factoryOpId: OpId | null;
+    try {
+      factoryOpId = ClassFactoryRegistry.ownerFactoryOp(this.registries, factoryRef);
+    } catch (error) {
+      throw new SharedEmissionFailure('the construction entry ' + factoryRef
+        + ' resolves through no unique factory registration: '
+        + (error instanceof Error ? error.message : String(error)));
     }
+    if (factoryOpId === null) {
+      throw new SharedEmissionFailure('the CLASS_NEW ' + op.opId
+        + ' classFactoryRef ' + factoryRef
+        + ' resolves in no module\'s ClassFactoryRegistry in the closure (producer defect)');
+    }
+    const factoryOp = this.opsById.get(factoryOpId);
+    if (factoryOp === undefined || factoryOp.kind.name !== 'CLASS_FACTORY') {
+      throw new SharedEmissionFailure('the construction entry ' + factoryRef
+        + ' binds no CLASS_FACTORY operation (producer defect)');
+    }
+    const ownerPath = factoryOpId.module.path;
     const providedNames = new Set<string>();
     let names = '';
     for (let i = 0; i < payload.providedFields.length; i++) {
@@ -2897,11 +3134,7 @@ export class JsEmitterSession {
     if (value === -Infinity) {
       return '-Infinity';
     }
-    let text = String(value);
-    if (text.indexOf('.') < 0 && text.indexOf('e') < 0 && text.indexOf('E') < 0) {
-      text = text + '.0';
-    }
-    return text;
+    return JavaDouble.toString(value);
   }
 
   static artifactRelativePath(module: ModuleId): string {

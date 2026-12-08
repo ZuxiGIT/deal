@@ -1,21 +1,30 @@
-// NullNarrowing — port of deal.checker.NullNarrowing: forward-flow null
-// narrowing with shadow frames for block-local shadowing and branch merge.
-
+// Forward flow facts owned by declaration identity, matching deal.checker.NullNarrowing.
 import {
   ExpressionNode, IdentifierExpr, UnaryExpr, BinaryExpr, LiteralExpr, NullLiteral,
-  StringLiteral
+  StringLiteral, ClassField, BinaryOp, UnaryOp
 } from '../ast/nodes';
 import {
   DealType, TypeNull, TypeUndefined, TypeUnknown, TypeBoolean, TypeNumber,
-  TypeString, TypeNullable
+  TypeString, TypeNullable, Types
 } from '../types/types';
-import { BinaryOp } from '../ast/nodes';
-import { UnaryOp } from '../ast/nodes';
-import { Types } from '../types/types';
-import { Symbol } from './symbols';
+import { Symbol, VariableSymbol } from './symbols';
 import { DiagnosticRange } from '../diagnostics/range';
 
-type DeclaredTypeResolver = (name: string) => DealType;
+export class FlowSubject {
+  readonly binding: Symbol | null;
+  readonly field: Symbol | ClassField | string | number | null;
+
+  constructor(binding: Symbol | null, field: Symbol | ClassField | string | number | null) {
+    this.binding = binding;
+    this.field = field;
+  }
+
+  equals(other: FlowSubject): boolean {
+    return this.binding === other.binding && this.field === other.field;
+  }
+}
+
+export class PropertyEpoch {}
 
 export class LostBindingRefinement {
   readonly previous: DealType;
@@ -29,370 +38,307 @@ export class LostBindingRefinement {
   }
 }
 
-class NarrowingEntry {
-  readonly key: string;
-  readonly hiddenKey: string;
-  readonly value: DealType | null;
-  readonly lost: LostBindingRefinement | undefined;
+class FlowFact {
+  readonly subject: FlowSubject;
+  readonly type: DealType;
 
-  constructor(key: string, hiddenKey: string, value: DealType | null,
-              lost: LostBindingRefinement | undefined) {
-    this.key = key;
-    this.hiddenKey = hiddenKey;
-    this.value = value;
-    this.lost = lost;
+  constructor(subject: FlowSubject, type: DealType) {
+    this.subject = subject;
+    this.type = type;
+  }
+}
+
+class LostFact {
+  readonly subject: FlowSubject;
+  readonly loss: LostBindingRefinement;
+
+  constructor(subject: FlowSubject, loss: LostBindingRefinement) {
+    this.subject = subject;
+    this.loss = loss;
+  }
+}
+
+class GuardAlias {
+  readonly whenTrue: FlowFact[];
+  readonly whenFalse: FlowFact[];
+
+  constructor(whenTrue: FlowFact[], whenFalse: FlowFact[]) {
+    this.whenTrue = whenTrue;
+    this.whenFalse = whenFalse;
   }
 }
 
 export class NullNarrowing {
-  private narrowed: Map<string, DealType> = new Map<string, DealType>();
-  private lost: Map<string, LostBindingRefinement> = new Map<string, LostBindingRefinement>();
+  private narrowed: FlowFact[] = [];
+  private lost: LostFact[] = [];
+  private aliases: Map<Symbol, GuardAlias> = new Map<Symbol, GuardAlias>();
+  private assigned: Set<Symbol> = new Set<Symbol>();
+  private revision: PropertyEpoch = new PropertyEpoch();
 
-  lostRefinement(name: string): LostBindingRefinement | undefined {
-    return this.lost.get(name);
+  propertyEpoch(): PropertyEpoch {
+    return this.revision;
   }
 
-  invalidateAtAssignment(name: string, range: DiagnosticRange): void {
-    const previous = this.narrowed.get(name);
-    this.onAssignment(name);
-    if (previous !== undefined) {
-      this.lost.set(name, new LostBindingRefinement(previous, range, 'assignment'));
-    }
+  markAssigned(binding: Symbol): void {
+    this.assigned.add(binding);
   }
 
-  invalidateAtAwait(range: DiagnosticRange): void {
-    this.narrowed.forEach((type: DealType, name: string) => {
-      this.lost.set(name, new LostBindingRefinement(type, range, 'await'));
-    });
-    this.narrowed.clear();
-    this.invalidateProperties();
+  isAssigned(binding: Symbol): boolean {
+    return this.assigned.has(binding);
   }
 
-  emptyBranch(): NullNarrowing {
-    const result = this.branch();
-    result.narrowed.clear();
-    result.lost.clear();
-    result.properties.clear();
+  functionBranch(): NullNarrowing {
+    const result = new NullNarrowing();
+    result.assigned = new Set<Symbol>(this.assigned);
     return result;
-  }
-
-  discardRefinement(name: string): void {
-    this.narrowed.delete(name);
-  }
-  private shadowFrames: NarrowingEntry[][] = [];
-  private shadowCounter: number = 0;
-  private properties: Map<Symbol, Map<string, DealType>> = new Map<Symbol, Map<string, DealType>>();
-  private propertyRevision: number = 0;
-
-  propertyEpoch(): number {
-    return this.propertyRevision;
-  }
-
-  narrowProperty(binding: Symbol, field: string, type: DealType): void {
-    let fields = this.properties.get(binding);
-    if (fields === undefined) {
-      fields = new Map<string, DealType>();
-      this.properties.set(binding, fields);
-    }
-    fields.set(field, type);
-  }
-
-  propertyType(binding: Symbol, field: string): DealType | undefined {
-    return this.properties.get(binding)?.get(field);
-  }
-
-  invalidateProperties(): void {
-    this.properties.clear();
-    this.propertyRevision++;
   }
 
   branch(): NullNarrowing {
     const copy = new NullNarrowing();
-    this.properties.forEach((fields: Map<string, DealType>, binding: Symbol) => {
-      copy.properties.set(binding, new Map<string, DealType>(fields));
-    });
-    copy.propertyRevision = this.propertyRevision;
-    copy.lost = new Map<string, LostBindingRefinement>(this.lost);
-    this.narrowed.forEach((value, key) => {
-      copy.narrowed.set(key, value);
-    });
-    for (let i = 0; i < this.shadowFrames.length; i++) {
-      copy.shadowFrames.push(this.shadowFrames[i].slice());
-    }
+    copy.narrowed = this.narrowed.slice();
+    copy.lost = this.lost.slice();
+    copy.aliases = new Map<Symbol, GuardAlias>(this.aliases);
+    copy.assigned = new Set<Symbol>(this.assigned);
+    copy.revision = this.revision;
     return copy;
   }
 
-  onIfCondition(cond: ExpressionNode, enterTrueBranch: boolean,
-                declaredTypeOf: DeclaredTypeResolver): void {
-    if (cond instanceof UnaryExpr) {
-      const unary = cond as UnaryExpr;
-      if (unary.op === UnaryOp.NOT) {
-        this.onIfCondition(unary.expr, !enterTrueBranch, declaredTypeOf);
-        return;
+  emptyBranch(): NullNarrowing {
+    const result = this.branch();
+    result.narrowed = [];
+    result.aliases.clear();
+    result.lost = [];
+    return result;
+  }
+
+  aliasSubjects(binding: Symbol | null): FlowSubject[] {
+    const alias = binding === null ? undefined : this.aliases.get(binding);
+    const subjects: FlowSubject[] = [];
+    if (alias !== undefined) {
+      for (const fact of alias.whenTrue.concat(alias.whenFalse)) {
+        if (!subjects.some((subject: FlowSubject): boolean => subject.equals(fact.subject))) {
+          subjects.push(fact.subject);
+        }
       }
     }
-    if (cond instanceof BinaryExpr) {
-      const bin = cond as BinaryExpr;
-      if (bin.op === BinaryOp.EQ || bin.op === BinaryOp.NEQ) {
-        const matching = (bin.op === BinaryOp.EQ) === enterTrueBranch;
-        let subject = bin.left;
-        let singleton = bin.right;
-        if (NullNarrowing.isNullish(singleton)) {
-          this.refineNullish(subject, singleton, matching, declaredTypeOf);
-          return;
+    return subjects;
+  }
+
+  storeAlias(binding: Symbol, whenTrue: NullNarrowing, whenFalse: NullNarrowing,
+             subjects: FlowSubject[]): void {
+    const yes: FlowFact[] = [];
+    const no: FlowFact[] = [];
+    for (const subject of subjects) {
+      const trueType = whenTrue.getNarrowedType(subject);
+      const falseType = whenFalse.getNarrowedType(subject);
+      if (trueType !== null) yes.push(new FlowFact(subject, trueType));
+      if (falseType !== null) no.push(new FlowFact(subject, falseType));
+    }
+    this.aliases.set(binding, new GuardAlias(yes, no));
+  }
+
+  applyAlias(binding: Symbol | null, matching: boolean): void {
+    const alias = binding === null ? undefined : this.aliases.get(binding);
+    if (alias !== undefined) {
+      for (const fact of matching ? alias.whenTrue : alias.whenFalse) {
+        // Applying an alias copies facts, not diagnostic evidence.
+        this.narrowed = this.narrowed.filter((entry: FlowFact): boolean => !entry.subject.equals(fact.subject));
+        this.narrowed.push(fact);
+      }
+    }
+  }
+
+  private invalidateAliases(affected: (subject: FlowSubject) => boolean): void {
+    this.aliases.forEach((alias: GuardAlias, binding: Symbol) => {
+      this.aliases.set(binding, new GuardAlias(
+        alias.whenTrue.filter((fact: FlowFact): boolean => !affected(fact.subject)),
+        alias.whenFalse.filter((fact: FlowFact): boolean => !affected(fact.subject))));
+    });
+  }
+
+  onCondition(cond: ExpressionNode, enterTrueBranch: boolean,
+              resolveSubject: (expression: ExpressionNode) => FlowSubject | null,
+              declaredTypeOf: (expression: ExpressionNode) => DealType | null): void {
+    if (cond instanceof UnaryExpr && cond.op === UnaryOp.NOT) {
+      this.onCondition(cond.expr, !enterTrueBranch, resolveSubject, declaredTypeOf);
+      return;
+    }
+    if (!(cond instanceof BinaryExpr) || (cond.op !== BinaryOp.EQ && cond.op !== BinaryOp.NEQ)) return;
+    const matching = (cond.op === BinaryOp.EQ) === enterTrueBranch;
+    let subject = cond.left;
+    let singleton = cond.right;
+    if (NullNarrowing.isNullish(subject)) {
+      const swap = subject; subject = singleton; singleton = swap;
+    }
+    if (NullNarrowing.isNullish(singleton)) {
+      const key = resolveSubject(subject);
+      if (key === null || !(key.binding instanceof VariableSymbol)) return;
+      let current = this.getNarrowedType(key) ?? declaredTypeOf(subject);
+      const isUndefined = singleton instanceof IdentifierExpr;
+      if (isUndefined ? current instanceof TypeUndefined : current instanceof TypeNull) {
+        current = declaredTypeOf(subject);
+      }
+      if (matching) {
+        this.narrow(key, isUndefined ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
+      } else if (current instanceof TypeNullable) {
+        if (isUndefined && current.inner instanceof TypeUndefined && current.admitsNull) {
+          this.narrow(key, TypeNull.INSTANCE);
+        } else {
+          const nullFlag = current.admitsNull && isUndefined;
+          const undefinedFlag = current.admitsUndefined && !isUndefined;
+          this.narrow(key, !nullFlag && !undefinedFlag ? current.inner
+            : new TypeNullable(current.inner, nullFlag, undefinedFlag));
         }
-        if (NullNarrowing.isNullish(subject)) {
-          this.refineNullish(singleton, subject, matching, declaredTypeOf);
-          return;
-        }
-        if (singleton instanceof UnaryExpr && (singleton as UnaryExpr).op === UnaryOp.TYPEOF) {
-          const swap = subject;
-          subject = singleton;
-          singleton = swap;
-        }
-        if (matching && subject instanceof UnaryExpr) {
-          const subjUnary = subject as UnaryExpr;
-          if (subjUnary.op === UnaryOp.TYPEOF
-              && subjUnary.expr instanceof IdentifierExpr
-              && singleton instanceof LiteralExpr
-              && (singleton as LiteralExpr).value instanceof StringLiteral) {
-            const id = subjUnary.expr as IdentifierExpr;
-            const literal = (singleton as LiteralExpr).value as StringLiteral;
-            if (this.currentType(id.name, declaredTypeOf) instanceof TypeUnknown) {
-              const text = literal.value;
-              let type: DealType | null = null;
-              if (text === 'undefined') {
-                type = TypeUndefined.INSTANCE;
-              } else if (text === 'boolean') {
-                type = TypeBoolean.INSTANCE;
-              } else if (text === 'number') {
-                type = TypeNumber.INSTANCE;
-              } else if (text === 'string') {
-                type = TypeString.INSTANCE;
-              }
-              if (type !== null) {
-                this.narrow(id.name, type);
-              }
-            }
-            return;
+      }
+      return;
+    }
+    if (singleton instanceof UnaryExpr && singleton.op === UnaryOp.TYPEOF) {
+      const swap = subject; subject = singleton; singleton = swap;
+    }
+    if (subject instanceof UnaryExpr && subject.op === UnaryOp.TYPEOF
+        && singleton instanceof LiteralExpr && singleton.value instanceof StringLiteral) {
+      const key = resolveSubject(subject.expr);
+      if (key === null) return;
+      const current = this.getNarrowedType(key) ?? declaredTypeOf(subject.expr);
+      const text = singleton.value.value;
+      const type = text === 'undefined' ? TypeUndefined.INSTANCE : text === 'boolean' ? TypeBoolean.INSTANCE
+        : text === 'number' ? TypeNumber.INSTANCE : text === 'string' ? TypeString.INSTANCE : null;
+      if (type === null || current === null) return;
+      if (current instanceof TypeUnknown) {
+        if (matching) this.narrow(key, type);
+      } else if (current instanceof TypeNullable) {
+        if (type instanceof TypeUndefined) {
+          if (current.admitsUndefined || current.inner instanceof TypeUndefined) {
+            if (matching) this.narrow(key, type);
+            else if (current.inner instanceof TypeUndefined) this.narrow(key, TypeNull.INSTANCE);
+            else this.narrow(key, current.admitsNull
+              ? Types.withNullish(current.inner, false, false) : current.inner);
           }
+        } else if (Types.equals(current.inner, type)) {
+          if (matching) this.narrow(key, type);
+          else if (current.admitsNull && current.admitsUndefined) this.narrow(key, Types.optionalRead(TypeNull.INSTANCE));
+          else if (current.admitsNull) this.narrow(key, TypeNull.INSTANCE);
+          else if (current.admitsUndefined) this.narrow(key, TypeUndefined.INSTANCE);
         }
       }
     }
-  }
-
-  narrow(name: string, type: DealType): void {
-    this.narrowed.set(name, type);
-    this.lost.delete(name);
-  }
-
-  private currentType(name: string, declaredTypeOf: DeclaredTypeResolver): DealType {
-    const v = this.narrowed.get(name);
-    return v === undefined ? declaredTypeOf(name) : v;
   }
 
   private static isNullish(expression: ExpressionNode): boolean {
-    if (NullNarrowing.isNullLiteral(expression)) {
-      return true;
-    }
-    return expression instanceof IdentifierExpr && (expression as IdentifierExpr).name === 'undefined';
+    return expression instanceof LiteralExpr && expression.value instanceof NullLiteral
+      || expression instanceof IdentifierExpr && expression.name === 'undefined';
   }
 
-  private refineNullish(subject: ExpressionNode, singleton: ExpressionNode, matching: boolean,
-                        declaredTypeOf: DeclaredTypeResolver): void {
-    if (!(subject instanceof IdentifierExpr)) {
-      return;
-    }
-    const id = subject as IdentifierExpr;
-    const isUndefinedSingleton = singleton instanceof IdentifierExpr;
-    const current = this.currentType(id.name, declaredTypeOf);
-    if (matching) {
-      this.narrow(id.name, isUndefinedSingleton ? TypeUndefined.INSTANCE : TypeNull.INSTANCE);
-    } else if (current instanceof TypeNullable) {
-      if (isUndefinedSingleton && current.inner instanceof TypeUndefined && current.admitsNull) {
-        this.narrow(id.name, TypeNull.INSTANCE);
-        return;
-      }
-      const nullFlag = current.admitsNull && isUndefinedSingleton;
-      const undefinedFlag = current.admitsUndefined && !isUndefinedSingleton;
-      this.narrow(id.name, !nullFlag && !undefinedFlag ? current.inner
-        : new TypeNullable(current.inner, nullFlag, undefinedFlag));
+  narrow(subject: FlowSubject | null, type: DealType): void {
+    if (subject !== null && subject.binding instanceof VariableSymbol) {
+      this.narrowed = this.narrowed.filter((fact: FlowFact): boolean => !fact.subject.equals(subject));
+      this.narrowed.push(new FlowFact(subject, type));
+      this.lost = this.lost.filter((fact: LostFact): boolean => !fact.subject.equals(subject));
     }
   }
 
-  getNarrowedType(varName: string): DealType | null {
-    const v = this.narrowed.get(varName);
-    return v === undefined ? null : v;
+  getNarrowedType(subject: FlowSubject): DealType | null {
+    const fact = this.narrowed.find((entry: FlowFact): boolean => entry.subject.equals(subject));
+    return fact === undefined ? null : fact.type;
   }
 
-  onAssignment(varName: string): void {
-    this.narrowed.delete(varName);
-    this.lost.delete(varName);
+  lostRefinement(subject: FlowSubject): LostBindingRefinement | undefined {
+    return this.lost.find((entry: LostFact): boolean => entry.subject.equals(subject))?.loss;
   }
 
-  shadowDepth(): number {
-    return this.shadowFrames.length;
+  onAssignment(binding: Symbol | null): void {
+    this.invalidate(binding);
   }
 
-  pushShadowFrame(): void {
-    this.shadowFrames.push([]);
+  discardRefinement(binding: Symbol): void {
+    this.narrowed = this.narrowed.filter((fact: FlowFact): boolean => fact.subject.binding !== binding);
+    this.invalidateAliases((subject: FlowSubject): boolean => subject.binding === binding);
   }
 
-  recordShadowed(varName: string, type: DealType | null): void {
-    if (this.shadowFrames.length === 0) {
-      return;
-    }
-    const hiddenKey = this.nextShadowKey();
-    const current = this.narrowed.get(varName);
-    const value = current !== undefined ? current : type;
-    if (value !== null) {
-      this.narrowed.set(hiddenKey, value);
-    }
-    this.narrowed.delete(varName);
-    const lost = this.lost.get(varName);
-    if (lost !== undefined) {
-      this.lost.set(hiddenKey, lost);
-    }
-    this.lost.delete(varName);
-    this.shadowFrames[this.shadowFrames.length - 1].push(
-      new NarrowingEntry(varName, hiddenKey, value, lost));
+  invalidate(binding: Symbol | null): void {
+    if (binding !== null) this.aliases.delete(binding);
+    this.invalidateAliases((subject: FlowSubject): boolean => subject.binding === binding);
+    this.narrowed = this.narrowed.filter((fact: FlowFact): boolean => fact.subject.binding !== binding);
+    this.lost = this.lost.filter((fact: LostFact): boolean => fact.subject.binding !== binding);
   }
 
-  private nextShadowKey(): string {
-    while (true) {
-      this.shadowCounter++;
-      const candidate = '\u0000shadow:' + this.shadowCounter;
-      if (this.narrowed.has(candidate) || this.lost.has(candidate)) {
-        continue;
-      }
-      let used = false;
-      for (let i = 0; i < this.shadowFrames.length; i++) {
-        const frame = this.shadowFrames[i];
-        for (let j = 0; j < frame.length; j++) {
-          if (frame[j].hiddenKey === candidate) {
-            used = true;
-            break;
-          }
-        }
-        if (used) {
-          break;
-        }
-      }
-      if (!used) {
-        return candidate;
+  invalidateProperties(): void {
+    this.invalidateAliases((subject: FlowSubject): boolean => subject.field !== null);
+    this.narrowed = this.narrowed.filter((fact: FlowFact): boolean => fact.subject.field === null);
+    this.lost = this.lost.filter((fact: LostFact): boolean => fact.subject.field === null);
+    this.revision = new PropertyEpoch();
+  }
+
+  invalidateAtAssignment(binding: Symbol, range: DiagnosticRange): void {
+    this.invalidateWithEvidence((subject: FlowSubject): boolean => subject.binding === binding, range, 'assignment');
+  }
+
+  invalidatePropertiesAt(range: DiagnosticRange, operation: string): void {
+    this.invalidateWithEvidence((subject: FlowSubject): boolean => subject.field !== null, range, operation);
+    this.revision = new PropertyEpoch();
+  }
+
+  private invalidateWithEvidence(affected: (subject: FlowSubject) => boolean,
+                                 range: DiagnosticRange, operation: string): void {
+    this.invalidateAliases(affected);
+    this.lost = this.lost.filter((fact: LostFact): boolean => !affected(fact.subject));
+    for (const fact of this.narrowed) {
+      if (affected(fact.subject)) {
+        this.lost.push(new LostFact(fact.subject, new LostBindingRefinement(fact.type, range, operation)));
       }
     }
-  }
-
-  popShadowFrame(): void {
-    if (this.shadowFrames.length === 0) {
-      return;
-    }
-    const frame = this.shadowFrames.pop();
-    if (frame !== undefined) {
-      for (let i = 0; i < frame.length; i++) {
-        const entry = frame[i];
-        const hiddenValue = this.narrowed.get(entry.hiddenKey);
-        this.narrowed.delete(entry.key);
-        if (hiddenValue !== undefined) {
-          this.narrowed.set(entry.key, hiddenValue);
-        }
-        const hiddenLost = this.lost.get(entry.hiddenKey);
-        this.lost.delete(entry.key);
-        if (hiddenLost !== undefined) {
-          this.lost.set(entry.key, hiddenLost);
-        }
-        this.narrowed.delete(entry.hiddenKey);
-        this.lost.delete(entry.hiddenKey);
-      }
-    }
-  }
-
-  invalidate(varName: string): void {
-    this.onAssignment(varName);
+    this.narrowed = this.narrowed.filter((fact: FlowFact): boolean => !affected(fact.subject));
   }
 
   invalidateAll(): void {
-    this.narrowed.clear();
-    this.lost.clear();
-    this.invalidateProperties();
+    this.aliases.clear();
+    this.narrowed = [];
+    this.lost = [];
+    this.revision = new PropertyEpoch();
+  }
+
+  invalidateAtAwait(range: DiagnosticRange): void {
+    this.aliases.clear();
+    for (const fact of this.narrowed) {
+      this.lost = this.lost.filter((entry: LostFact): boolean => !entry.subject.equals(fact.subject));
+      this.lost.push(new LostFact(fact.subject, new LostBindingRefinement(fact.type, range, 'await')));
+    }
+    this.narrowed = [];
+    this.revision = new PropertyEpoch();
   }
 
   merge(other: NullNarrowing): void {
-    const toRemove: string[] = [];
-    this.narrowed.forEach((value, key) => {
-      const otherType = other.narrowed.get(key);
-      if (otherType === undefined || !Types.equals(value, otherType)) {
-        toRemove.push(key);
+    this.assigned.forEach((binding: Symbol) => { if (!other.assigned.has(binding)) this.assigned.delete(binding); });
+    this.aliases.forEach((alias: GuardAlias, binding: Symbol) => {
+      const incoming = other.aliases.get(binding);
+      if (incoming === undefined) {
+        this.aliases.delete(binding);
+      } else {
+        this.aliases.set(binding, new GuardAlias(
+          alias.whenTrue.filter((fact: FlowFact): boolean => incoming.whenTrue.some((entry: FlowFact): boolean =>
+            fact.subject.equals(entry.subject) && Types.equals(fact.type, entry.type))),
+          alias.whenFalse.filter((fact: FlowFact): boolean => incoming.whenFalse.some((entry: FlowFact): boolean =>
+            fact.subject.equals(entry.subject) && Types.equals(fact.type, entry.type)))));
       }
     });
-    for (let i = 0; i < toRemove.length; i++) {
-      this.narrowed.delete(toRemove[i]);
-    }
-    this.properties.forEach((fields: Map<string, DealType>, binding: Symbol) => {
-      const otherFields = other.properties.get(binding);
-      fields.forEach((type: DealType, field: string) => {
-        const otherType = otherFields?.get(field);
-        if (otherType === undefined || !Types.equals(type, otherType)) {
-          fields.delete(field);
-        }
-      });
-      if (fields.size === 0) {
-        this.properties.delete(binding);
-      }
+    this.narrowed = this.narrowed.filter((fact: FlowFact): boolean =>
+      Types.equals(fact.type, other.getNarrowedType(fact.subject)));
+    this.lost = this.lost.filter((fact: LostFact): boolean => {
+      const incoming = other.lostRefinement(fact.subject);
+      return incoming !== undefined && incoming.operation === fact.loss.operation
+        && Types.equals(incoming.previous, fact.loss.previous) && NullNarrowing.sameRange(incoming.range, fact.loss.range);
     });
-    this.propertyRevision = Math.max(this.propertyRevision, other.propertyRevision);
-    this.lost.forEach((value: LostBindingRefinement, name: string) => {
-      if (!NullNarrowing.sameLoss(value, other.lost.get(name))) {
-        this.lost.delete(name);
-      }
-    });
-    this.mergeShadowFrames(other);
+    if (this.revision !== other.revision) this.revision = new PropertyEpoch();
   }
 
-  private static sameLoss(left: LostBindingRefinement | undefined,
-                          right: LostBindingRefinement | undefined): boolean {
-    if (left === undefined || right === undefined) {
-      return left === right;
-    }
-    return left.range === right.range && left.operation === right.operation
-      && Types.equals(left.previous, right.previous);
+  private static sameRange(a: DiagnosticRange, b: DiagnosticRange): boolean {
+    return a.file === b.file && a.startLine === b.startLine && a.startColumn === b.startColumn
+      && a.endLine === b.endLine && a.endColumn === b.endColumn
+      && a.startScalarOffset === b.startScalarOffset && a.endScalarOffset === b.endScalarOffset
+      && a.scalarLength === b.scalarLength && a.origin === b.origin;
   }
 
-  private mergeShadowFrames(other: NullNarrowing): void {
-    const mine: NarrowingEntry[][] = this.shadowFrames.slice();
-    const theirs: NarrowingEntry[][] = other.shadowFrames.slice();
-    const depth = mine.length < theirs.length ? mine.length : theirs.length;
-    for (let i = 0; i < depth; i++) {
-      const merged: NarrowingEntry[] = [];
-      for (let j = 0; j < mine[i].length; j++) {
-        const entry = mine[i][j];
-        for (let k = 0; k < theirs[i].length; k++) {
-          if (entry.key === theirs[i][k].key && entry.hiddenKey === theirs[i][k].hiddenKey
-            && Types.equals(entry.value, theirs[i][k].value)
-            && NullNarrowing.sameLoss(entry.lost, theirs[i][k].lost)) {
-            merged.push(entry);
-            break;
-          }
-        }
-      }
-      mine[i] = merged;
-    }
-    this.shadowFrames = [];
-    for (let i = mine.length - 1; i >= 0; i--) {
-      this.shadowFrames.push(mine[i]);
-    }
-  }
-
-  narrowedVariableNames(): Set<string> {
-    const out = new Set<string>();
-    this.narrowed.forEach((value, key) => {
-      out.add(key);
-    });
-    return out;
-  }
-
-  private static isNullLiteral(expr: ExpressionNode): boolean {
-    return expr instanceof LiteralExpr && expr.value instanceof NullLiteral;
+  retainRefinements(allowed: NullNarrowing): void {
+    this.merge(allowed);
   }
 }

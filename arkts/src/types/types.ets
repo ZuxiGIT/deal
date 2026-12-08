@@ -24,6 +24,10 @@ export class TypeVoid extends DealType {
   static readonly INSTANCE: TypeVoid = new TypeVoid();
 }
 
+export class TypeNever extends DealType {
+  static readonly INSTANCE: TypeNever = new TypeNever();
+}
+
 export class TypeBoolean extends DealType {
   static readonly INSTANCE: TypeBoolean = new TypeBoolean();
 }
@@ -37,7 +41,14 @@ export class TypeString extends DealType {
 }
 
 export class TypeTable extends DealType {
-  static readonly INSTANCE: TypeTable = new TypeTable();
+  static readonly INSTANCE: TypeTable = new TypeTable(TypeUnknown.INSTANCE);
+  static readonly STRING: TypeTable = new TypeTable(TypeString.INSTANCE);
+  readonly valueType: DealType;
+
+  private constructor(valueType: DealType) {
+    super();
+    this.valueType = valueType;
+  }
 }
 
 export class TypeErrorType extends DealType {
@@ -47,13 +58,13 @@ export class TypeErrorType extends DealType {
 // -- Compound types --
 export class TypeArray extends DealType {
   readonly element: DealType;
+  readonly readonly: boolean;
 
-  constructor(element: DealType) {
+  constructor(element: DealType, readonly: boolean = false) {
     super();
-    if (element === null) {
-      throw new Error('element must not be null');
-    }
+    Types.requireDataType(element);
     this.element = element;
+    this.readonly = readonly;
   }
 }
 
@@ -65,7 +76,7 @@ export class TypeNullable extends DealType {
   constructor(inner: DealType, admitsNull: boolean, admitsUndefined: boolean) {
     super();
     if (inner === null || inner instanceof TypeNullable || inner instanceof TypeUnknown
-        || inner instanceof TypeVoid || (!admitsNull && !admitsUndefined)
+        || inner instanceof TypeVoid || inner instanceof TypeNever || (!admitsNull && !admitsUndefined)
         || (inner instanceof TypeNull && admitsNull)
         || (inner instanceof TypeUndefined && admitsUndefined)) {
       throw new Error('Invalid canonical nullish type');
@@ -108,6 +119,9 @@ export class TypeFunc extends DealType {
     if (returnType === null) {
       throw new Error('returnType must not be null');
     }
+    for (const parameter of paramTypes) {
+      Types.requireDataType(parameter);
+    }
     this.paramTypes = paramTypes;
     this.returnType = returnType;
     this.isAsync = isAsync;
@@ -115,6 +129,16 @@ export class TypeFunc extends DealType {
 }
 
 export class Types {
+  static resultOnly(type: DealType): boolean {
+    return type instanceof TypeVoid || type instanceof TypeNever;
+  }
+
+  static requireDataType(type: DealType): void {
+    if (type === null || Types.resultOnly(type)) {
+      throw new Error('Data type required; void/never are result-only');
+    }
+  }
+
   static canonicalize(type: DealType): DealType {
     if (type === null) {
       throw new Error('type must not be null');
@@ -123,7 +147,7 @@ export class Types {
       return new TypeNullable(Types.canonicalize(type.inner), type.admitsNull, type.admitsUndefined);
     }
     if (type instanceof TypeArray) {
-      return new TypeArray(Types.canonicalize(type.element));
+      return new TypeArray(Types.canonicalize(type.element), type.readonly);
     }
     if (type instanceof TypeFunc) {
       const canonParams: DealType[] = [];
@@ -144,7 +168,7 @@ export class Types {
       return false;
     }
     if (a instanceof TypeArray && b instanceof TypeArray) {
-      return Types.equals(a.element, b.element);
+      return a.readonly === b.readonly && Types.equals(a.element, b.element);
     }
     if (a instanceof TypeNullable && b instanceof TypeNullable) {
       return a.admitsNull === b.admitsNull
@@ -184,6 +208,9 @@ export class Types {
     if (a instanceof TypeVoid) {
       return b instanceof TypeVoid;
     }
+    if (a instanceof TypeNever) {
+      return b instanceof TypeNever;
+    }
     if (a instanceof TypeBoolean) {
       return b instanceof TypeBoolean;
     }
@@ -194,7 +221,7 @@ export class Types {
       return b instanceof TypeString;
     }
     if (a instanceof TypeTable) {
-      return b instanceof TypeTable;
+      return b instanceof TypeTable && Types.equals(a.valueType, b.valueType);
     }
     if (a instanceof TypeErrorType) {
       return b instanceof TypeErrorType;
@@ -230,11 +257,23 @@ export class Types {
   }
 
   static isAssignable(actual: DealType, target: DealType): boolean {
+    if (actual instanceof TypeNever || target instanceof TypeNever) {
+      return actual === target;
+    }
     if (target instanceof TypeUnknown) {
       return !(actual instanceof TypeVoid);
     }
     if (Types.equals(actual, target)) {
       return true;
+    }
+    const actualBase = actual instanceof TypeNullable ? actual.inner : actual;
+    const targetBase = target instanceof TypeNullable ? target.inner : target;
+    if (actualBase instanceof TypeArray && targetBase instanceof TypeArray && targetBase.readonly) {
+      const nullAllowed = !(actual instanceof TypeNullable && actual.admitsNull)
+        || target instanceof TypeNullable && target.admitsNull;
+      const undefinedAllowed = !(actual instanceof TypeNullable && actual.admitsUndefined)
+        || target instanceof TypeNullable && target.admitsUndefined;
+      return nullAllowed && undefinedAllowed && Types.viewElementAssignable(actualBase.element, targetBase.element);
     }
     if (target instanceof TypeNullable) {
       if (actual instanceof TypeNull) {
@@ -254,6 +293,11 @@ export class Types {
       return Types.isAssignableFunc(actual, target);
     }
     return Types.equals(actual, target);
+  }
+
+  static viewElementAssignable(actual: DealType, target: DealType): boolean {
+    if (actual instanceof TypeFunc && target instanceof TypeFunc) return Types.equals(actual, target);
+    return Types.isAssignable(actual, target);
   }
 
   static crossesClassDeclarations(expected: DealType, actual: DealType): boolean {
@@ -325,8 +369,8 @@ export class Types {
     return Types.withNullish(inner, true, false);
   }
 
-  static array(element: DealType): TypeArray {
-    return Types.canonicalize(new TypeArray(element)) as TypeArray;
+  static array(element: DealType, readonly: boolean = false): TypeArray {
+    return Types.canonicalize(new TypeArray(element, readonly)) as TypeArray;
   }
 
   static classType(name: string, identity: CanonicalClassIdentity,

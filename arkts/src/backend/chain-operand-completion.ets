@@ -12,7 +12,7 @@ import {
   FieldDeletePayload, EntryInvokePayload, ClassNewPayload, BranchPayload, LoopPayload,
   ForEachPayload, TryCatchPayload
 } from '../semantic/ir/kind-payload';
-import { AsyncTokenAlias, AsyncTokenCanonical } from '../semantic/ir/async-token-id';
+import { AsyncTokenId, AsyncTokenAlias, AsyncTokenCanonical } from '../semantic/ir/async-token-id';
 
 export class ChainOperandCompletion {
   static index(unit: LoweredModuleUnit): ChainIndex {
@@ -114,6 +114,7 @@ export class ChainIndex {
   private readonly producers = new Map<number, SemanticOp[]>();
   private readonly opBlocks: Map<OpId, BlockId>;
   private readonly blockOwners = new Map<BlockId, SemanticOp>();
+  private readonly starts = new Map<number, SemanticOp>();
   private readonly closures = new Map<OpId, SemanticOp[]>();
 
   constructor(unit: LoweredModuleUnit, structuralOwned: Set<OpId>) {
@@ -137,6 +138,11 @@ export class ChainIndex {
           this.producers.set(value.id, list);
         }
         list.push(op);
+      }
+      const result = op.result;
+      if (op.kind.name === 'ASYNC_START' && result instanceof AsyncTokenCanonical
+          && !this.starts.has(result.tokenId())) {
+        this.starts.set(result.tokenId(), op);
       }
       const payload = op.payload;
       if (payload instanceof BranchPayload) {
@@ -224,6 +230,28 @@ export class ChainIndex {
     const closure: SemanticOp[] = [];
     const done = new Set<number>();
     const work: ValueId[] = [];
+    // AWAIT's token is not an operand. Complete its canonical publishing start
+    // and arguments at the RHS position, after receiver and key.
+    const payload = child.payload;
+    if (payload instanceof AwaitPayload) {
+      let token: AsyncTokenId = payload.token;
+      while (token instanceof AsyncTokenAlias) {
+        token = token.referent;
+      }
+      if (token instanceof AsyncTokenCanonical) {
+        const start = this.starts.get(token.tokenId());
+        if (start !== undefined && !this.structuralOwned.has(start.opId)) {
+          closure.push(start);
+          for (let i = 0; i < start.operands.length; i++) {
+            const operand = start.operands[i];
+            if (!done.has(operand.id)) {
+              done.add(operand.id);
+              work.push(operand);
+            }
+          }
+        }
+      }
+    }
     for (let i = 0; i < this.operandsIncludingCondition(child).length; i++) {
       const operand = this.operandsIncludingCondition(child)[i];
       if (!done.has(operand.id)) {

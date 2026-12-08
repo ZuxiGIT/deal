@@ -5,7 +5,7 @@ import {
   ProgramNode, StatementNode, ImportDeclaration, ExportDeclaration,
   FunctionDeclaration, ClassDeclaration, Block, VariableDeclaration,
   ReturnStatement, ThrowStatement, ExpressionStatement, DeleteStatement,
-  IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement, ForOfStatement,
+  IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement, ForStatement, ForOfStatement,
   TryStatement, ExpressionNode, AssertionExpr, InstanceofExpr, FunctionExpr,
   CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
   HasExpr, AssignmentExpr, BinaryExpr, UnaryExpr, ConditionalExpr,
@@ -120,6 +120,14 @@ export class ModuleShapeValidator {
     } else if (statement instanceof WhileStatement) {
       const loop = statement as WhileStatement;
       ModuleShapeValidator.checkExpression(loop.condition, diagnostics, isDeclarationFile);
+      ModuleShapeValidator.checkNested(loop.body, diagnostics, isDeclarationFile);
+    } else if (statement instanceof ForStatement) {
+      const loop = statement as ForStatement;
+      if (loop.initializer !== null) {
+        ModuleShapeValidator.checkNested(loop.initializer, diagnostics, isDeclarationFile);
+      }
+      ModuleShapeValidator.checkExpression(loop.condition, diagnostics, isDeclarationFile);
+      ModuleShapeValidator.checkExpression(loop.update, diagnostics, isDeclarationFile);
       ModuleShapeValidator.checkNested(loop.body, diagnostics, isDeclarationFile);
     } else if (statement instanceof ForOfStatement) {
       const loop = statement as ForOfStatement;

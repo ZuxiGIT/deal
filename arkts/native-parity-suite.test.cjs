@@ -236,8 +236,49 @@ test('materialized descriptors match the frozen JVM at identical absolute paths'
       assert.equal(host.status, item.accepted ? 0 : 1, item.id + ' expected status');
       assert.equal(hostDiagnostics, jvmDiagnostics, item.id + ' diagnostics bytes');
       assert.deepEqual(hostArtifacts, jvmArtifacts, item.id + ' artifacts');
-      assert.deepEqual(JSON.parse(JSON.stringify(projectInput(entry, descriptor.outputRoot))),
-        descriptor, item.id + ' descriptor discovery');
+      // Discovery now transports the complete graph, including declaration
+      // nodes. Assert its exact shape in addition to the existing descriptor
+      // facts; emitted reports/artifacts above remain byte-for-byte compared.
+      const nodes = [], edges = {}, implementations = {}, declarations = {};
+      const pending = [descriptor.entryModule];
+      for (let cursor = 0; cursor < pending.length; cursor++) {
+        const provider = pending[cursor];
+        const file = descriptor.sourceFiles[provider] || descriptor.externalSourceFiles[provider];
+        if (nodes.includes(file)) continue;
+        nodes.push(file); edges[file] = [];
+        if (descriptor.sourceFiles[provider]) implementations[file] = provider;
+        else declarations[file] = provider;
+        const source = descriptor.modules[provider] || descriptor.externals[provider];
+        const { Lexer } = require('./src/lexer/lexer.ets');
+        const { Parser } = require('./src/parser/parser.ets');
+        const { ImportDeclaration } = require('./src/ast/nodes.ets');
+        const lexed = new Lexer(source, file, false, true).tokenize();
+        const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
+        for (const statement of parsed.program.statements) {
+          if (!(statement instanceof ImportDeclaration)) continue;
+          const raw = statement.modulePath;
+          const target = Object.hasOwn(descriptor.externals, raw) ? raw
+            : descriptor.resolvedImportTargets[provider][raw];
+          pending.push(target);
+          edges[file].push(descriptor.sourceFiles[target] || descriptor.externalSourceFiles[target]);
+          descriptor.resolvedImportTargets[provider][raw] = target;
+        }
+      }
+      descriptor.dependencyGraph = { nodes, edges, implementations, declarations };
+      for (const provider of Object.keys(descriptor.externals)) {
+        if (!descriptor.resolvedImportTargets[provider]) descriptor.resolvedImportTargets[provider] = {};
+      }
+      const discovered = JSON.parse(JSON.stringify(projectInput(entry, descriptor.outputRoot)));
+      assert.deepEqual(discovered, descriptor, item.id + ' descriptor discovery');
+      assert.deepEqual(Object.keys(discovered.dependencyGraph).sort(),
+        ['declarations', 'edges', 'implementations', 'nodes'], item.id + ' complete required graph fields');
+      for (const node of discovered.dependencyGraph.nodes) {
+        assert.ok(Array.isArray(discovered.dependencyGraph.edges[node]), item.id + ' complete adjacency list');
+        assert.notEqual(Object.hasOwn(discovered.dependencyGraph.implementations, node),
+          Object.hasOwn(discovered.dependencyGraph.declarations, node), item.id + ' exact graph provider');
+      }
+      assert.equal(compileProjectJson(JSON.stringify(discovered)), compileProjectJson(item.inputJson),
+        item.id + ' complete graph and absent optional graph retain exact report bytes');
     }
   } finally {
     fs.rmSync(work, { recursive: true, force: true });

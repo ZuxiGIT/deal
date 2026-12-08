@@ -19,6 +19,13 @@ export class SemanticOpKind {
   static readonly ARRAY_NEW: SemanticOpKind = new SemanticOpKind('ARRAY_NEW', 'ArrayNewPayload');
   static readonly TABLE_NEW: SemanticOpKind = new SemanticOpKind('TABLE_NEW', 'TableNewPayload');
   static readonly ARRAY_LENGTH: SemanticOpKind = new SemanticOpKind('ARRAY_LENGTH', 'ArrayLengthPayload');
+  static readonly ARRAY_ELEMENT_GET: SemanticOpKind = new SemanticOpKind('ARRAY_ELEMENT_GET', 'ArrayElementGetPayload');
+  static readonly ARRAY_HAS: SemanticOpKind = new SemanticOpKind('ARRAY_HAS', 'ArrayHasPayload');
+  static readonly ARRAY_JOIN: SemanticOpKind = new SemanticOpKind('ARRAY_JOIN', 'ArrayJoinPayload');
+  static readonly ARRAY_SEARCH: SemanticOpKind = new SemanticOpKind('ARRAY_SEARCH', 'ArraySearchPayload');
+  static readonly ARRAY_CONCAT: SemanticOpKind = new SemanticOpKind('ARRAY_CONCAT', 'ArrayConcatPayload');
+  static readonly ARRAY_SLICE: SemanticOpKind = new SemanticOpKind('ARRAY_SLICE', 'ArraySlicePayload');
+  static readonly OBJECT_KEYS: SemanticOpKind = new SemanticOpKind('OBJECT_KEYS', 'ObjectKeysPayload');
   static readonly MEMBER_READ: SemanticOpKind = new SemanticOpKind('MEMBER_READ', 'MemberReadPayload');
   static readonly MEMBER_WRITE: SemanticOpKind = new SemanticOpKind('MEMBER_WRITE', 'MemberWritePayload');
   static readonly MEMBER_DELETE: SemanticOpKind = new SemanticOpKind('MEMBER_DELETE', 'MemberDeletePayload');
@@ -53,6 +60,7 @@ export class SemanticOpKind {
   static readonly BREAK: SemanticOpKind = new SemanticOpKind('BREAK', 'BreakPayload');
   static readonly CONTINUE: SemanticOpKind = new SemanticOpKind('CONTINUE', 'ContinuePayload');
   static readonly DISCARD: SemanticOpKind = new SemanticOpKind('DISCARD', 'DiscardPayload');
+  static readonly UNREACHABLE: SemanticOpKind = new SemanticOpKind('UNREACHABLE', 'UnreachablePayload');
   static readonly CLASS_NEW: SemanticOpKind = new SemanticOpKind('CLASS_NEW', 'ClassNewPayload');
   static readonly CLASS_FACTORY: SemanticOpKind = new SemanticOpKind('CLASS_FACTORY', 'ClassFactoryPayload');
   static readonly FIELD_READ: SemanticOpKind = new SemanticOpKind('FIELD_READ', 'FieldReadPayload');

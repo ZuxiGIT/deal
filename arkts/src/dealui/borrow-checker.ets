@@ -1,8 +1,8 @@
 import {
   Span, StatementNode, ExpressionNode, TypeNode, Block, VariableDeclaration,
   ExpressionStatement, ReturnStatement, IfStatement, ElseIfBranch, ElseBlockBranch,
-  WhileStatement, ForOfStatement, DeleteStatement, TryStatement, ThrowStatement,
-  AssignmentExpr, BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr, CallExpr, MemberAccessExpr,
+  WhileStatement, ForStatement, ForOfStatement, DeleteStatement, TryStatement, ThrowStatement,
+  AssignmentExpr, BinaryExpr, BinaryOp, UnaryExpr, ConditionalExpr, AssertionExpr, CallExpr, MemberAccessExpr,
   IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr, FunctionExpr, HasExpr,
   TemplateLiteralExpr, AwaitExpression, IdentifierExpr, LiteralExpr, NullLiteral,
   BooleanLiteral, NumberLiteral, StringLiteral, NamedType, QualifiedType,
@@ -289,6 +289,11 @@ class BorrowAnalyzer {
   private statement(statement: StatementNode): void {
     if (statement instanceof VariableDeclaration) {
       const variable = statement as VariableDeclaration;
+      if (variable.initializer === null) {
+        this.origins.set(variable.name, Origin.NONE);
+        if (variable.typeAnnotation !== null) { this.shapes.set(variable.name, this.owner.shape(variable.typeAnnotation)); }
+        return;
+      }
       this.expression(variable.initializer);
       this.origins.set(variable.name, this.origin(variable.initializer));
       this.shapes.set(variable.name, variable.typeAnnotation === null
@@ -322,6 +327,14 @@ class BorrowAnalyzer {
       this.loopFixedPoint((body: BorrowAnalyzer): void => {
         body.expression(loop.condition);
         body.block(loop.body);
+      });
+    } else if (statement instanceof ForStatement) {
+      const loop = statement as ForStatement;
+      if (loop.initializer !== null) { this.statement(loop.initializer); }
+      this.loopFixedPoint((body: BorrowAnalyzer): void => {
+        if (loop.condition !== null) { body.expression(loop.condition); }
+        body.block(loop.body);
+        if (loop.update !== null) { body.expression(loop.update); }
       });
     } else if (statement instanceof ForOfStatement) {
       const loop = statement as ForOfStatement;
@@ -364,8 +377,14 @@ class BorrowAnalyzer {
     if (expression instanceof AssignmentExpr) {
       this.assignment(expression as AssignmentExpr);
     } else if (expression instanceof BinaryExpr) {
-      this.expression((expression as BinaryExpr).left);
-      this.expression((expression as BinaryExpr).right);
+      this.expression(expression.left);
+      if (expression.op === BinaryOp.COALESCE) {
+        const fallback = this.clone();
+        fallback.expression(expression.right);
+        this.merge(fallback);
+      } else {
+        this.expression(expression.right);
+      }
     } else if (expression instanceof UnaryExpr) {
       this.expression((expression as UnaryExpr).expr);
     } else if (expression instanceof ConditionalExpr) {
@@ -465,6 +484,38 @@ class BorrowAnalyzer {
   }
 
   private call(call: CallExpr): void {
+    const callee = call.callee;
+    if (callee instanceof MemberAccessExpr && this.expressionShape(callee.obj).dimensions > 0) {
+      if (callee.field === 'slice' || callee.field === 'concat') {
+        // Closed shallow-copy intrinsics retain elements, not the source container.
+        return;
+      }
+      if (callee.field === 'push') {
+        this.origin(callee.obj).direct.forEach((parameter: number) => {
+          if (!this.violations.has(parameter)) {
+            this.violations.set(parameter, new Violation('UI2050',
+              "mutates a borrowed array through 'push'", call.span));
+          }
+        });
+        if (callee.obj instanceof IdentifierExpr) {
+          const name = callee.obj.name;
+          const previous = this.origins.get(name);
+          let origin = previous === undefined ? Origin.NONE : previous;
+          for (const argument of call.args) {
+            origin = new Origin(origin.direct, Origin.union(origin.nested, this.origin(argument).all()));
+          }
+          this.origins.set(name, origin);
+        }
+        return;
+      }
+    }
+    if (call.callee instanceof MemberAccessExpr && call.callee.field === 'toSorted'
+        && this.expressionShape(call.callee.obj).dimensions > 0) {
+      for (const callback of call.args) {
+        this.sortCallback(callback, call.callee.obj);
+      }
+      return;
+    }
     const name = BorrowAnalyzer.calledFunction(call.callee);
     const summary = name === null ? undefined : this.summaries.get(name);
     if (summary === undefined) {
@@ -494,6 +545,41 @@ class BorrowAnalyzer {
         }
       });
     });
+  }
+
+  // Canonical UI2b comparator parameters borrow both elements, not the fresh outer array.
+  private sortCallback(callback: ExpressionNode, receiver: ExpressionNode): void {
+    const borrowed = this.origin(receiver).member(true);
+    if (callback instanceof FunctionExpr) {
+      const nested = this.clone();
+      for (const parameter of callback.params) {
+        nested.shapes.set(parameter.name, this.owner.shape(parameter.type));
+        nested.origins.set(parameter.name, borrowed);
+      }
+      nested.block(callback.body);
+      nested.violations.forEach((violation: Violation, parameter: number) => {
+        if (!this.violations.has(parameter)) {
+          this.violations.set(parameter, violation);
+        }
+      });
+    } else if (callback instanceof IdentifierExpr && this.summaries.has(callback.name)) {
+      const summary = this.summaries.get(callback.name) as Summary;
+      if (summary.parameters.size > 0) {
+        borrowed.all().forEach((parameter: number) => {
+          if (!this.violations.has(parameter)) {
+            this.violations.set(parameter, new Violation('UI2051',
+              'array callback may mutate a borrowed value', callback.span));
+          }
+        });
+      }
+    } else {
+      borrowed.all().forEach((parameter: number) => {
+        if (!this.violations.has(parameter)) {
+          this.violations.set(parameter, new Violation('UI2051',
+            'borrowed value escapes to an unknown array callback', callback.span));
+        }
+      });
+    }
   }
 
   private origin(expression: ExpressionNode): Origin {
@@ -548,8 +634,28 @@ class BorrowAnalyzer {
     }
     if (expression instanceof CallExpr) {
       const call = expression as CallExpr;
+      const callee = call.callee;
+      if (callee instanceof MemberAccessExpr && this.expressionShape(callee.obj).dimensions > 0
+          && (callee.field === 'slice' || callee.field === 'concat')) {
+        let nested = this.origin(callee.obj).all();
+        if (callee.field === 'concat') {
+          for (const argument of call.args) {
+            nested = Origin.union(nested, this.origin(argument).all());
+          }
+        }
+        // A new outer array owns its slots; reference-valued elements still alias.
+        return new Origin(new Set<number>(), nested);
+      }
       if (!resultShape.reference(this.owner.classes)) {
         return Origin.NONE;
+      }
+      if (call.callee instanceof MemberAccessExpr && call.callee.field === 'toSorted'
+          && this.expressionShape(call.callee.obj).dimensions > 0) {
+        let borrowed = this.origin(call.callee.obj);
+        for (const argument of call.args) {
+          borrowed = borrowed.merge(this.origin(argument));
+        }
+        return new Origin(new Set<number>(), borrowed.all());
       }
       const called = BorrowAnalyzer.calledFunction(call.callee);
       const summary = called === null ? undefined : this.summaries.get(called);
@@ -600,6 +706,13 @@ class BorrowAnalyzer {
         : BorrowAnalyzer.unknownShape();
     }
     if (expression instanceof CallExpr) {
+      const callee = expression.callee;
+      if (callee instanceof MemberAccessExpr) {
+        const receiver = this.expressionShape(callee.obj);
+        if (receiver.dimensions > 0 && (callee.field === 'slice' || callee.field === 'concat' || callee.field === 'toSorted')) {
+          return receiver;
+        }
+      }
       const called = BorrowAnalyzer.calledFunction((expression as CallExpr).callee);
       const fn = called === null ? undefined : this.owner.functions.get(called);
       return fn === undefined ? BorrowAnalyzer.unknownShape()
@@ -622,6 +735,23 @@ class BorrowAnalyzer {
     }
     if (expression instanceof AwaitExpression) {
       return this.expressionShape((expression as AwaitExpression).callee);
+    }
+    if (expression instanceof BinaryExpr && expression.op === BinaryOp.COALESCE) {
+      const left = this.expressionShape(expression.left);
+      const right = this.expressionShape(expression.right);
+      if (!left.unknown && left.dimensions === 0
+          && (left.name === 'null' || left.name === 'undefined')) {
+        return right;
+      }
+      if (!right.unknown && right.dimensions === 0
+          && (right.name === 'null' || right.name === 'undefined')) {
+        return left;
+      }
+      if (left.name === right.name && left.dimensions === right.dimensions
+          && left.unknown === right.unknown) {
+        return left;
+      }
+      return BorrowAnalyzer.unknownShape();
     }
     if (expression instanceof BinaryExpr || expression instanceof UnaryExpr
         || expression instanceof ConditionalExpr
