@@ -9,6 +9,7 @@ const { SyntaxSource } = require('./src/parser/syntax-source.ets');
 const { spellType } = require('./src/parser/type-spelling.ets');
 const { ParseResult } = require('./src/parser/parser.ets');
 const { DiagnosticStructuredOutput } = require('./src/diagnostics/diagnostic-structured-output.ets');
+const { parseDump } = require('./src/compiler.ets');
 
 // Current JVM production classes, not the old frozen reference. The external
 // FragmentSyntax.java is the actual embedding implementation, never a copy.
@@ -21,7 +22,8 @@ const empty = path.join(work, 'empty');
 fs.mkdirSync(out); fs.mkdirSync(empty);
 process.once('exit', () => fs.rmSync(work, { recursive: true, force: true }));
 const built = spawnSync('javac', ['--release', '21', '-proc:none', '-implicit:none', '-sourcepath', empty,
-  '-cp', classes, '-d', out, fragment, path.join(__dirname, 'test-tools/FragmentSyntaxOracle.java')], { encoding: 'utf8' });
+  '-cp', classes, '-d', out, fragment, ...['FragmentSyntaxOracle.java', 'ParserDumpMain.java', 'DumpOutput.java']
+    .map(name => path.join(__dirname, 'test-tools', name))], { encoding: 'utf8' });
 assert.equal(built.status, 0, built.stderr);
 const file = 'fragment.deal';
 function oracle(source, mode = 'syntax') {
@@ -148,7 +150,6 @@ for (const [name, source] of Object.entries({
 // exact current failure; do not rewrite valid source into accepted substitutes.
 for (const [name, source, expected, failures] of [
   ['optional chain', 'let field = (missing?.value);', '(missing?.value)', [['E1037', 21, 22], ['E1007', 22, 27]]],
-  ['trailing argument comma', 'let field = missing(1,);', 'missing(1,)', [['E1055', 22, 23]]],
   ['binary radix', 'let field = 0b101;', '0b101', [['E1053', 13, 17]]],
 ]) test(`BLOCKED inherited grammar: ${name}`, () => {
   assert.deepEqual(JSON.parse(oracle(source))[1], [expected]);
@@ -296,4 +297,150 @@ for (const [label, operator, rhs, priorSpan] of [
   for (const binding of parsed.parsed.program.statements) {
     assert.throws(() => parsed.initializerSource(binding.initializer), /successful syntax parse/);
   }
+});
+
+function compareCommaParse(label, source, sourceFile = file) {
+  const run = spawnSync('java', ['-cp', [out, classes].join(path.delimiter),
+    'deal.arkts.test.ParserDumpMain', sourceFile, source], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(run.status, 0, run.stderr);
+  const parsed = SyntaxSource.parse(source, sourceFile);
+  const dump = parseDump(source, sourceFile);
+  const diagnostics = DiagnosticStructuredOutput.toV3Json(parsed.diagnostics(), null, null, null);
+  const jvmDiagnostics = sourceFile === file ? oracle(source, 'diagnostics') : null;
+  const directory = process.env.DEAL_COMMA_SYNTAX_EVIDENCE;
+  if (directory) {
+    const base = path.join(directory, label);
+    fs.writeFileSync(base + '.deal', source);
+    fs.writeFileSync(base + '.arkts.dump', dump + '\n');
+    fs.writeFileSync(base + '.jvm.dump', run.stdout);
+    fs.writeFileSync(base + '.arkts-diagnostics.json', diagnostics);
+    if (jvmDiagnostics !== null) fs.writeFileSync(base + '.jvm-diagnostics.json', jvmDiagnostics);
+  }
+  assert.equal(dump + '\n', run.stdout);
+  if (jvmDiagnostics !== null) assert.equal(diagnostics, jvmDiagnostics);
+  return parsed;
+}
+
+const trailingExpressions = {
+  'argument': 'missing(1,)',
+  'empty-argument-control': 'missing()',
+  'postfix': '(missing /* callee */)(one, other(2,), /* ) */\r\n ).field[(key)]',
+  'nested-templates': '(`🛰️ ${`inner ${missing(other(1,), "🛰️", /* ) */\r\n  )}`} tail`)',
+  'function-expression': 'function(value: number, /* 🛰️ */): number { return value; }',
+  'async-function-expression': 'async function(value: number,): Promise<number> { return value; }',
+  'arrow': '(one: number, two: number, // 🛰️\r\n ): number => one + two',
+  'async-arrow': 'async (x: number,): Promise<number> => x',
+  'arrow-with-grouped-function-result': '(x,): ((k: number,) => number) => (k,): number => x',
+  'grouped-function-target': 'missing as ((x: number,) => string)',
+  'array-control': '[1, 2,]',
+  'object-control': '{ a: 1, }',
+};
+for (const [label, expression] of Object.entries(trailingExpressions)) test(`trailing comma: ${label}`, () => {
+  const source = label === 'argument' ? 'let field = missing(1,);'
+    : `// 🛰️ prefix\r\nlet field = /* before */ ${expression} /* after */;`;
+  compareCommaParse(label, source);
+  const parsed = compare(source);
+  const initializer = parsed.parsed.program.statements[0].initializer;
+  assert.equal(parsed.initializerSource(initializer), expression);
+  assert.deepEqual(geometry(parsed.parsed.initializerEnvelope(initializer)), authoredGeometry(source, expression));
+});
+
+for (const [label, type, spelling, nodeText] of [
+  ['function-type', '(value: number,) => string', '(value: number) => string'],
+  ['nested-function-type', '(cb: (x: pkg.Row, /* 🛰️ */\r\n ) => string, name: string,) => Promise<pkg.Row>',
+    '(cb: (x: pkg.Row) => string, name: string) => Promise<pkg.Row>'],
+  ['array-function-type', '((x: number,) => string)[]', '((x: number) => string)[]', '(x: number,) => string)[]'],
+  ['empty-function-type-control', '() => number', '() => number'],
+]) test(`trailing comma: ${label}`, () => {
+  const source = `// 🛰️ prefix\r\nlet field: ${type} /* after */;`;
+  compareCommaParse(label, source);
+  const parsed = compare(source, 'types');
+  const annotation = parsed.parsed.program.statements[0].typeAnnotation;
+  assert.equal(spellType(annotation), spelling);
+  assert.deepEqual(geometry(annotation.span), authoredGeometry(source, nodeText ?? type));
+});
+
+test('trailing comma: declarations share parameter syntax, including declaration files', () => {
+  const parameters = 'one: number, two: string, /* 🛰️ ) */\r\n ';
+  const implementation = `export function take(${parameters}): number { return one; }`;
+  compareCommaParse('declaration', implementation);
+  compare(implementation);
+  const declaration = `export function take(${parameters}): number;`;
+  const parsed = compareCommaParse('external-declaration', declaration, 'host.d.deal');
+  assert.deepEqual(parsed.diagnostics(), []);
+  const fn = parsed.parsed.program.statements[0].declaration;
+  assert.equal(fn.isExternal, true);
+  assert.deepEqual(fn.params.map(p => [p.name, spellType(p.type)]), [['one', 'number'], ['two', 'string']]);
+});
+
+test('trailing comma: contextual expression parameters are still untyped in the AST', () => {
+  for (const [label, expression] of [
+    ['contextual-arrow', '(arg,): number => arg'],
+    ['contextual-function', 'function(arg,): number { return arg; }'],
+  ]) {
+    const source = `let field: (value: number,) => number = ${expression};`;
+    compareCommaParse(label, source);
+    const parsed = compare(source);
+    const value = parsed.parsed.program.statements[0].initializer;
+    assert.equal(value.params.length, 1);
+    assert.equal(value.params[0].type, null);
+    assert.equal(parsed.initializerSource(value), expression);
+  }
+});
+
+test('malformed function type: missing colon before trailing comma', () => {
+  const source = 'let f: (x: number, y,) => number;\nlet recovered = next;';
+  const parsed = compareCommaParse('type-missing-colon', source);
+  assert.deepEqual(parsed.diagnostics().map(d => [d.code, d.message, geometry(d.range)]),
+    [['E1008', "Expected ':' after parameter name in function type", [file, 1, 21, 1, 22, 20, 21]]]);
+  const [binding, recovered] = parsed.parsed.program.statements;
+  assert.equal(parsed.parsed.program.statements.length, 2);
+  assert.equal(binding.name, 'f');
+  assert.equal(spellType(binding.typeAnnotation), '(x: number) => number');
+  assert.equal(recovered.name, 'recovered');
+  assert.equal(recovered.initializer.name, 'next');
+  assert.throws(() => parsed.initializerSource(recovered.initializer), /successful syntax parse/);
+});
+
+// Expected anchors come from marked fixture tokens. The marks are test-only;
+// neither parser receives them. A retained closer does not make a hole valid.
+for (const [label, marked, codes] of [
+  ['argument-comma-only', 'let bad = missing(«,);', ['E1037']],
+  ['argument-leading-hole', 'let bad = missing(«,1,);', ['E1037']],
+  ['argument-double-at-end', 'let bad = missing(1,«,);', ['E1037']],
+  ['argument-holes', 'let bad = missing(1,«, /* 🛰️ */\r\n «,2,);', ['E1037', 'E1037']],
+  ['nested-argument-holes', 'let bad = missing(other(«,«,),«,);', ['E1037', 'E1037', 'E1037']],
+  ['argument-unclosed', 'let bad = missing(1,«;', ['E1037', 'E1010']],
+  ['type-comma-only', 'let bad: («,) => number = later;', ['E1029']],
+  ['type-leading-hole', 'let bad: («,x: number,) => number = later;', ['E1029']],
+  ['type-holes', 'let bad: (x: number,«, /* 🛰️ */\r\n «,y: string,) => number = later;', ['E1029', 'E1029']],
+  ['type-missing-annotation', 'let bad: (x: «,y: number,) => number = later;', ['E1032']],
+  ['declaration-comma-only', 'function bad(«,): number { return 1; }', ['E1029']],
+  ['declaration-hole', 'function bad(x: number,«,y: string,): number { return x; }', ['E1029']],
+  ['function-expression-holes', 'let bad = function(a: number,«,«,b: number,): number { return a; };', ['E1029', 'E1029']],
+  ['arrow-hole', 'let bad = (x: number,«,): number => x;', ['E1029']],
+  ['arrow-comma-only', 'let bad = («,): number => 0;', ['E1037']],
+  ['arrow-line-break-still-rejected', 'let bad = (x: number,): number /* 🛰️\r\n */ «=> x;', ['E1007']],
+]) test(`malformed comma list: ${label}`, () => {
+  const pieces = marked.split('«');
+  const prefix = '// 🛰️ prefix\r\n';
+  const source = prefix + pieces.join('') + '\r\nlet recovered = next;';
+  const expected = [];
+  let offset = prefix.length + pieces[0].length;
+  for (const piece of pieces.slice(1)) {
+    const token = piece.startsWith('=>') ? '=>' : piece[0];
+    const at = index => {
+      const lines = source.slice(0, index).split(/\r\n|\r|\n/);
+      return [lines.length, lines.at(-1).length + 1];
+    };
+    expected.push([file, ...at(offset), ...at(offset + token.length), offset, offset + token.length]);
+    offset += piece.length;
+  }
+  if (label === 'argument-unclosed') expected.push(expected[0]);
+  const parsed = compareCommaParse(label, source);
+  assert.deepEqual(parsed.diagnostics().map(d => [d.code, geometry(d.range)]),
+    codes.map((code, index) => [code, expected[index]]));
+  const recovered = parsed.parsed.program.statements.at(-1);
+  assert.equal(recovered.name, 'recovered');
+  assert.throws(() => parsed.initializerSource(recovered.initializer), /successful syntax parse/);
 });

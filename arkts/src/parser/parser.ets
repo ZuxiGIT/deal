@@ -1053,7 +1053,9 @@ export class Parser {
 
         while (this.match(TokenType.COMMA)) {
           if (this.peek().type === TokenType.RPAREN) {
-            this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+            if (!this.v16Syntax) {
+              this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+            }
             break;
           }
           if (this.peek().type === TokenType.ELLIPSIS) {
@@ -1065,7 +1067,7 @@ export class Parser {
           const param = this.parseFunctionTypeParam();
           if (param !== null) {
             params.push(param);
-          } else {
+          } else if (!this.v16Syntax || this.peek().type !== TokenType.COMMA) {
             break;
           }
         }
@@ -1098,7 +1100,11 @@ export class Parser {
     }
 
     if (!this.match(TokenType.COLON)) {
-      this.error(DiagnosticCode.E1008, "Expected ':' after parameter name in function type", this.peek());
+      if (this.v16Syntax) {
+        this.expectedToken(DiagnosticCode.E1008, "Expected ':' after parameter name in function type", TokenType.COLON);
+      } else {
+        this.error(DiagnosticCode.E1008, "Expected ':' after parameter name in function type", this.peek());
+      }
       return null;
     }
     const type = this.parseType();
@@ -1280,7 +1286,18 @@ export class Parser {
       return new NamedType(this.spanOf(t), t.lexeme);
     }
 
-    this.error(DiagnosticCode.E1032, 'Expected type name', this.peek());
+    const found: Token = this.peek();
+    if (this.v16Syntax && found.type === TokenType.COMMA) {
+      const facts = new DiagnosticFacts('syntax.type-required', 'parse.type',
+        'DEAL type', found.type.name,
+        ['Provide the intended admitted type annotation; no type is inferred from recovery.'])
+        .withSyntax(new SyntaxContext('type', [], found.type.name,
+          found.lexeme, found.lexeme.length, false));
+      this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1032, 'error',
+        'Expected type name', found).withFacts(facts));
+    } else {
+      this.error(DiagnosticCode.E1032, 'Expected type name', found);
+    }
     return null;
   }
 
@@ -1308,7 +1325,9 @@ export class Parser {
 
     while (this.match(TokenType.COMMA)) {
       if (this.peek().type === TokenType.RPAREN) {
-        this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+        if (!this.v16Syntax) {
+          this.error(DiagnosticCode.E1054, 'Trailing comma in parameter list is not allowed', this.peek());
+        }
         break;
       }
       if (this.peek().type === TokenType.ELLIPSIS) {
@@ -1319,7 +1338,7 @@ export class Parser {
       const param = this.parseParameter(allowUntypedParameters);
       if (param !== null) {
         params.push(param);
-      } else {
+      } else if (!this.v16Syntax || this.peek().type !== TokenType.COMMA) {
         break;
       }
     }
@@ -1605,19 +1624,21 @@ export class Parser {
         const opener: Token = this.previous();
         const args: ExpressionNode[] = [];
         if (this.peek().type !== TokenType.RPAREN) {
-          const first = this.parseExpression();
+          const first = this.parseCallArgument();
           if (first !== null) {
             args.push(first);
           }
           while (this.match(TokenType.COMMA)) {
             if (this.peek().type === TokenType.RPAREN) {
-              this.error(DiagnosticCode.E1055, 'Trailing comma in argument list is not allowed', this.peek());
+              if (!this.v16Syntax) {
+                this.error(DiagnosticCode.E1055, 'Trailing comma in argument list is not allowed', this.peek());
+              }
               break;
             }
-            const arg = this.parseExpression();
+            const arg = this.parseCallArgument();
             if (arg !== null) {
               args.push(arg);
-            } else {
+            } else if (!this.v16Syntax || this.peek().type !== TokenType.COMMA) {
               break;
             }
           }
@@ -1651,6 +1672,15 @@ export class Parser {
     }
 
     return expr;
+  }
+
+  private parseCallArgument(): ExpressionNode | null {
+    // A comma in element position diagnoses a hole; the list owns that separator.
+    if (this.v16Syntax && this.peek().type === TokenType.COMMA) {
+      this.expressionRequired(this.peek());
+      return null;
+    }
+    return this.parseExpression();
   }
 
   private parsePrimary(): ExpressionNode | null {
