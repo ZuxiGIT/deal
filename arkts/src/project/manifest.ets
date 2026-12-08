@@ -749,7 +749,31 @@ export class ProjectConfigBatchOutcome {
   }
 }
 
+function observed(value: StrictJsonValue | null): string {
+  if (value === null) {
+    return 'absent';
+  }
+  if (value instanceof StrictStringVal) {
+    return value.value;
+  }
+  if (value instanceof StrictNumberVal) {
+    return value.sourceText;
+  }
+  if (value instanceof StrictBoolVal) {
+    return value.value ? 'true' : 'false';
+  }
+  if (value instanceof StrictNullVal) {
+    return 'null';
+  }
+  if (value instanceof StrictArrayVal) {
+    return 'array';
+  }
+  return 'object';
+}
+
 class ManifestValidation {
+  private static readonly EXTERNAL_SPECIFIER: RegExp =
+    new RegExp('^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$');
   private readonly document: StrictJsonDocument;
   private readonly root: StrictObjectVal;
   private readonly members: Map<string, StrictJsonValue>;
@@ -809,7 +833,7 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         'deal.json: \'languageVersion\' must be the JSON string "1.6"',
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
-        'languageVersion', 'string "1.6"', ProjectConfigValidator.observed(value), null);
+        'languageVersion', 'string "1.6"', observed(value), null);
     }
     if (value.value !== StrictManifestParser.LANGUAGE_VERSION) {
       return ProjectConfigValidator.constraintMember(
@@ -830,7 +854,7 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         "deal.json: 'backend' must be a string",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
-        'backend', 'string', ProjectConfigValidator.observed(value), 'luajit');
+        'backend', 'string', observed(value), 'luajit');
     }
     if (value.value !== 'luajit' && value.value !== 'jvm'
         && value.value !== 'js' && value.value !== 'llvm') {
@@ -854,7 +878,7 @@ class ManifestValidation {
         "deal.json: 'moduleRoots' must be an array of relative strings",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
         'moduleRoots', 'array of relative path strings',
-        ProjectConfigValidator.observed(value), null)];
+        observed(value), null)];
     }
     const failures: ProjectConfigFailure[] = [];
     for (let i = 0; i < value.elements.length; i++) {
@@ -875,9 +899,9 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         "deal.json: 'moduleRoots' entries must be strings", range,
         'config.value-kind', 'moduleRoots', 'relative path string',
-        ProjectConfigValidator.observed(element), null);
+        observed(element), null);
     }
-    const failure = ProjectConfigValidator.pathTextFailure("'moduleRoots' entry",
+    const failure = ManifestValidation.pathTextFailure("'moduleRoots' entry",
       element.value, range, ['moduleRoots']);
     if (failure !== null) {
       return failure;
@@ -901,10 +925,10 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         "deal.json: 'output' must be a non-empty string",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
-        'output', 'non-empty path string', ProjectConfigValidator.observed(value), null);
+        'output', 'non-empty path string', observed(value), null);
     }
     const range = this.document.rangeOf(value) as SourceScalarRange;
-    const failure = ProjectConfigValidator.pathTextFailure("'output'", value.value,
+    const failure = ManifestValidation.pathTextFailure("'output'", value.value,
       range, ['output']);
     if (failure !== null) {
       return failure;
@@ -922,7 +946,7 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         "deal.json: 'stdlib' must be a string",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
-        'stdlib', 'string "1.6"', ProjectConfigValidator.observed(value), '1.6');
+        'stdlib', 'string "1.6"', observed(value), '1.6');
     }
     if (value.value !== StrictManifestParser.LANGUAGE_VERSION) {
       return ProjectConfigValidator.constraintMember(
@@ -943,7 +967,7 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintMember(
         "deal.json: 'dependencies' must be a JSON object",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
-        'dependencies', 'object', ProjectConfigValidator.observed(value), null);
+        'dependencies', 'object', observed(value), null);
     }
     this.dependencies = value;
     return null;
@@ -959,7 +983,7 @@ class ManifestValidation {
         "deal.json: 'externals' must be an object mapping import specifiers to entry objects",
         this.document.rangeOf(value) as SourceScalarRange, 'config.value-kind',
         'externals', 'object of declaration entries',
-        ProjectConfigValidator.observed(value), null)];
+        observed(value), null)];
     }
     const failures: ProjectConfigFailure[] = [];
     const entries: string[] = [];
@@ -982,7 +1006,7 @@ class ManifestValidation {
 
   private external(specifier: string, value: StrictJsonValue): ProjectConfigFailure | null {
     const range = this.document.rangeOf(value) as SourceScalarRange;
-    if (!ProjectConfigValidator.EXTERNAL_SPECIFIER.test(specifier)) {
+    if (!ManifestValidation.EXTERNAL_SPECIFIER.test(specifier)) {
       return ProjectConfigValidator.constraintPath(
         "deal.json: external specifier must contain non-empty '/'-separated ASCII name "
           + "components (letters, digits, '.', '_' or '-'), with an optional leading '/'",
@@ -994,7 +1018,7 @@ class ManifestValidation {
         "deal.json: externals entry '" + specifier
           + "' must be an object with a 'declaration' string",
         range, 'config.value-kind', ['externals', specifier],
-        'object with declaration string', ProjectConfigValidator.observed(value));
+        'object with declaration string', observed(value));
     }
     const declaration = value.members.get('declaration');
     const path = ['externals', specifier, 'declaration'];
@@ -1009,9 +1033,9 @@ class ManifestValidation {
       return ProjectConfigValidator.constraintPath(
         "deal.json: externals entry '" + specifier + "': 'declaration' must be a string",
         declarationRange, 'config.value-kind', path, 'host declaration path string',
-        ProjectConfigValidator.observed(declaration));
+        observed(declaration));
     }
-    const failure = ProjectConfigValidator.pathTextFailure(
+    const failure = ManifestValidation.pathTextFailure(
       "externals entry '" + specifier + "' declaration", declaration.value,
       declarationRange, path);
     if (failure !== null) {
@@ -1030,70 +1054,6 @@ class ManifestValidation {
     return null;
   }
 
-  manifest(): ProjectManifest {
-    const ranges = new Map<string, SourceScalarRange>();
-    const fields = ['languageVersion', 'backend', 'moduleRoots', 'output',
-      'stdlib', 'dependencies', 'externals'];
-    for (let i = 0; i < fields.length; i++) {
-      const value = this.members.get(fields[i]);
-      if (value !== undefined) {
-        ranges.set(fields[i], this.document.rangeOf(value) as SourceScalarRange);
-      }
-    }
-    return new ProjectManifest(this.languageVersion === null ? '' : this.languageVersion,
-      this.moduleRoots, this.output, this.backend, this.stdlib, this.dependencies,
-      this.externals, ranges);
-  }
-}
-
-export class ProjectConfigValidator {
-  private static readonly DOCUMENT_START: SourceScalarRange =
-    new SourceScalarRange(1, 1, 1, 1, 0, 0);
-  private static readonly EXTERNAL_SPECIFIER: RegExp =
-    new RegExp('^/?[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$');
-
-  static validate(document: StrictJsonDocument): ProjectConfigOutcome {
-    const result = ProjectConfigValidator.validateInternal(document, false);
-    return new ProjectConfigOutcome(result.manifest,
-      result.failures.length === 0 ? null : result.failures[0]);
-  }
-
-  static validateBatch(document: StrictJsonDocument): ProjectConfigBatchOutcome {
-    return ProjectConfigValidator.validateInternal(document, true);
-  }
-
-  private static validateInternal(document: StrictJsonDocument,
-                                  batch: boolean): ProjectConfigBatchOutcome {
-    if (document.root === null) {
-      return new ProjectConfigBatchOutcome(null,
-        [ProjectConfigValidator.constraintMember(
-          "deal.json: missing required member 'languageVersion'",
-          ProjectConfigValidator.DOCUMENT_START, 'config.required-member',
-          'languageVersion', 'string "1.6"', 'absent', null)]);
-    }
-    const root = document.root;
-    if (!(root instanceof StrictObjectVal)) {
-      return new ProjectConfigBatchOutcome(null,
-        [ProjectConfigValidator.constraintMember(
-          'deal.json: manifest root must be a JSON object',
-          document.rangeOf(root) as SourceScalarRange, 'config.root-kind', '',
-          'object', ProjectConfigValidator.observed(root), null)]);
-    }
-    const walk = new ManifestValidation(document, root);
-    const failures: ProjectConfigFailure[] = [];
-    for (let field = 0; field < 7; field++) {
-      const found = walk.field(field, batch);
-      for (let i = 0; i < found.length; i++) {
-        failures.push(found[i]);
-      }
-      if (!batch && found.length !== 0) {
-        break;
-      }
-    }
-    return new ProjectConfigBatchOutcome(
-      failures.length === 0 ? walk.manifest() : null, failures);
-  }
-
   private static pathTextFailure(what: string, value: string, range: SourceScalarRange,
                                  path: string[]): ProjectConfigFailure | null {
     if (value.length === 0) {
@@ -1101,7 +1061,7 @@ export class ProjectConfigValidator {
         'deal.json: ' + what + ' must be a non-empty string', range,
         'config.empty-path', path, 'non-empty path string', value);
     }
-    if (ProjectConfigValidator.hasUnpairedSurrogate(value)) {
+    if (ManifestValidation.hasUnpairedSurrogate(value)) {
       return ProjectConfigValidator.constraintPath(
         'deal.json: ' + what + ' must be scalar-valid (no unpaired UTF-16 surrogates)',
         range, 'config.path-unicode', path, 'scalar-valid path string', value);
@@ -1133,26 +1093,66 @@ export class ProjectConfigValidator {
     return false;
   }
 
-  private static observed(value: StrictJsonValue | null): string {
-    if (value === null) {
-      return 'absent';
+  manifest(): ProjectManifest {
+    const ranges = new Map<string, SourceScalarRange>();
+    const fields = ['languageVersion', 'backend', 'moduleRoots', 'output',
+      'stdlib', 'dependencies', 'externals'];
+    for (let i = 0; i < fields.length; i++) {
+      const value = this.members.get(fields[i]);
+      if (value !== undefined) {
+        ranges.set(fields[i], this.document.rangeOf(value) as SourceScalarRange);
+      }
     }
-    if (value instanceof StrictStringVal) {
-      return value.value;
+    return new ProjectManifest(this.languageVersion === null ? '' : this.languageVersion,
+      this.moduleRoots, this.output, this.backend, this.stdlib, this.dependencies,
+      this.externals, ranges);
+  }
+}
+
+export class ProjectConfigValidator {
+  private static readonly DOCUMENT_START: SourceScalarRange =
+    new SourceScalarRange(1, 1, 1, 1, 0, 0);
+
+  static validate(document: StrictJsonDocument): ProjectConfigOutcome {
+    const result = ProjectConfigValidator.validateInternal(document, false);
+    return new ProjectConfigOutcome(result.manifest,
+      result.failures.length === 0 ? null : result.failures[0]);
+  }
+
+  static validateBatch(document: StrictJsonDocument): ProjectConfigBatchOutcome {
+    return ProjectConfigValidator.validateInternal(document, true);
+  }
+
+  private static validateInternal(document: StrictJsonDocument,
+                                  batch: boolean): ProjectConfigBatchOutcome {
+    if (document.root === null) {
+      return new ProjectConfigBatchOutcome(null,
+        [ProjectConfigValidator.constraintMember(
+          "deal.json: missing required member 'languageVersion'",
+          ProjectConfigValidator.DOCUMENT_START, 'config.required-member',
+          'languageVersion', 'string "1.6"', 'absent', null)]);
     }
-    if (value instanceof StrictNumberVal) {
-      return value.sourceText;
+    const root = document.root;
+    if (!(root instanceof StrictObjectVal)) {
+      return new ProjectConfigBatchOutcome(null,
+        [ProjectConfigValidator.constraintMember(
+          'deal.json: manifest root must be a JSON object',
+          document.rangeOf(root) as SourceScalarRange, 'config.root-kind', '',
+          'object', observed(root), null)]);
     }
-    if (value instanceof StrictBoolVal) {
-      return value.value ? 'true' : 'false';
+    const walk = new ManifestValidation(document, root);
+    const failures: ProjectConfigFailure[] = [];
+    for (let field = 0; field < 7; field++) {
+      const found = walk.field(field, batch);
+      for (let i = 0; i < found.length; i++) {
+        failures.push(found[i]);
+      }
+      if (!batch && found.length !== 0) {
+        break;
+      }
     }
-    if (value instanceof StrictNullVal) {
-      return 'null';
-    }
-    if (value instanceof StrictArrayVal) {
-      return 'array';
-    }
-    return 'object';
+    return new ProjectConfigBatchOutcome(
+      failures.length === 0 ? walk.manifest() : null, failures);
   }
 
   static constraintMember(message: string, range: SourceScalarRange, reason: string,
