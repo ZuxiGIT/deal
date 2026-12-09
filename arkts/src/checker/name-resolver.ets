@@ -4,7 +4,7 @@
 // the scopeMap consumed by the TypeChecker.
 
 import {
-  Span, StatementNode, ExpressionNode, TypeNode, Block, ClassField, ClassDeclaration,
+  Span, StatementNode, ExpressionNode, TypeNode, Block, ClassField, ClassDeclaration, FileDirectives,
   FunctionDeclaration, VariableDeclaration, IfStatement, ElseIfBranch, ElseBlockBranch,
   WhileStatement, ForStatement, ForOfStatement, TryStatement, BreakStatement, ContinueStatement,
   ReturnStatement, ExpressionStatement, DeleteStatement, ThrowStatement, ImportDeclaration,
@@ -26,7 +26,7 @@ import {
 } from '../types/types';
 import { BuiltinErrorDeclaration } from './builtin-error';
 import { DeclarationNode } from './checked-selections';
-import { ModuleNotFoundException, ModuleResolver } from './module-resolver';
+import { ClosedModuleResolver, ModuleNotFoundException, ModuleResolver } from './module-resolver';
 import {
   ClassSymbol, FunctionSymbol, IntrinsicResolverContract, IntrinsicSymbol, ModuleSymbol,
   Symbol, SymbolTable, VariableSymbol
@@ -73,6 +73,7 @@ export class NameResolver {
   private loopDepth: number = 0;
   private unknownTypeOccurrences: Set<string> = new Set<string>();
   private modulesInProgress: Set<string>;
+  private shapeOnly: boolean = false;
 
   constructor(modulePath: string, moduleResolver: ModuleResolver,
               modulesInProgress: Set<string> | null,
@@ -126,13 +127,19 @@ export class NameResolver {
       Types.providerModuleOf(wiringPath));
   }
 
-  private errorClassType(): TypeClass {
-    return Types.classType('Error', NameResolver.intrinsicErrorIdentity(), null);
-  }
-
   // =======================================================================
   // Public API
   // =======================================================================
+
+  // Validate data-position shape in an empty scope. The erased tree is only
+  // for validation: neither a resolved type nor a synthetic nominal escapes.
+  static validateTypeShape(type: TypeNode): CompilerDiagnostic[] {
+    const resolver = new NameResolver(type.span.file, new ClosedModuleResolver(), null, null);
+    resolver.shapeOnly = true;
+    resolver.resolve(new ProgramNode(type.span, [], FileDirectives.empty()));
+    resolver.resolveTypeNode(NameResolver.eraseTypeNominals(type));
+    return resolver.diagnosticsValue().slice();
+  }
 
   resolve(program: ProgramNode): SymbolTable {
     this.seedIntrinsics();
@@ -753,6 +760,48 @@ export class NameResolver {
   // Type resolution from TypeNode
   // =======================================================================
 
+  private static eraseTypeNominals(node: TypeNode): TypeNode {
+    if (node instanceof NamedType) {
+      const name = node.name;
+      if (NameResolver.builtinDataType(name) !== null || name === 'void' || name === 'never') {
+        return new NamedType(node.span, name);
+      }
+      return new NamedType(node.span, 'unknown');
+    }
+    if (node instanceof QualifiedType) return new NamedType(node.span, 'unknown');
+    if (node instanceof ArrayTypeNode) {
+      return new ArrayTypeNode(node.span, NameResolver.eraseTypeNominals(node.elementType), node.readonly);
+    }
+    if (node instanceof NullableType) {
+      return new NullableType(node.span, NameResolver.eraseTypeNominals(node.innerType), node.undefinedMember);
+    }
+    if (node instanceof FunctionTypeNode) {
+      const params: FunctionTypeParam[] = [];
+      for (const p of node.params) {
+        params.push(new FunctionTypeParam(p.span, p.name, NameResolver.eraseTypeNominals(p.type)));
+      }
+      return new FunctionTypeNode(node.span, params, NameResolver.eraseTypeNominals(node.returnType), node.isAsync);
+    }
+    throw new Error('Unsupported type syntax');
+  }
+
+  private validateFunctionTypeParameters(node: FunctionTypeNode): void {
+    const byName = new Map<string, FunctionTypeParam>();
+    for (const p of node.params) {
+      this.checkNoDollar(p.name, p.span);
+      const previous = byName.get(p.name);
+      if (previous !== undefined) {
+        const facts = new DiagnosticFacts('declaration.duplicate-parameter', 'declare.parameter',
+          'unique parameter name', p.name, ['Choose distinct parameter names.']);
+        this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2002,
+          "Duplicate parameter '" + p.name + "'", p.span.range()).withFacts(facts)
+          .withNote('Previous parameter declaration', previous.span.range()));
+      } else {
+        byName.set(p.name, p);
+      }
+    }
+  }
+
   private rejectVoidDataAnnotation(node: TypeNode): void {
     if (node instanceof NamedType) {
       if (node.name === 'void' || node.name === 'never') {
@@ -834,9 +883,12 @@ export class NameResolver {
     }
     if (tn instanceof FunctionTypeNode) {
       const paramTypes: DealType[] = [];
+      // In the canonical shape lane, validate the entire binding list before
+      // resolving any parameter types, as the current JVM resolver does.
+      if (this.shapeOnly) this.validateFunctionTypeParameters(tn);
       for (let i = 0; i < tn.params.length; i++) {
         const p = tn.params[i];
-        this.checkNoDollar(p.name, p.span);
+        if (!this.shapeOnly) this.checkNoDollar(p.name, p.span);
         const pt = this.resolveTypeNode(p.type);
         if (pt === TypeErrorType.INSTANCE) {
           return TypeErrorType.INSTANCE;
@@ -877,39 +929,25 @@ export class NameResolver {
     return exportType;
   }
 
+  private static builtinDataType(name: string): DealType | null {
+    switch (name) {
+      case 'null': return TypeNull.INSTANCE;
+      case 'boolean': return TypeBoolean.INSTANCE;
+      case 'number': return TypeNumber.INSTANCE;
+      case 'string': return TypeString.INSTANCE;
+      case 'Record<string, unknown>': return TypeTable.INSTANCE;
+      case 'Record<string, string>': return TypeTable.STRING;
+      case 'undefined': return TypeUndefined.INSTANCE;
+      case 'unknown': return TypeUnknown.INSTANCE;
+      case 'Error': return Types.classType('Error', NameResolver.intrinsicErrorIdentity(), null);
+      default: return null;
+    }
+  }
+
   private resolveNamedType(nt: NamedType): DealType {
     const name = nt.name;
-    if (name === 'null') {
-      return TypeNull.INSTANCE;
-    }
-    if (name === 'boolean') {
-      return TypeBoolean.INSTANCE;
-    }
-    if (name === 'number') {
-      return TypeNumber.INSTANCE;
-    }
-    if (name === 'string') {
-      return TypeString.INSTANCE;
-    }
-    if (name === 'Record<string, unknown>') {
-      return TypeTable.INSTANCE;
-    }
-    if (name === 'Record<string, string>') {
-      return TypeTable.STRING;
-    }
-    if (name === 'undefined') {
-      return TypeUndefined.INSTANCE;
-    }
-    if (name === 'unknown') {
-      return TypeUnknown.INSTANCE;
-    }
-    if (name === 'void') {
-      return TypeVoid.INSTANCE;
-    }
-    if (name === 'Error') {
-      return this.errorClassType();
-    }
-
+    const builtin = NameResolver.builtinDataType(name);
+    if (builtin !== null) return builtin;
     const sym = this.currentScope.resolve(name);
     if (sym instanceof ClassSymbol) {
       this.selectedTypes.set(nt, sym);

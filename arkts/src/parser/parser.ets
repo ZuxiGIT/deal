@@ -92,6 +92,16 @@ export class ParseResult {
   }
 }
 
+export class TypeAnnotationParseResult {
+  readonly type: TypeNode | null;
+  readonly diagnostics: CompilerDiagnostic[];
+
+  constructor(type: TypeNode | null, diagnostics: CompilerDiagnostic[]) {
+    this.type = type;
+    this.diagnostics = diagnostics.slice();
+  }
+}
+
 class FunctionSuffix {
   readonly params: Parameter[];
   readonly returnType: TypeNode;
@@ -174,6 +184,9 @@ export class Parser {
   private evaluator: FileDirectiveEvaluator;
   private claimedEvents: CompilerDirective[] = [];
   private readonly v16Syntax: boolean;
+  // Only an isolated annotation can scan for recovery without crossing into
+  // an enclosing arrow, field, or declaration. It never publishes recovery.
+  private standaloneTypeRecovery: boolean = false;
   private readonly expressionEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>();
   private readonly initializerEnvelopes: Map<ExpressionNode, Span> = new Map<ExpressionNode, Span>();
 
@@ -205,6 +218,26 @@ export class Parser {
   // =======================================================================
   // Public API
   // =======================================================================
+
+  // A standalone v1.6 annotation is not a class field or a recovered program.
+  // Use the supplied source directly so core ranges include its original whitespace.
+  static parseTypeAnnotation(source: string, file: string): TypeAnnotationParseResult {
+    const lexed = new Lexer(source, file, false, true).tokenize();
+    if (lexed.hasErrors()) return new TypeAnnotationParseResult(null, lexed.diagnostics);
+    const parser = new Parser(lexed.tokens, file, lexed.directiveEvents, true);
+    parser.standaloneTypeRecovery = true;
+    const type = parser.parseType();
+    const diagnostics = lexed.diagnostics.concat(parser.diagnostics);
+    for (const diagnostic of diagnostics) {
+      if (diagnostic.severity === 'error') return new TypeAnnotationParseResult(null, diagnostics);
+    }
+    if (type === null) throw new Error('Type parser failed without a diagnostic');
+    if (!parser.isAtEnd()) {
+      parser.expectedToken(DiagnosticCode.E1032, 'Expected end of type annotation', TokenType.EOF);
+      return new TypeAnnotationParseResult(null, lexed.diagnostics.concat(parser.diagnostics));
+    }
+    return new TypeAnnotationParseResult(type, diagnostics);
+  }
 
   parse(): ParseResult {
     this.evaluator.evaluateParentEvents(this.directiveEvents);
@@ -1034,6 +1067,10 @@ export class Parser {
   }
 
   private tryParseFunctionTypeNode(): TypeNode | null {
+    // An opening parenthesis cannot name a parameter. Do not recover across
+    // a grouped type and consume the enclosing arrow as this type's arrow.
+    if (this.standaloneTypeRecovery && this.pos + 1 < this.tokens.length
+        && this.tokens[this.pos + 1].type === TokenType.LPAREN) return null;
     const savedPos = this.pos;
     const diagSize = this.diagnostics.length;
 
@@ -1050,6 +1087,8 @@ export class Parser {
         const first = this.parseFunctionTypeParam();
         if (first !== null) {
           params.push(first);
+        } else if (this.standaloneTypeRecovery) {
+          this.recoverFunctionTypeParameter();
         }
 
         while (this.match(TokenType.COMMA)) {
@@ -1068,6 +1107,8 @@ export class Parser {
           const param = this.parseFunctionTypeParam();
           if (param !== null) {
             params.push(param);
+          } else if (this.standaloneTypeRecovery) {
+            this.recoverFunctionTypeParameter();
           } else if (!this.v16Syntax || this.peek().type !== TokenType.COMMA) {
             break;
           }
@@ -1117,6 +1158,25 @@ export class Parser {
       nameToken.lexeme, type);
   }
 
+  // Local to the speculative function-type list. If the ')' and arrow are
+  // not found, the caller still rolls back these diagnostics and tokens.
+  private recoverFunctionTypeParameter(): void {
+    let parentheses: number = 0;
+    let brackets: number = 0;
+    while (!this.isAtEnd()) {
+      const kind = this.peek().type;
+      if (kind === TokenType.LBRACE || kind === TokenType.RBRACE || kind === TokenType.SEMICOLON) return;
+      if (parentheses === 0 && brackets === 0 && (kind === TokenType.COMMA || kind === TokenType.RPAREN)) return;
+      if (kind === TokenType.LPAREN) parentheses++;
+      else if (kind === TokenType.RPAREN) {
+        if (parentheses === 0) return;
+        parentheses--;
+      } else if (kind === TokenType.LBRACKET) brackets++;
+      else if (kind === TokenType.RBRACKET && brackets > 0) brackets--;
+      this.advance();
+    }
+  }
+
   private skipRestArmTokens(): void {
     this.advance(); // ELLIPSIS
     if (this.match(TokenType.IDENTIFIER)) {
@@ -1145,7 +1205,17 @@ export class Parser {
       return null;
     }
 
-    return this.parseNullableSuffix(inner);
+    const result = this.parseNullableSuffix(inner);
+    if (this.v16Syntax && this.peek().type === TokenType.AMPERSAND) {
+      const intersection = this.advance();
+      this.rejectedSubset(DiagnosticCode.E1042,
+        'Intersection types are not supported; choose one declared type', intersection,
+        'intersection-type', 'supported DEAL syntax',
+        'Declare the intended nominal fields in one class; DEAL does not combine structural type contracts.',
+        'intersection-type');
+      this.parseType();
+    }
+    return result;
   }
 
   private static isPlainNullish(type: TypeNode): boolean {
@@ -1205,7 +1275,9 @@ export class Parser {
   private parseArraySuffixes(primary: TypeNode): TypeNode {
     let type = primary;
     while (this.match(TokenType.LBRACKET)) {
-      if (!this.match(TokenType.RBRACKET)) {
+      if (this.v16Syntax) {
+        this.expectCloser(TokenType.RBRACKET, DiagnosticCode.E1031, "Expected ']' in array type", this.previous());
+      } else if (!this.match(TokenType.RBRACKET)) {
         this.error(DiagnosticCode.E1031, "Expected ']' in array type", this.peek());
       }
       type = new ArrayTypeNode(this.spanBetween(this.tokenSpanStartOfType(type), this.previousOrCurrent()), type);
@@ -1216,16 +1288,42 @@ export class Parser {
   private parsePrimaryType(): TypeNode | null {
     const tt = this.peek().type;
 
+    if (this.standaloneTypeRecovery && (tt === TokenType.LBRACKET || tt === TokenType.LBRACE)) {
+      const opener = this.advance();
+      const tuple = tt === TokenType.LBRACKET;
+      const feature = tuple ? 'tuple-type' : 'inline-object-type';
+      this.rejectedSubset(DiagnosticCode.E1042, tuple
+        ? 'Tuple types are not supported; choose an array or nominal class'
+        : 'Inline object types are not supported; declare a nominal class with fields', opener,
+        feature, 'supported DEAL syntax',
+        'Use an array for one element type or a declared class for named typed fields; Record<string, unknown> requires checked extraction on reads.',
+        feature);
+      this.skipBalancedType(tt, tuple ? TokenType.RBRACKET : TokenType.RBRACE);
+      return new NamedType(this.spanOf(opener), 'unknown');
+    }
+    if (this.standaloneTypeRecovery && (tt === TokenType.STRING_LITERAL || tt === TokenType.NUMBER_LITERAL
+        || tt === TokenType.TRUE || tt === TokenType.FALSE || tt === TokenType.MINUS)) {
+      const literal = this.advance();
+      this.rejectedSubset(DiagnosticCode.E1042, 'Literal types are not supported; use string, number or boolean',
+        literal, 'literal-type', 'supported DEAL syntax',
+        'Choose the primitive type and validate any value-specific constraint explicitly; a primitive annotation is not a literal-value constraint.',
+        'literal-type');
+      if (tt === TokenType.MINUS && this.peek().type === TokenType.NUMBER_LITERAL) this.advance();
+      return new NamedType(this.spanOf(literal), 'unknown');
+    }
+
     if (tt === TokenType.LPAREN) {
       const lparen = this.advance();
       const inner = this.parseType();
       if (inner === null) {
         return null;
       }
-      if (inner instanceof NamedType && (inner.name === 'void' || inner.name === 'never')) {
+      if (inner instanceof NamedType && (inner.name === 'void' || !this.v16Syntax && inner.name === 'never')) {
         this.error(DiagnosticCode.E1032, 'Parenthesized ' + inner.name + ' is not a data type', lparen);
       }
-      if (!this.match(TokenType.RPAREN)) {
+      if (this.v16Syntax) {
+        this.expectCloser(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after type", lparen);
+      } else if (!this.match(TokenType.RPAREN)) {
         this.error(DiagnosticCode.E1015, "Expected ')' after type", this.peek());
       }
       return inner;
@@ -1238,6 +1336,21 @@ export class Parser {
 
     if (Parser.isIdentifier(tt)) {
       const first = this.advance();
+      if (this.standaloneTypeRecovery && this.peek().type === TokenType.LT
+          && (first.lexeme === 'Array' || first.lexeme === 'Promise')) {
+        const array = first.lexeme === 'Array';
+        const feature = array ? 'array-generic-type' : 'promise-data-type';
+        this.rejectedSubset(DiagnosticCode.E1042, array
+          ? 'Array<T> is not supported; spell array types T[]'
+          : 'Promise<T> is not a data type; use it only as an async result annotation', first,
+          feature, 'supported DEAL syntax', array
+            ? 'Use T[] or readonly T[] for the intended element type.'
+            : 'Async operations require immediate await in async bodies; they cannot be stored, passed or inspected as data.',
+          feature);
+        this.advance();
+        this.skipBalancedType(TokenType.LT, TokenType.GT);
+        return new NamedType(this.spanOf(first), 'unknown');
+      }
       if (first.lexeme === 'Record') {
         this.expect(TokenType.LT, DiagnosticCode.E1032, "Expected '<' after Record");
         const key = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1032, 'Expected string key type');
@@ -1264,8 +1377,14 @@ export class Parser {
           return new NamedType(this.spanOf(first), first.lexeme);
         }
         if (this.peek().type === TokenType.DOT) {
-          this.error(DiagnosticCode.E1058,
-            'Type names admit at most one module or class qualifier component', this.peek());
+          const message = 'Type names admit at most one module or class qualifier component';
+          if (this.v16Syntax) {
+            this.subsetError(DiagnosticCode.E1058, message, this.peek(),
+              'type-qualifier', 'unqualified type or one module/class qualifier',
+              'Select the intended visible type and exact provider; no import or provider substitution is inferred.');
+          } else {
+            this.error(DiagnosticCode.E1058, message, this.peek());
+          }
           while (this.peek().type === TokenType.DOT) {
             this.advance();
             if (this.peek().type === TokenType.IDENTIFIER) {
@@ -1288,18 +1407,34 @@ export class Parser {
     }
 
     const found: Token = this.peek();
-    if (this.v16Syntax && found.type === TokenType.COMMA) {
+    if (this.v16Syntax) {
+      const lexeme = found.lexeme;
+      let end = Math.min(80, lexeme.length);
+      if (end < lexeme.length && end > 0) {
+        const before = lexeme.charCodeAt(end - 1);
+        const after = lexeme.charCodeAt(end);
+        if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
+      }
       const facts = new DiagnosticFacts('syntax.type-required', 'parse.type',
         'DEAL type', found.type.name,
         ['Provide the intended admitted type annotation; no type is inferred from recovery.'])
         .withSyntax(new SyntaxContext('type', [], found.type.name,
-          found.lexeme, found.lexeme.length, false));
+          lexeme.substring(0, end), lexeme.length, end < lexeme.length));
       this.diagnostics.push(this.fromTokenAnchor(DiagnosticCode.E1032, 'error',
         'Expected type name', found).withFacts(facts));
     } else {
       this.error(DiagnosticCode.E1032, 'Expected type name', found);
     }
     return null;
+  }
+
+  private skipBalancedType(open: TokenType, close: TokenType): void {
+    let depth: number = 1;
+    while (!this.isAtEnd() && depth > 0) {
+      const kind = this.advance().type;
+      if (kind === open) depth++;
+      else if (kind === close) depth--;
+    }
   }
 
   // =======================================================================
