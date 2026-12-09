@@ -6,6 +6,9 @@ const { spawnSync } = require('node:child_process');
 require('./host-loader.cjs');
 const { lexUiSyntax, UiSyntaxTokenKind: K, UiSyntaxUnavailable } = require('./src/dealui/syntax-tokens.ets');
 const { parseUiSyntaxParameters } = require('./src/dealui/syntax-parameters.ets');
+const { parseUiSyntaxViews, UiSyntaxCall, UiSyntaxWhen, UiSyntaxForEach } = require('./src/dealui/syntax-views.ets');
+const { uiSyntaxViewFacts } = require('./src/dealui/syntax-view-facts.ets');
+const { Literal, PathExpr, Unary, Binary, Has, Action } = require('./src/dealui/model.ets');
 const { UiDiagnostic } = require('./src/dealui/diagnostic.ets');
 const core = process.env.DEAL_UI_ANNOTATION_CORE_CLASSES;
 const ui = process.env.DEAL_UI_ANNOTATION_UI_CLASSES;
@@ -121,4 +124,107 @@ test('adjacent shift tokens coalesce, spaced tokens do not, template content sta
   const source = '`// @ui-root` >> > >>> << < /* gap */ <';
   const tokens = lexUiSyntax('tokens.dealui', source);
   assert.deepEqual(tokens.map(x => [x.kind, x.text]), [[K.TEMPLATE, '// @ui-root'], [K.SYMBOL, '>>'], [K.SYMBOL, '>'], [K.SYMBOL, '>>>'], [K.SYMBOL, '<<'], [K.SYMBOL, '<'], [K.SYMBOL, '<'], [K.EOF, '']]);
+});
+
+function expression(e) {
+  if (e instanceof Literal) return ['literal', e.type, e.value === null ? 'null' : e.value, span(e.span)];
+  if (e instanceof PathExpr) return ['path', e.parts, span(e.span)];
+  if (e instanceof Unary) return ['unary', e.operator, expression(e.operand), span(e.span)];
+  if (e instanceof Binary) return ['binary', e.operator, expression(e.left), expression(e.right), span(e.span)];
+  if (e instanceof Has) return ['has', expression(e.path), span(e.span)];
+  if (e instanceof Action) return ['action', e.name, fields(e.fields), span(e.span)];
+  assert.fail('Unexpected expression');
+}
+const fields = m => [...m].map(([name, e]) => [name, expression(e)]);
+function nodes(body) {
+  return body === null ? [] : body.nodes.map(n => {
+    if (n instanceof UiSyntaxCall) return ['call', n.name, fields(n.arguments_), span(n.span), span(n.argumentSpan), n.body ? span(n.body.span) : [], nodes(n.body)];
+    if (n instanceof UiSyntaxWhen) return ['when', expression(n.condition), span(n.span), nodes(n.thenBody), nodes(n.elseBody)];
+    if (n instanceof UiSyntaxForEach) return ['each', expression(n.source), [n.item.name, type(n.item.type)], expression(n.key), span(n.span), span(n.body.span), nodes(n.body)];
+    assert.fail('Unexpected node');
+  });
+}
+function viewProjection(file, source) {
+  const m = parseUiSyntaxViews(file, source);
+  return ['ok', m.imports.map(i => [i.alias, i.specifier, span(i.span)]),
+    m.views.map(v => [v.name, v.exported, v.root, parameters(v), span(v.span), span(v.body.span)]),
+    { classes: [], imports: [], functions: [], fields: [], viewImports: m.imports.map(i => ({alias: i.alias, module: i.specifier})), views: m.views.map(uiSyntaxViewFacts) },
+    m.views.map(v => nodes(v.body))];
+}
+function viewError(file, source) {
+  try { parseUiSyntaxViews(file, source); } catch (e) {
+    assert.ok(e instanceof UiDiagnostic, e.stack);
+    return ['error', e.code, e.message, e.file, e.line, e.column, e.endLine, e.endColumn, e.expected, e.actual];
+  }
+  assert.fail('Expected view rejection');
+}
+for (const [name, source] of [
+  ['full', 'import * as ui from "./p\\u0061ck";\r\n// @ui-root\r\nexport view Main(rows: readonly Row[], state: State | null,): View {\r\n ui.Column() { When(has(state) && !state.hidden || state.name === "🛰") { ui.Section(title: "yes") { ui.Section() } } Else { ForEach(rows, row: readonly (Row | undefined)[], key: row.id) { ui.Section() { ui.Text(text: row.name, onTap: action app.Pick { id: row.id flag: true, value: null, },); } } } } ui.Section(); }\r\nview Empty(): View {}'],
+  ['precedence', 'view A(): View { C(a: -x + y * z / w - q, b: (x || y) && z, c: x < y === z >= w, d: a !== b, e: a <= b, f: a > b, g: action Run {}) }'],
+  ['roots', 'view A(): View { When(x) { a.Section() { b.Section() } } Else { ForEach(rows, row: Row, key: row.id) { b.Box() { b.Section() } } } Box() { Inner() } } view B(): View { Section() { Wrapper() { Section() } } }'],
+  ['delimiters', 'view A(): View { Box(value: "}", other: "(") {} ; Box() Box(value: "// @ui-root") }'],
+  ['emptyStructural', 'view A(): View { When(true) {} Else {} ForEach(rows, row: Row, key: row.id) {} }'],
+  ['multipleImports', 'import * as a from "a" import * as b from "b" view A(): View { a.Box() }'],
+]) test(`complete syntax and FragmentRegions facts: ${name}`, () => {
+  const [file, ref] = oracle('view-' + name, source);
+  assert.equal(ref[0], 'ok');
+  const actual = viewProjection(file, source);
+  fs.writeFileSync(file + '.arkts.json', JSON.stringify(actual));
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), ref);
+});
+
+test('additional structural delimiter envelopes include empty branches and exclude semicolons from bodies', () => {
+  const source = 'view A(): View { When(true) {} Else {} ForEach(rows, row: Row, key: row.id) {} Box() {}; }';
+  const m = parseUiSyntaxViews('envelopes.dealui', source);
+  const v = m.views[0];
+  const text = s => source.slice(s.column - 1, s.endColumn);
+  assert.equal(text(v.parameterSpan), '()');
+  assert.equal(text(v.body.nodes[0].conditionSpan), '(true)');
+  assert.equal(text(v.body.nodes[0].thenBody.span), '{}');
+  assert.equal(text(v.body.nodes[0].elseBody.span), '{}');
+  assert.equal(text(v.body.nodes[1].argumentSpan), '(rows, row: Row, key: row.id)');
+  assert.equal(text(v.body.nodes[2].span), 'Box() {};');
+  assert.equal(text(v.body.nodes[2].body.span), '{}');
+});
+for (const [name, source, code] of [
+  ['empty', '', 'UI1001'], ['onlyImport', 'import * as a from "a"', 'UI1001'],
+  ['namedImport', 'import { x } from "a" view A(): View {}', 'UI1020'],
+  ['defaultImport', 'import x from "a" view A(): View {}', 'UI1020'],
+  ['sideEffectImport', 'import "a" view A(): View {}', 'UI1020'],
+  ['badHeader', 'export view A(): Other {}', 'UI1009'],
+  ['missingBody', 'view A(): View', 'UI1009'], ['missingClose', 'view A(): View { Box()', 'UI1007'],
+  ['laterView', 'view A(): View {} view B(): View { Box(value: x +) }', 'UI1007'],
+  ['trailing', 'view A(): View {} garbage', 'UI1009'],
+  ['if', 'view A(): View { if(x) {} }', 'UI1021'], ['jsx', 'view A(): View { <Box/> }', 'UI1021'],
+  ['namespace', 'view A(): View { ui.When(x) {} }', 'UI1014'],
+  ['computedEach', 'view A(): View { ForEach(rows.filter(), row: Row, key: row.id) {} }', 'UI1022'],
+  ['arrayEach', 'view A(): View { ForEach([], row: Row, key: row.id) {} }', 'UI1022'],
+  ['eachType', 'view A(): View { ForEach(rows, row: A | B, key: row.id) {} }', 'UI1007'],
+  ['positional', 'view A(): View { Box(x) }', 'UI1023'], ['wrapped', 'view A(): View { Box({x: y}) }', 'UI1023'],
+  ['duplicateArg', 'view A(): View { Box(x: y, x: z) }', 'UI1004'],
+  ['duplicateArgBad', 'view A(): View { Box(x: y, x: bad()) }', 'UI1016'],
+  ['duplicateField', 'view A(): View { Box(x: action Run { x: y, x: z }) }', 'UI1005'],
+  ['duplicateFieldBad', 'view A(): View { Box(x: action Run { x: y, x: bad() }) }', 'UI1016'],
+  ['actionCall', 'view A(): View { Box(x: action Run()) }', 'UI1009'],
+  ...[['x?.y','UI1028'], ['x ?? y','UI1027'], ['x == y','UI1026'], ['x != y','UI1026'], ['x[y]','UI1029'], ['x!','UI1030'], ['x ? y : z','UI1015'], ['x()','UI1016'], ['[]','UI1024'], ['{}','UI1024'], ['`x`','UI1024'], ['x`y`','UI1024'], ['<Row>x','UI1021'], ['typeof x','UI1025'], ['instanceof x','UI1025'], ['x instanceof y','UI1025'], ['x as Row','UI1025'], ['x % y','UI1025'], ['x ** y','UI1025'], ['x & y','UI1025'], ['x | y','UI1025'], ['x << y','UI1025'], ['x >>> y','UI1025'], ['x = y','UI1031'], ['x += y','UI1031'], ['x **= y','UI1031'], ['x &&= y','UI1031'], ['x ??= y','UI1031'], ['x >>>= y','UI1031'], ['x++','UI1031'], ['x--','UI1031']].map(([expr, code], i) => ['expr-' + i, 'view A(): View { Box(value: ' + expr + ') }', code]),
+]) test(`complete view singleton diagnostic: ${name}`, () => {
+  const [file, ref] = oracle('view-error-' + name, source);
+  assert.equal(ref[1], code);
+  const actual = viewError(file, source);
+  fs.writeFileSync(file + '.arkts.json', JSON.stringify(actual));
+  assert.deepEqual(actual, ref);
+});
+for (const [name, expr] of [['xor', 'x ^ y'], ['tilde', '~x'], ['xorAssign', 'x ^= y']]) test(`unprojected operator fails closed: ${name}`, () => {
+  const source = 'view A(): View { Box(value: ' + expr + ') }';
+  const [file, ref] = oracle('operator-' + name, source);
+  assert.equal(ref[1], name === 'xorAssign' ? 'UI1031' : 'UI1025');
+  const actual = viewError(file, source);
+  assert.equal(actual[1], 'E1001');
+  fs.writeFileSync(file + '.arkts.json', JSON.stringify(actual));
+});
+for (const literal of ['42', '1_2', '0b11', '0o11', '1.', '0xFF', '1e+3', '1e400']) test(`complete view refuses numeric ${literal}`, () => {
+  const source = `view A(): View {} view B(): View { Box(value: ${literal}) }`;
+  const [file, ref] = oracle('view-number-' + literal.replace(/[^a-zA-Z0-9]/g, '_'), source);
+  assert.equal(ref[0], literal === '1e400' ? 'error' : 'ok');
+  assert.throws(() => parseUiSyntaxViews(file, source), UiSyntaxUnavailable);
 });

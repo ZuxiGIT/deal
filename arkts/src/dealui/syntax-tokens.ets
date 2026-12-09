@@ -121,7 +121,10 @@ export function lexUiSyntax(file: string, source: string): UiSyntaxToken[] {
     if (previous !== undefined && previous.end === start && previous.kind === UiSyntaxTokenKind.SYMBOL
         && kind === UiSyntaxTokenKind.SYMBOL) {
       const spelling: string = previous.text + text;
-      if (spelling === '<<' || spelling === '>>' || spelling === '>>>') {
+      // The committed native lexer does not yet emit all JVM rejected
+      // operators as single tokens. Join only adjacent punctuation tokens.
+      if (['<<', '>>', '>>>', '**', '**=', '&&=', '||=', '??=', '&=', '|=',
+          '<<=', '>>=', '>>>='].indexOf(spelling) >= 0) {
         result[result.length - 1] = new UiSyntaxToken(kind, spelling, previous.raw + raw,
           previous.start, end, new UiSpan(file, previous.span.line, previous.span.column, span.endLine, span.endColumn));
         continue;

@@ -2,8 +2,8 @@
 // (hand-rolled lexer + parser) with byte-faithful diagnostics.
 
 import {
-  UiSpan, UiImport, TypeRef, UiParameter, Expr, Literal, PathExpr, Unary, Binary,
-  Has, Action, Node, Call, When, ForEach, View, ViewModule, UiField, PackClass,
+  UiSpan, UiImport, TypeRef, UiParameter, Expr, Literal,
+  Node, Call, When, ForEach, View, ViewModule, UiField, PackClass,
   Contract, ChildrenContract, ParentContract, EventContract, AccessibilityContract,
   TokenPropContract, CapabilityContract, Component, Token, PackModule
 } from './model';
@@ -13,6 +13,7 @@ import { InspectionDiagnostics } from './inspection-diagnostics';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import { ScalarSourceCursor } from '../source/scalar-cursor';
+import { UiExpressionParser, TokenKind, TokenT } from './expression-parser';
 
 export class DamagedUiNode extends Node {}
 
@@ -24,34 +25,10 @@ export class InspectedViews {
   }
 }
 
-enum TokenKind { ID, STRING, NUMBER, SYMBOL, EOF }
-
-class TokenT {
-  readonly kind: TokenKind;
-  readonly text: string;
-  readonly line: number;
-  readonly column: number;
-  readonly endLine: number;
-  readonly endColumn: number;
-
-  constructor(kind: TokenKind, text: string, line: number, column: number,
-              endLine: number, endColumn: number) {
-    this.kind = kind;
-    this.text = text;
-    this.line = line;
-    this.column = column;
-    this.endLine = endLine;
-    this.endColumn = endColumn;
-  }
-}
-
 const TWO_OPS = ['||', '&&', '===', '!==', '<=', '>='];
 const SYMBOL_CHARS = '{}()[]:,.?;=+-*/!<>|';
 
-export class UiParser {
-  private readonly file: string;
-  private readonly tokens: TokenT[];
-  private position: number = 0;
+export class UiParser extends UiExpressionParser {
   private inspection: InspectionDiagnostics | null = null;
 
   static inspectViews(file: string, source: string,
@@ -73,8 +50,7 @@ export class UiParser {
   }
 
   private constructor(file: string, source: string) {
-    this.file = file;
-    this.tokens = UiParser.lex(file, source);
+    super(file, UiParser.lex(file, source));
   }
 
   static parseViews(file: string, source: string): ViewModule {
@@ -217,21 +193,6 @@ export class UiParser {
       components, tokens, source);
   }
 
-  private imports(): UiImport[] {
-    const result: UiImport[] = [];
-    while (this.atText('import')) {
-      const start = this.take();
-      this.requireText('*');
-      this.requireText('as');
-      const alias = this.id();
-      this.requireText('from');
-      const specifier = this.stringLit();
-      this.matchText(';');
-      result.push(new UiImport(alias, specifier, this.span(start)));
-    }
-    return result.slice();
-  }
-
   private nodes(): Node[] {
     this.requireText('{');
     const result: Node[] = [];
@@ -363,115 +324,6 @@ export class UiParser {
     return new Call(name, args, children, childBlock, this.span(start));
   }
 
-  private expression(): Expr {
-    const value = this.binary(1);
-    if (this.atText('?.')) {
-      const token = this.peek();
-      throw new UiDiagnostic('UI1028', 'Optional chaining is not supported in views; '
-        + 'prepare a safe field in DEAL or use When/has', this.file, token.line, token.column,
-        'supported declarative view syntax', token.text, token.endLine, token.endColumn);
-    }
-    if (this.atText('?')) {
-      this.fail('UI1015', 'Conditional expressions are not part of Deal UI; render '
-        + 'alternatives with When(condition) { ... } Else { ... }', this.peek());
-    }
-    return value;
-  }
-
-  private binary(level: number): Expr {
-    if (level === 7) {
-      return this.unary();
-    }
-    let left = this.binary(level + 1);
-    while (this.at(TokenKind.SYMBOL) && this.precedence(this.peek().text) === level) {
-      const operator = this.take();
-      left = new Binary(operator.text, left, this.binary(level + 1), this.span(operator));
-    }
-    return left;
-  }
-
-  private precedence(operator: string): number {
-    if (operator === '||') {
-      return 1;
-    }
-    if (operator === '&&') {
-      return 2;
-    }
-    if (operator === '===' || operator === '!==') {
-      return 3;
-    }
-    if (operator === '<' || operator === '<=' || operator === '>' || operator === '>=') {
-      return 4;
-    }
-    if (operator === '+' || operator === '-') {
-      return 5;
-    }
-    if (operator === '*' || operator === '/') {
-      return 6;
-    }
-    return 0;
-  }
-
-  private unary(): Expr {
-    const start = this.peek();
-    if (this.matchText('!') || this.matchText('-')) {
-      return new Unary(this.previous().text, this.unary(), this.span(start));
-    }
-    if (this.matchText('(')) {
-      const value = this.expression();
-      this.requireText(')');
-      return value;
-    }
-    if (this.matchText('has')) {
-      this.requireText('(');
-      const value = this.path();
-      this.requireText(')');
-      return new Has(value, this.span(start));
-    }
-    if (this.matchText('action')) {
-      const name = this.qualified();
-      if (!this.atText('{')) {
-        const token = this.peek();
-        throw new UiDiagnostic('UI1009', 'Expected \'{\' after action ' + name
-          + '; action bindings use field initializers, not function-call arguments',
-          this.file, token.line, token.column,
-          'action ' + name + ' { field: value }; omit fields for a parameterless action',
-          token.kind === TokenKind.EOF ? 'end of input' : token.text,
-          token.endLine, token.endColumn);
-      }
-      this.requireText('{');
-      const fields = new Map<string, Expr>();
-      while (!this.matchText('}')) {
-        const field = this.id();
-        this.requireText(':');
-        if (fields.has(field)) {
-          this.fail('UI1005', 'Duplicate action field \'' + field + '\'', start);
-        }
-        fields.set(field, this.expression());
-        this.matchText(',');
-      }
-      return new Action(name, fields, this.span(start));
-    }
-    if (this.matchText('null')) {
-      return new Literal(null, 'null', this.span(start));
-    }
-    if (this.matchText('true') || this.matchText('false')) {
-      return new Literal(this.previous().text === 'true', 'boolean', this.span(start));
-    }
-    if (this.at(TokenKind.STRING)) {
-      return new Literal(this.stringLit(), 'string', this.span(start));
-    }
-    if (this.at(TokenKind.NUMBER)) {
-      return new Literal(parseFloat(this.take().text), 'number', this.span(start));
-    }
-    const value = this.path();
-    if (this.atText('(')) {
-      this.fail('UI1016', 'Function calls are not supported in view expressions. '
-        + 'Compute this value in DEAL and bind a state/row field.', this.peek());
-    }
-    return value;
-  }
-
   private packDefault(): Expr {
     const start = this.peek();
     if (this.matchText('-')) {
@@ -510,16 +362,6 @@ export class UiParser {
     return this.unary();
   }
 
-  private path(): PathExpr {
-    const start = this.peek();
-    const parts: string[] = [];
-    parts.push(this.id());
-    while (this.matchText('.')) {
-      parts.push(this.id());
-    }
-    return new PathExpr(parts, this.span(start));
-  }
-
   private type(): TypeRef {
     return this.typeOf(false);
   }
@@ -537,89 +379,6 @@ export class UiParser {
       isOptional = true;
     }
     return TypeRef.of(name, isOptional, dimensions);
-  }
-
-  private qualified(): string {
-    let value = this.id();
-    while (this.matchText('.')) {
-      value += '.' + this.id();
-    }
-    return value;
-  }
-
-  private id(): string {
-    if (!this.at(TokenKind.ID)) {
-      this.fail('UI1007', 'Expected identifier', this.peek());
-    }
-    return this.take().text;
-  }
-
-  private stringLit(): string {
-    if (!this.at(TokenKind.STRING)) {
-      this.fail('UI1008', 'Expected string literal', this.peek());
-    }
-    return this.take().text;
-  }
-
-  private span(token: TokenT): UiSpan {
-    const end = this.position === 0 ? token : this.previous();
-    return new UiSpan(this.file, token.line, token.column, end.endLine, end.endColumn);
-  }
-
-  private peek(): TokenT {
-    return this.tokens[this.position];
-  }
-
-  private previous(): TokenT {
-    return this.tokens[this.position - 1];
-  }
-
-  private take(): TokenT {
-    return this.tokens[this.position++];
-  }
-
-  private atNamespacedStructural(name: string): boolean {
-    return this.position + 2 < this.tokens.length
-      && this.tokens[this.position].kind === TokenKind.ID
-      && this.tokens[this.position + 1].kind === TokenKind.SYMBOL
-      && this.tokens[this.position + 2].kind === TokenKind.ID
-      && this.tokens[this.position].text === 'ui'
-      && this.tokens[this.position + 1].text === '.'
-      && this.tokens[this.position + 2].text === name;
-  }
-
-  private at(kind: TokenKind): boolean {
-    return this.peek().kind === kind;
-  }
-
-  private atText(text: string): boolean {
-    return (this.at(TokenKind.ID) || this.at(TokenKind.SYMBOL))
-      && this.peek().text === text;
-  }
-
-  private matchText(text: string): boolean {
-    if (!this.atText(text)) {
-      return false;
-    }
-    this.position++;
-    return true;
-  }
-
-  private requireText(text: string): TokenT {
-    if (!this.atText(text)) {
-      const token = this.peek();
-      throw new UiDiagnostic('UI1009', 'Expected \'' + text + '\'', this.file,
-        token.line, token.column, text,
-        token.kind === TokenKind.EOF ? 'end of input' : token.text,
-        token.endLine, token.endColumn);
-    }
-    return this.take();
-  }
-
-  private fail(code: string, message: string, token: TokenT): void {
-    throw new UiDiagnostic(code, message, this.file, token.line, token.column,
-      '', token.kind === TokenKind.EOF ? 'end of input' : token.text,
-      token.endLine, token.endColumn);
   }
 
   private duplicate(map: Map<string, Object>, name: string, value: Object): void {
