@@ -29,6 +29,36 @@ export class StringTokenScan {
   }
 }
 
+// A source envelope, not a Token accepted by Parser. Offsets are half-open
+// UTF-16 indices; lexeme retains the lexer spelling (for templates, the body).
+export class SyntaxTokenEnvelope {
+  readonly type: TokenType;
+  readonly lexeme: string;
+  readonly line: number;
+  readonly column: number;
+  readonly start: number;
+  readonly end: number;
+
+  constructor(token: Token) {
+    this.type = token.type;
+    this.lexeme = token.lexeme;
+    this.line = token.line;
+    this.column = token.column;
+    this.start = token.startScalarOffset;
+    this.end = token.endScalarOffset();
+  }
+}
+
+export class SyntaxLexResult {
+  readonly envelopes: SyntaxTokenEnvelope[];
+  readonly diagnostics: CompilerDiagnostic[];
+
+  constructor(envelopes: SyntaxTokenEnvelope[], diagnostics: CompilerDiagnostic[]) {
+    this.envelopes = envelopes;
+    this.diagnostics = diagnostics;
+  }
+}
+
 export class Lexer {
   private static readonly KEYWORDS: Map<string, TokenType> = Lexer.buildKeywords();
   private static readonly FIXED_NAMES: DirectiveName[] = [DirectiveName.JSONABLE];
@@ -110,10 +140,28 @@ export class Lexer {
       lexer.diagnostics.length === 0 ? null : lexer.diagnostics[0]);
   }
 
+  // Lexical prerequisite only. The complete number grammar is intentionally
+  // unavailable through tokenize() on a caller-constructed Lexer until the
+  // native numeric conversion contract is established. Templates stay opaque,
+  // as in ordinary lexing; embedded expressions require their own parse.
+  static scanSyntax(source: string, file: string): SyntaxLexResult {
+    const lexer: Lexer = new Lexer(source, file, false, true);
+    const result: LexResult = lexer.readTokens(true);
+    const envelopes: SyntaxTokenEnvelope[] = [];
+    for (const token of result.tokens) {
+      envelopes.push(new SyntaxTokenEnvelope(token));
+    }
+    return new SyntaxLexResult(envelopes, result.diagnostics);
+  }
+
   tokenize(): LexResult {
+    return this.readTokens(false);
+  }
+
+  private readTokens(syntaxNumbers: boolean): LexResult {
     const tokens: Token[] = [];
     while (this.pos < this.source.length) {
-      const token = this.nextToken(tokens.length);
+      const token = this.nextToken(tokens.length, syntaxNumbers);
       if (token !== null) {
         tokens.push(token);
       }
@@ -131,7 +179,7 @@ export class Lexer {
   // Token dispatch
   // =========================================================================
 
-  private nextToken(nextTokenIndex: number): Token | null {
+  private nextToken(nextTokenIndex: number, syntaxNumbers: boolean): Token | null {
     this.skipWhitespaceAndComments();
     if (this.pos >= this.source.length) {
       return null;
@@ -146,7 +194,7 @@ export class Lexer {
     let token: Token | null;
     if (Lexer.isDigit(c) || (c === 0x2E && this.pos + 1 < this.source.length
         && Lexer.isDigit(this.source.charCodeAt(this.pos + 1)))) {
-      token = this.readNumber();
+      token = syntaxNumbers ? this.readSyntaxNumber() : this.readNumber();
     } else if (c === 0x22 || c === 0x27) {
       token = this.readString();
     } else if (Lexer.isIdentifierStart(c)) {
@@ -457,12 +505,73 @@ export class Lexer {
   // Number literals
   // =========================================================================
 
+  // V1.6 keeps raw spelling even on rejected tokens. Diagnose the first
+  // offending component without changing token boundaries for recovery.
+  private readSyntaxNumber(): Token {
+    const startPos: number = this.pos;
+    if (this.source.charCodeAt(this.pos) === 0x30 && this.pos + 1 < this.source.length) {
+      const prefix: number = this.source.charCodeAt(this.pos + 1);
+      const radix: number = prefix === 0x78 || prefix === 0x58 ? 16
+        : prefix === 0x62 || prefix === 0x42 ? 2 : prefix === 0x6F || prefix === 0x4F ? 8 : 0;
+      if (radix !== 0) {
+        return this.readRadixNumber(startPos, radix);
+      }
+    }
+
+    let rejected: DiagnosticRange | null = null;
+    if (this.source.charCodeAt(this.pos) !== 0x2E) {
+      const firstDigit: DiagnosticRange = this.currentComponentRange();
+      rejected = this.readNumberDigits(10);
+      if (this.pos - startPos > 1 && this.source.charCodeAt(startPos) === 0x30) {
+        this.numberError('Leading-zero decimal literals are not supported', firstDigit,
+          'syntax.number.leading-zero', 'lex.number.integer', 'decimal integer without a leading zero');
+      }
+    }
+    const hasDot: boolean = this.pos < this.source.length && this.source.charCodeAt(this.pos) === 0x2E;
+    if (hasDot) {
+      this.bump();
+      if (this.pos < this.source.length) {
+        const next: number = this.source.charCodeAt(this.pos);
+        if (Lexer.isDigit(next) || next === 0x5F) {
+          const fraction: DiagnosticRange | null = this.readNumberDigits(10);
+          if (rejected === null) { rejected = fraction; }
+        }
+      }
+    }
+    if (hasDot && this.pos + 1 < this.source.length && this.source.charCodeAt(this.pos) === 0x2E
+        && Lexer.isDigit(this.source.charCodeAt(this.pos + 1)) && this.source.charCodeAt(this.pos - 1) !== 0x2E) {
+      this.numberError('Malformed number literal: multiple decimal points', this.currentComponentRange(),
+        'syntax.number.decimal-point', 'lex.number.fraction', 'one decimal point per literal');
+    }
+    const next: number = this.source.charCodeAt(this.pos);
+    const hasExponent: boolean = next === 0x65 || next === 0x45;
+    if (hasExponent) {
+      this.bump();
+      const sign: number = this.source.charCodeAt(this.pos);
+      if (sign === 0x2B || sign === 0x2D) { this.bump(); }
+      const exponent: DiagnosticRange | null = this.readNumberDigits(10);
+      if (exponent !== null) {
+        this.numberError('Malformed number literal: exponent without digits or invalid separators', exponent,
+          'syntax.number.exponent', 'lex.number.exponent', 'decimal exponent digits; separators only between digits');
+      }
+    }
+    if (rejected === null && !hasDot && !hasExponent && this.consumeBigIntSuffix()) {
+      return this.makeToken(TokenType.REJECTED_BIGINT, this.source.substring(startPos, this.pos));
+    }
+    rejected = this.consumeNumberSuffix(rejected);
+    if (rejected !== null) {
+      this.numberError('Malformed number literal: invalid digits or separators', rejected,
+        'syntax.number.component', 'lex.number', 'decimal digits; separators only between digits; no identifier suffix');
+    }
+    return this.makeToken(TokenType.NUMBER_LITERAL, this.source.substring(startPos, this.pos));
+  }
+
   private readNumber(): Token {
     if (this.v16Syntax && this.source.charCodeAt(this.pos) === 0x30
         && this.pos + 1 < this.source.length
         && (this.source.charCodeAt(this.pos + 1) === 0x78
           || this.source.charCodeAt(this.pos + 1) === 0x58)) {
-      return this.readHexNumber();
+      return this.readRadixNumber(this.pos, 16);
     }
     const startPos: number = this.pos;
     const firstDigit = this.currentComponentRange();
@@ -567,19 +676,32 @@ export class Lexer {
 
   // The canonical radix scanner retains malformed suffixes in the same token
   // and anchors its note at the first rejected component, including EOF.
-  private readHexNumber(): Token {
-    const startPos: number = this.pos;
+  private readRadixNumber(startPos: number, radix: number): Token {
     this.bump(); // '0'
-    this.bump(); // 'x' or 'X'
+    this.bump(); // radix prefix
+    let rejected: DiagnosticRange | null = this.readNumberDigits(radix);
+    if (rejected === null && this.consumeBigIntSuffix()) {
+      return this.makeToken(TokenType.REJECTED_BIGINT, this.source.substring(startPos, this.pos));
+    }
+    rejected = this.consumeNumberSuffix(rejected);
+    if (rejected !== null) {
+      this.numberError('Malformed number literal: invalid radix digits or separators', rejected,
+        'syntax.number.radix', 'lex.number.radix', 'base-' + radix + ' digits; separators only between digits');
+    }
+    return this.makeToken(TokenType.NUMBER_LITERAL, this.source.substring(startPos, this.pos));
+  }
+
+  // Return the first rejected component, or null for a valid digit sequence.
+  private readNumberDigits(radix: number): DiagnosticRange | null {
     let previousDigit: boolean = false;
     let rejected: DiagnosticRange | null = null;
     while (this.pos < this.source.length) {
       const c: number = this.source.charCodeAt(this.pos);
-      if (Lexer.isHexDigit(c)) {
+      if (Lexer.isNumberDigit(c, radix)) {
         previousDigit = true;
       } else if (c === 0x5F) {
         if (rejected === null && !(previousDigit && this.pos + 1 < this.source.length
-            && Lexer.isHexDigit(this.source.charCodeAt(this.pos + 1)))) {
+            && Lexer.isNumberDigit(this.source.charCodeAt(this.pos + 1), radix))) {
           rejected = this.currentComponentRange();
         }
         previousDigit = false;
@@ -589,28 +711,32 @@ export class Lexer {
       this.bump();
     }
     if (!previousDigit && rejected === null) { rejected = this.currentComponentRange(); }
-    if (rejected === null && this.pos < this.source.length
-        && this.source.charCodeAt(this.pos) === 0x6E
-        && (this.pos + 1 === this.source.length
-          || !Lexer.isIdentifierPart(this.source.charCodeAt(this.pos + 1)))) {
-      this.bump();
-      return this.makeToken(TokenType.REJECTED_BIGINT, this.source.substring(startPos, this.pos));
+    return rejected;
+  }
+
+  private consumeBigIntSuffix(): boolean {
+    if (this.pos >= this.source.length || this.source.charCodeAt(this.pos) !== 0x6E
+        || this.pos + 1 < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos + 1))) {
+      return false;
     }
+    this.bump();
+    return true;
+  }
+
+  private consumeNumberSuffix(rejected: DiagnosticRange | null): DiagnosticRange | null {
     if (this.pos < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) {
       if (rejected === null) { rejected = this.currentComponentRange(); }
       while (this.pos < this.source.length && Lexer.isIdentifierPart(this.source.charCodeAt(this.pos))) {
         this.bump();
       }
     }
-    if (rejected !== null) {
-      this.numberError('Malformed number literal: invalid radix digits or separators', rejected,
-        'syntax.number.radix', 'lex.number.radix', 'base-16 digits; separators only between digits');
-    }
-    return this.makeToken(TokenType.NUMBER_LITERAL, this.source.substring(startPos, this.pos));
+    return rejected;
   }
 
-  private static isHexDigit(c: number): boolean {
-    return Lexer.isDigit(c) || c >= 0x61 && c <= 0x66 || c >= 0x41 && c <= 0x46;
+  private static isNumberDigit(c: number, radix: number): boolean {
+    const digit: number = Lexer.isDigit(c) ? c - 0x30
+      : c >= 0x61 && c <= 0x66 ? c - 0x61 + 10 : c >= 0x41 && c <= 0x46 ? c - 0x41 + 10 : -1;
+    return digit >= 0 && digit < radix;
   }
 
   // =========================================================================
