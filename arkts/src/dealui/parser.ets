@@ -10,6 +10,9 @@ import {
 import { UiDiagnostic } from './diagnostic';
 import { CanonicalJson } from '../semantic/ir/canonical-json';
 import { InspectionDiagnostics } from './inspection-diagnostics';
+import { Lexer } from '../lexer/lexer';
+import { Parser } from '../parser/parser';
+import { ScalarSourceCursor } from '../source/scalar-cursor';
 
 export class DamagedUiNode extends Node {}
 
@@ -71,7 +74,7 @@ export class UiParser {
 
   private constructor(file: string, source: string) {
     this.file = file;
-    this.tokens = UiParser.lex(source);
+    this.tokens = UiParser.lex(file, source);
   }
 
   static parseViews(file: string, source: string): ViewModule {
@@ -362,6 +365,12 @@ export class UiParser {
 
   private expression(): Expr {
     const value = this.binary(1);
+    if (this.atText('?.')) {
+      const token = this.peek();
+      throw new UiDiagnostic('UI1028', 'Optional chaining is not supported in views; '
+        + 'prepare a safe field in DEAL or use When/has', this.file, token.line, token.column,
+        'supported declarative view syntax', token.text, token.endLine, token.endColumn);
+    }
     if (this.atText('?')) {
       this.fail('UI1015', 'Conditional expressions are not part of Deal UI; render '
         + 'alternatives with When(condition) { ... } Else { ... }', this.peek());
@@ -620,159 +629,107 @@ export class UiParser {
     map.set(name, value);
   }
 
-  private static lex(source: string): TokenT[] {
+  private static lex(file: string, source: string): TokenT[] {
     const result: TokenT[] = [];
-    let i = 0;
-    let line = 1;
-    let column = 1;
-    while (i < source.length) {
-      const c = source.charAt(i);
+    const cursor = new ScalarSourceCursor(source);
+    while (!cursor.atEnd()) {
+      const i: number = cursor.index();
+      const c: string = source.charAt(i);
       if (UiParser.isWhitespace(c)) {
-        if (c === '\n') {
-          line++;
-          column = 1;
-        } else {
-          column++;
-        }
-        i++;
+        cursor.advance();
         continue;
       }
-      if (c === '/' && i + 1 < source.length && source.charAt(i + 1) === '/') {
-        const start = i;
-        const startColumn = column;
-        while (i < source.length && source.charAt(i) !== '\n') {
-          i++;
-          column++;
+      const line: number = cursor.line();
+      const column: number = cursor.column();
+      if (c === '/' && source.charAt(i + 1) === '/') {
+        while (!cursor.atEnd() && cursor.peekScalar() !== 0x0A && cursor.peekScalar() !== 0x0D) {
+          cursor.advance();
         }
-        const comment = source.substring(start, i).trim();
+        const comment: string = source.substring(i, cursor.index()).trim();
         if (comment === '// @ui-root') {
-          result.push(new TokenT(TokenKind.ID, '@ui-root', line, startColumn, line,
-            column - 1));
+          result.push(new TokenT(TokenKind.ID, '@ui-root', line, column, line, cursor.column() - 1));
         }
         continue;
       }
-      if (c === '/' && i + 1 < source.length && source.charAt(i + 1) === '*') {
-        i += 2;
-        column += 2;
-        let closed = false;
-        while (i < source.length) {
-          if (i + 1 < source.length && source.charAt(i) === '*'
-              && source.charAt(i + 1) === '/') {
-            i += 2;
-            column += 2;
+      if (c === '/' && source.charAt(i + 1) === '*') {
+        cursor.advance();
+        cursor.advance();
+        let closed: boolean = false;
+        while (!cursor.atEnd()) {
+          if (source.substring(cursor.index(), cursor.index() + 2) === '*/') {
+            cursor.advance();
+            cursor.advance();
             closed = true;
             break;
           }
-          if (source.charAt(i) === '\n') {
-            line++;
-            column = 1;
-            i++;
-          } else {
-            i++;
-            column++;
-          }
+          cursor.advance();
         }
         if (!closed) {
-          throw new UiDiagnostic('UI1011', 'Unterminated comment', '<source>', line, column);
+          throw new UiDiagnostic('UI1011', 'Unterminated comment', file, cursor.line(), cursor.column());
         }
         continue;
       }
-      const startLine = line;
-      const startColumn = column;
       if (UiParser.isLetter(c) || c === '_') {
-        const start = i++;
-        column++;
-        while (i < source.length
-            && (UiParser.isLetterOrDigit(source.charAt(i)) || source.charAt(i) === '_')) {
-          i++;
-          column++;
+        cursor.advance();
+        while (!cursor.atEnd() && (UiParser.isLetterOrDigit(source.charAt(cursor.index()))
+            || source.charAt(cursor.index()) === '_')) {
+          cursor.advance();
         }
-        result.push(new TokenT(TokenKind.ID, source.substring(start, i), startLine,
-          startColumn, line, column - 1));
+        result.push(new TokenT(TokenKind.ID, source.substring(i, cursor.index()), line,
+          column, cursor.line(), cursor.column() - 1));
         continue;
       }
       if (UiParser.isDigit(c)) {
-        const start = i++;
-        column++;
-        while (i < source.length && UiParser.isDigit(source.charAt(i))) {
-          i++;
-          column++;
+        cursor.advance();
+        while (!cursor.atEnd() && UiParser.isDigit(source.charAt(cursor.index()))) {
+          cursor.advance();
         }
-        if (i < source.length && source.charAt(i) === '.') {
-          i++;
-          column++;
-          while (i < source.length && UiParser.isDigit(source.charAt(i))) {
-            i++;
-            column++;
+        if (source.charAt(cursor.index()) === '.') {
+          cursor.advance();
+          while (!cursor.atEnd() && UiParser.isDigit(source.charAt(cursor.index()))) {
+            cursor.advance();
           }
         }
-        result.push(new TokenT(TokenKind.NUMBER, source.substring(start, i), startLine,
-          startColumn, line, column - 1));
+        result.push(new TokenT(TokenKind.NUMBER, source.substring(i, cursor.index()), line,
+          column, cursor.line(), cursor.column() - 1));
         continue;
       }
-      if (c === '"') {
-        i++;
-        column++;
-        let value = '';
-        let closed = false;
-        while (i < source.length) {
-          const d = source.charAt(i++);
-          column++;
-          if (d === '"') {
-            closed = true;
-            break;
-          }
-          if (d === '\\') {
-            if (i >= source.length) {
-              break;
-            }
-            const e = source.charAt(i++);
-            column++;
-            if (e === 'n') {
-              value += '\n';
-            } else if (e === 'r') {
-              value += '\r';
-            } else if (e === 't') {
-              value += '\t';
-            } else if (e === '"') {
-              value += '"';
-            } else if (e === '\\') {
-              value += '\\';
-            } else {
-              throw new UiDiagnostic('UI1012', 'Unsupported escape', '<source>',
-                startLine, startColumn);
-            }
-          } else {
-            value += d;
-          }
+      if (c === '"' || c === "'") {
+        const scan = Lexer.scanString(source, file, cursor.mark());
+        const error = scan.firstError;
+        if (error !== null) {
+          throw new UiDiagnostic('UI1012', error.message, file, line, column);
         }
-        if (!closed) {
-          throw new UiDiagnostic('UI1012', 'Unterminated string', '<source>',
-            startLine, startColumn);
+        const end: number = scan.token.endScalarOffset();
+        while (cursor.index() < end) {
+          cursor.advance();
         }
-        result.push(new TokenT(TokenKind.STRING, value, startLine, startColumn, line,
-          column - 1));
+        result.push(new TokenT(TokenKind.STRING, Parser.unescapeString(scan.token.lexeme), line,
+          column, cursor.line(), cursor.column() - 1));
         continue;
       }
-      const two = i + 1 < source.length ? source.substring(i, i + 2) : '';
-      const three = i + 2 < source.length ? source.substring(i, i + 3) : '';
-      if (TWO_OPS.indexOf(two) >= 0 || three === '===' || three === '!==') {
-        const op = (three === '===' || three === '!==') ? three : two;
-        result.push(new TokenT(TokenKind.SYMBOL, op, startLine, startColumn, line,
-          startColumn + op.length - 1));
-        i += op.length;
-        column += op.length;
+      const two: string = source.substring(i, i + 2);
+      const three: string = source.substring(i, i + 3);
+      // Name the unsupported optional-chain token without changing the
+      // legacy numeric grammar or the '?' diagnostic for conditional syntax.
+      const optionalChain: boolean = two === '?.' && !UiParser.isDigit(source.charAt(i + 2));
+      if (optionalChain || TWO_OPS.indexOf(two) >= 0 || three === '===' || three === '!==') {
+        const op: string = (three === '===' || three === '!==') ? three : two;
+        result.push(new TokenT(TokenKind.SYMBOL, op, line, column, line, column + op.length - 1));
+        for (let j: number = 0; j < op.length; j++) {
+          cursor.advance();
+        }
         continue;
       }
       if (SYMBOL_CHARS.indexOf(c) >= 0) {
-        result.push(new TokenT(TokenKind.SYMBOL, c, startLine, startColumn, line, column));
-        i++;
-        column++;
+        result.push(new TokenT(TokenKind.SYMBOL, c, line, column, line, column));
+        cursor.advance();
         continue;
       }
-      throw new UiDiagnostic('UI1013', 'Unexpected character \'' + c + '\'', '<source>',
-        line, column);
+      throw new UiDiagnostic('UI1013', 'Unexpected character \'' + c + '\'', file, line, column);
     }
+    const line: number = cursor.line();
+    const column: number = cursor.column();
     result.push(new TokenT(TokenKind.EOF, '', line, column, line, column));
     return result.slice();
   }

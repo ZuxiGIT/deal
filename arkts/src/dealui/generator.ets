@@ -8,6 +8,11 @@ import {
   DealModule, RenderNode, CheckedProgram, UiField
 } from './model';
 import { UiDiagnostic } from './diagnostic';
+import { CanonicalJson } from '../semantic/ir/canonical-json';
+import { TokenType } from '../ast/token-type';
+import { Lexer } from '../lexer/lexer';
+import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
+import { Token as DealToken } from '../lexer/token';
 
 export class GeneratedAction {
   readonly action: Action;
@@ -169,27 +174,91 @@ export class UiDealGenerator {
       + '";\n\n';
     for (let m = 0; m < FRAMEWORK_MODULES.length; m++) {
       const module = FRAMEWORK_MODULES[m];
-      let value = this.framework.get(module) as string;
-      value = value.replace('import * as core from "./core";\n\n', '').replace(/core\./g, '')
-        .replace(/export /g, '');
-      if (module === 'store') {
-        value = value.replace(/function finish\(/g, 'function lifecycleFinish(')
-          .replace(/function reject\(/g, 'function lifecycleReject(')
-          .replace(/function dispose\(/g, 'function lifecycleDispose(');
-      }
-      if (module === 'actions') {
-        value = value.replace(/function route\(/g, 'function actionRoute(');
-      }
-      source += value + '\n';
+      const value = this.framework.get(module) as string;
+      source += UiDealGenerator.flattenCode(value, module) + '\n';
     }
-    const body = generatedSource.substring(generatedSource.indexOf('\n') + 1)
-      .replace(/core\./g, '').replace(/store\.finish/g, 'lifecycleFinish')
-      .replace(/store\.reject/g, 'lifecycleReject').replace(/store\.dispose/g,
-        'lifecycleDispose').replace(/store\./g, '').replace(/actions\.route/g,
-        'actionRoute').replace(/actions\./g, '').replace(/effects\./g, '')
-      .replace(/reconcile\./g, '');
-    source += body;
-    return source;
+    const body: string = generatedSource.substring(generatedSource.indexOf('\n') + 1);
+    return source + UiDealGenerator.flattenCode(body, null);
+  }
+
+  private static flattenedName(namespace: string, name: string): string {
+    if (namespace === 'store') {
+      if (name === 'finish') return 'lifecycleFinish';
+      if (name === 'reject') return 'lifecycleReject';
+      if (name === 'dispose') return 'lifecycleDispose';
+    }
+    return namespace === 'actions' && name === 'route' ? 'actionRoute' : name;
+  }
+
+  // Edit only the token ranges needed by the legacy flattened layout. Keep
+  // the source between edits verbatim, including decoded-and-reserialized UI
+  // values, framework literals, comments and significant line breaks.
+  private static flattenCode(source: string, frameworkModule: string | null): string {
+    const coreImport: string = 'import * as core from "./core";\n\n';
+    const tokens: DealToken[] = new Lexer(source, frameworkModule ?? '<generated>', false, true).tokenize().tokens;
+    const output: string[] = [];
+    let copied: number = 0;
+    for (let i: number = 0; i + 1 < tokens.length; i++) {
+      const token: DealToken = tokens[i];
+      const next: DealToken = tokens[i + 1];
+      let start: number = token.startScalarOffset;
+      let end: number = start;
+      let replacement: string = '';
+      if (start < copied) continue;
+      if (frameworkModule !== null && token.type === TokenType.IMPORT && source.startsWith(coreImport, start)) {
+        end = start + coreImport.length;
+      } else if (token.type === TokenType.TEMPLATE_LITERAL) {
+        const raw: string = source.substring(start, token.endScalarOffset());
+        replacement = UiDealGenerator.flattenTemplate(raw, frameworkModule);
+        end = token.endScalarOffset();
+      } else if (frameworkModule !== null && token.type === TokenType.EXPORT
+          && source.charAt(token.endScalarOffset()) === ' '
+          && (next.type === TokenType.FUNCTION || next.type === TokenType.CLASS || next.type === TokenType.ASYNC
+            || next.type === TokenType.LET || next.type === TokenType.CONST)) {
+        end = token.endScalarOffset() + 1;
+      } else if (frameworkModule !== null && token.type === TokenType.FUNCTION && next.type === TokenType.IDENTIFIER) {
+        const name: string = UiDealGenerator.flattenedName(frameworkModule, next.lexeme);
+        if (name !== next.lexeme && tokens[i + 2].type === TokenType.LPAREN) {
+          start = next.startScalarOffset;
+          end = next.endScalarOffset();
+          replacement = name;
+        }
+      } else if (token.type === TokenType.IDENTIFIER && next.type === TokenType.DOT
+          && token.endScalarOffset() === next.startScalarOffset
+          && (i === 0 || tokens[i - 1].type !== TokenType.DOT)
+          && (token.lexeme === 'core' || (frameworkModule === null && (token.lexeme === 'store'
+            || token.lexeme === 'actions' || token.lexeme === 'effects' || token.lexeme === 'reconcile')))) {
+        end = next.endScalarOffset();
+        const member: DealToken = tokens[i + 2];
+        const name: string = UiDealGenerator.flattenedName(token.lexeme, member.lexeme);
+        if (name !== member.lexeme && member.type === TokenType.IDENTIFIER && end === member.startScalarOffset) {
+          end = member.endScalarOffset();
+          replacement = name;
+        }
+      }
+      if (end > start) {
+        output.push(source.substring(copied, start), replacement);
+        copied = end;
+      }
+    }
+    output.push(source.substring(copied));
+    return output.join('');
+  }
+
+  private static flattenTemplate(raw: string, frameworkModule: string | null): string {
+    const scan = TemplateScanner.scan(raw, 1, true);
+    if (scan.status !== ScanStatus.TERMINATED || scan.endIndex !== raw.length) return raw;
+    const output: string[] = [];
+    let copied: number = 0;
+    for (const segment of scan.segments) {
+      if (!segment.interpolation || segment.unterminated) continue;
+      const start: number = segment.start + 2;
+      output.push(raw.substring(copied, start),
+        UiDealGenerator.flattenCode(raw.substring(start, segment.end), frameworkModule));
+      copied = segment.end;
+    }
+    output.push(raw.substring(copied));
+    return output.join('');
   }
 
   private generateView(view: View, app: string, out: (text: string) => void): void {
@@ -724,8 +793,9 @@ export class UiDealGenerator {
   }
 
   static quote(value: string): string {
-    return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
-      + '"';
+    // Canonical JSON string spellings are valid DEAL string literals and retain
+    // the decoded UTF-16 units (including lone surrogates) on reparse.
+    return CanonicalJson.serializeText(CanonicalJson.str(value));
   }
 
   static doubleText(value: number): string {

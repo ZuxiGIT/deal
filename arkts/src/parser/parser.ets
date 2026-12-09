@@ -2882,7 +2882,9 @@ export class Parser {
       Span.UNKNOWN_OFFSET, Span.UNKNOWN_OFFSET), []);
   }
 
-  private static unescapeString(lexeme: string): string {
+  // Decode a string token after successful lexical validation. Shared by
+  // the ordinary parser and the declarative UI literal consumer.
+  static unescapeString(lexeme: string): string {
     return TemplateScanner.decodeText(lexeme.substring(1, lexeme.length - 1));
   }
 }

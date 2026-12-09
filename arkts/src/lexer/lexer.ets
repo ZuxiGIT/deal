@@ -19,6 +19,16 @@ import { LexResult } from './lex-result';
 import { ScanStatus, TemplateDelimiter, TemplateScan, TemplateScanner } from './template-scanner';
 import { Token } from './token';
 
+export class StringTokenScan {
+  readonly token: Token;
+  readonly firstError: CompilerDiagnostic | null;
+
+  constructor(token: Token, firstError: CompilerDiagnostic | null) {
+    this.token = token;
+    this.firstError = firstError;
+  }
+}
+
 export class Lexer {
   private static readonly KEYWORDS: Map<string, TokenType> = Lexer.buildKeywords();
   private static readonly FIXED_NAMES: DirectiveName[] = [DirectiveName.JSONABLE];
@@ -81,6 +91,24 @@ export class Lexer {
   // =========================================================================
   // Public API
   // =========================================================================
+
+  // Scan only the quoted token at an existing position in the same source.
+  // Consumers with a separate grammar need neither a second escape scanner
+  // nor a synthetic source prefix to recover its physical range.
+  static scanString(source: string, file: string, start: ScalarCursorMark): StringTokenScan {
+    const lexer = new Lexer(source, file, false, true);
+    lexer.resetCursor(start);
+    const quote = lexer.cursor.peekScalar();
+    if (quote !== 0x22 && quote !== 0x27) {
+      throw new Error('Expected a string token start');
+    }
+    lexer.tokenStartLine = start.line;
+    lexer.tokenStartCol = start.column;
+    lexer.tokenStartScalarOffset = start.scalarOffset;
+    const token = lexer.readString();
+    return new StringTokenScan(token,
+      lexer.diagnostics.length === 0 ? null : lexer.diagnostics[0]);
+  }
 
   tokenize(): LexResult {
     const tokens: Token[] = [];
