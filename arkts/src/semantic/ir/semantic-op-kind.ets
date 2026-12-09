@@ -24,6 +24,8 @@ export class SemanticOpKind {
   static readonly ARRAY_JOIN: SemanticOpKind = new SemanticOpKind('ARRAY_JOIN', 'ArrayJoinPayload');
   static readonly ARRAY_SEARCH: SemanticOpKind = new SemanticOpKind('ARRAY_SEARCH', 'ArraySearchPayload');
   static readonly ARRAY_CONCAT: SemanticOpKind = new SemanticOpKind('ARRAY_CONCAT', 'ArrayConcatPayload');
+  static readonly ARRAY_POP: SemanticOpKind = new SemanticOpKind('ARRAY_POP', 'ArrayPopPayload');
+  static readonly ARRAY_SPLICE: SemanticOpKind = new SemanticOpKind('ARRAY_SPLICE', 'ArraySplicePayload');
   static readonly ARRAY_SLICE: SemanticOpKind = new SemanticOpKind('ARRAY_SLICE', 'ArraySlicePayload');
   static readonly OBJECT_KEYS: SemanticOpKind = new SemanticOpKind('OBJECT_KEYS', 'ObjectKeysPayload');
   static readonly MEMBER_READ: SemanticOpKind = new SemanticOpKind('MEMBER_READ', 'MemberReadPayload');

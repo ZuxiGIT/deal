@@ -79,6 +79,7 @@ export class TokenType {
   static readonly ARROW: TokenType = new TokenType('ARROW');
 
   static readonly DOT: TokenType = new TokenType('DOT');
+  static readonly OPTIONAL_CHAIN: TokenType = new TokenType('OPTIONAL_CHAIN');
   static readonly QUESTION: TokenType = new TokenType('QUESTION');
   static readonly COALESCE: TokenType = new TokenType('COALESCE');
   static readonly COLON: TokenType = new TokenType('COLON');

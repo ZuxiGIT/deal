@@ -7,7 +7,7 @@ import {
   ReturnStatement, ThrowStatement, ExpressionStatement, DeleteStatement,
   IfStatement, ElseIfBranch, ElseBlockBranch, WhileStatement, ForStatement, ForOfStatement,
   TryStatement, ExpressionNode, AssertionExpr, InstanceofExpr, FunctionExpr,
-  CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
+  CallExpr, OptionalGuardExpr, OptionalChainExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
   HasExpr, AssignmentExpr, BinaryExpr, UnaryExpr, ConditionalExpr,
   TemplateLiteralExpr, AwaitExpression
 } from '../ast/nodes';
@@ -156,6 +156,10 @@ export class ModuleShapeValidator {
       for (let i = 0; i < call.args.length; i++) {
         ModuleShapeValidator.checkExpression(call.args[i], diagnostics, isDeclarationFile);
       }
+    } else if (expression instanceof OptionalGuardExpr) {
+      ModuleShapeValidator.checkExpression(expression.value, diagnostics, isDeclarationFile);
+    } else if (expression instanceof OptionalChainExpr) {
+      ModuleShapeValidator.checkExpression(expression.expression, diagnostics, isDeclarationFile);
     } else if (expression instanceof MemberAccessExpr) {
       ModuleShapeValidator.checkExpression((expression as MemberAccessExpr).obj, diagnostics, isDeclarationFile);
     } else if (expression instanceof IndexExpr) {

@@ -26,6 +26,30 @@ for (const [name, body] of Object.entries({
   'argument-nested-array': 'let fresh:number[][]=[];let copied=fresh.concat(state.matrix);copied[0][0]=7;',
   'nested-push': 'let copied=state.matrix.slice();copied[0].push(7);',
   'aliased-element': 'let copied=state.children.slice();let child=copied[0];child.x=7;',
+  'borrowed-pop': 'state.values.pop();',
+  'borrowed-splice': 'state.values.splice(0,1);',
+  'pop-inner-alias': 'let copied=state.children.slice();let child=copied.pop() as Child;child.x=7;',
+  'splice-inner-alias': 'let copied=state.children.slice();let removed=copied.splice(0,1);removed[0].x=7;',
+  'pop-nested-array': 'let copied=state.matrix.slice();let row=copied.pop() as number[];row.push(7);',
+  'splice-nested-array': 'let copied=state.matrix.slice();let removed=copied.splice(0,1);removed[0].push(7);',
+  'splice-rebound-borrowed-receiver': 'let xs=state.values;xs.splice((xs=[8]).length-1,1);',
+  'splice-rebound-removed-alias': 'let xs=state.children.slice();let cut=xs.splice((xs=[{x:8}]).length-1,1);cut[0].x=7;',
+  'alias-push-pop': 'let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);let child=owned.pop() as Child;child.x=7;',
+  'alias-push-splice': 'let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);let removed=owned.splice(0,1);removed[0].x=7;',
+  'alias-rebound-push-pop': 'let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);alias=[{x:8}];let child=owned.pop() as Child;child.x=7;',
+  'splice-argument-alias-push': 'let owned:Child[]=[{x:8}];let alias=owned;let cut=owned.splice(alias.push(state.children[0])-1,1);cut[0].x=7;',
+  'alias-push-in-branch': 'let owned:Child[]=[{x:8}];let alias=owned;if(state.values.length>0){alias.push(state.children[0]);}let child=owned.pop() as Child;child.x=7;',
+  'alias-index-pop': 'let owned:Child[]=[{x:8}];let alias=owned;alias[0]=state.children[0];let child=owned.pop() as Child;child.x=7;',
+  'alias-index-splice': 'let owned:Child[]=[{x:8}];let alias=owned;alias[0]=state.children[0];let cut=owned.splice(0,1);cut[0].x=7;',
+  'shared-site-through-shadow': 'let owned:Child[]=[{x:8}];{let owned:Child[]=owned;let alias=owned;alias.push(state.children[0]);}let child=owned.pop() as Child;child.x=7;',
+  'alias-index-saved-before-index': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[{x:9}]).length-1]=state.children[0];let child=owned.pop() as Child;child.x=7;',
+  'alias-index-saved-before-rhs': 'let owned:Child[]=[{x:8}];let alias=owned;alias[0]=(alias=[state.children[0]])[0];let cut=owned.splice(0,1);cut[0].x=7;',
+  'borrowed-index-saved-before-index': 'let alias=state.children;alias[(alias=[{x:8}]).length-1]={x:9};',
+  'index-rebind-current-pop': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[{x:10}]).length-1]=state.children[0];let child=alias.pop() as Child;child.x=7;',
+  'index-rebind-current-splice': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[{x:10}]).length-1]=state.children[0];let cut=alias.splice(0,1);cut[0].x=7;',
+  'index-rebind-borrowed-current': 'let alias:Child[]=[{x:8}];alias[(alias=state.children).length-1]={x:9};',
+  'rhs-rebind-borrowed-current': 'let alias:Child[]=[{x:8}];alias[0]=(alias=state.children)[0];',
+  'index-and-rhs-rebind-intermediate-site': 'let alias:Child[]=[{x:8}];let middle:Child[]=[{x:9}];alias[(alias=middle).length-1]=(alias=state.children.slice())[0];let child=middle.pop() as Child;child.x=7;',
 })) {
   test('shallow copy retains borrowed inner references: ' + name, () => {
     const [inspection, wire] = wires(source(body));
@@ -43,6 +67,24 @@ for (const [name, body] of Object.entries({
   'primitive-nested-copy': 'let copied=state.matrix.slice();let inner=copied[0].slice();inner[0]=7;inner.push(8);',
   'nested-copy-outer-replace': 'let copied=state.matrix.slice();copied[0]=[7];copied.push([8]);',
   'fresh-only-inner-mutable': 'let fresh:Child[]=[{x:1}];let copied=fresh.slice();copied[0].x=7;',
+  'pop-fresh-array': 'let copied=state.values.slice();copied.pop();',
+  'splice-fresh-array': 'let copied=state.children.slice();let removed=copied.splice(0,1);removed[0]={x:7};removed.push({x:8});',
+  'splice-rebound-owned-receiver': 'let xs=[8];xs.splice((xs=state.values).length-1,1);',
+  'alias-push-fresh-pop': 'let owned:Child[]=[];let alias=owned;alias.push({x:8});let child=owned.pop() as Child;child.x=7;',
+  'alias-push-fresh-splice': 'let owned:Child[]=[];let alias=owned;alias.push({x:8});let cut=owned.splice(0,1);cut[0].x=7;',
+  'alias-rebound-before-push': 'let owned:Child[]=[{x:8}];let alias=owned;alias=[];alias.push(state.children[0]);let child=owned.pop() as Child;child.x=7;',
+  'owned-rebound-after-push': 'let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);owned=[{x:8}];let cut=owned.splice(0,1);cut[0].x=7;',
+  'non-alias-push': 'let owned:Child[]=[{x:8}];let other:Child[]=[];other.push(state.children[0]);let child=owned.pop() as Child;child.x=7;',
+  'splice-rebound-fresh-removed': 'let owned:Child[]=[{x:8}];let cut=owned.splice((owned=state.children).length-1,1);cut[0].x=7;',
+  'pop-fresh-after-shadow-block': 'let owned:Child[]=[{x:8}];{let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);}let child=owned.pop() as Child;child.x=7;',
+  'splice-fresh-after-shadow-branch': 'let owned:Child[]=[{x:8}];if(state.values.length>0){let owned:Child[]=[];let alias=owned;alias.push(state.children[0]);}let cut=owned.splice(0,1);cut[0].x=7;',
+  'pop-fresh-after-alias-index': 'let owned:Child[]=[{x:8}];let alias=owned;alias[0]={x:9};let child=owned.pop() as Child;child.x=7;',
+  'splice-fresh-after-non-alias-index': 'let owned:Child[]=[{x:8}];let other:Child[]=[{x:9}];other[0]=state.children[0];let cut=owned.splice(0,1);cut[0].x=7;',
+  'splice-fresh-after-index-rebind': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[state.children[0]]).length-1]={x:9};let cut=owned.splice(0,1);cut[0].x=7;',
+  'index-rebind-fresh-current-pop': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[{x:10}]).length-1]={x:9};let child=alias.pop() as Child;child.x=7;',
+  'index-rebind-fresh-current-splice': 'let owned:Child[]=[{x:8}];let alias=owned;alias[(alias=[{x:10}]).length-1]={x:9};let cut=alias.splice(0,1);cut[0].x=7;',
+  'index-rebind-unrelated-array': 'let owned:Child[]=[{x:8}];let alias=owned;let other:Child[]=[{x:9}];alias[(other=state.children).length-1]={x:10};let child=alias.pop() as Child;child.x=7;',
+  'rhs-rebind-fresh-current': 'let owned:Child[]=[{x:8}];let alias=owned;alias[0]=(alias=[{x:10}])[0];let cut=alias.splice(0,1);cut[0].x=7;',
 })) {
   test('fresh outer ownership stays mutable: ' + name, () => {
     const [inspection, wire] = wires(source(body));
@@ -51,6 +93,21 @@ for (const [name, body] of Object.entries({
     assert.equal(typeof wire.source, 'string');
   });
 }
+// The UI parser remains legacy. Optional-chain production support must not
+// silently admit removal expressions that this borrow walker cannot analyze.
+for (const [name, body] of Object.entries({
+  'fresh-pop': 'let xs:Child[]=[{x:8}];xs?.pop();',
+  'borrowed-splice': 'let xs=state.children.slice();xs?.splice(0,1);',
+})) {
+  test('legacy UI rejects optional removal syntax: ' + name, () => {
+    const [inspection, wire] = wires(source(body));
+    assert.equal(inspection.internalError, null); assert.equal(wire.internalError, null);
+    assert.deepEqual(inspection.diagnostics.map(item => item.code), ['E1037', 'E1007']);
+    assert.deepEqual(wire.diagnostics.map(item => item.code), ['E1037']);
+    assert.equal(wire.source, null);
+  });
+}
+
 test('copy integration nested borrowed receiver and concat arguments retain fresh outer replacement authority', () => {
   const unsafe = [
     'let copied=state.matrix.slice().concat([]);copied[0][0]=7;',

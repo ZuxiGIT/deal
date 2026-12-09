@@ -60,6 +60,10 @@ function compare(source, mode = 'syntax') {
 const expressions = {
   'unresolved bare identifier': 'unknownValue',
   'outer parentheses, nested comments': '(( /*before*/ missing /*after*/ ))',
+  'optional member, index, call': '((missing /*inside*/)?.field?.[(index)]?.((argument)))',
+  'optional grouped chain break': '((missing?.field)?.[index].value)',
+  'optional template': '(`🛰️ ${((missing?.field) ?? 2)}`)',
+  'decimal conditional without spaces': '(true?.3:4)',
   'postfix member, index, call': '(missing /*inside*/).field[(index)]( (argument) )',
   'binary, unary, coalescing': '(!(flag) ? (left + right) : (fallback ?? 2))',
   'assignment, update': '(target = (++counter))',
@@ -149,7 +153,6 @@ for (const [name, source] of Object.entries({
 // Explicit valid JVM cases outside the bounded parser prerequisite. Assert the
 // exact current failure; do not rewrite valid source into accepted substitutes.
 for (const [name, source, expected, failures] of [
-  ['optional chain', 'let field = (missing?.value);', '(missing?.value)', [['E1037', 21, 22], ['E1007', 22, 27]]],
   ['binary radix', 'let field = 0b101;', '0b101', [['E1053', 13, 17]]],
 ]) test(`BLOCKED inherited grammar: ${name}`, () => {
   assert.deepEqual(JSON.parse(oracle(source))[1], [expected]);

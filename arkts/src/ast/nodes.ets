@@ -596,6 +596,22 @@ export class InstanceofExpr extends ExpressionNode {
   }
 }
 
+export class OptionalGuardExpr extends ExpressionNode {
+  readonly value: ExpressionNode;
+  constructor(span: Span, value: ExpressionNode) {
+    super(span);
+    this.value = value;
+  }
+}
+
+export class OptionalChainExpr extends ExpressionNode {
+  readonly expression: ExpressionNode;
+  constructor(span: Span, expression: ExpressionNode) {
+    super(span);
+    this.expression = expression;
+  }
+}
+
 export class CallExpr extends ExpressionNode {
   readonly callee: ExpressionNode;
   readonly args: ExpressionNode[];

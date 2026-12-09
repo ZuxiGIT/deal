@@ -11,7 +11,7 @@ import {
   ReturnStatement, ElseIfBranch, ElseBlockBranch, IfStatement, WhileStatement, ForStatement, ForOfStatement,
   BreakStatement, ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, TryStatement, ThrowStatement, LiteralExpr, IdentifierExpr, BinaryExpr,
-  UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr,
+  UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, OptionalGuardExpr, OptionalChainExpr, MemberAccessExpr, IndexExpr,
   ArrayLiteralExpr, ObjectLiteralExpr, FunctionExpr, HasExpr, AssignmentExpr, AssignmentOperator,
   TemplateLiteralExpr, AwaitExpression, NamedType, ArrayTypeNode, NullableType, FunctionTypeParam,
   FunctionTypeNode, QualifiedType, Property, ProgramNode
@@ -928,7 +928,8 @@ export class Parser {
       return null;
     }
 
-    if (!(target instanceof MemberAccessExpr) && !(target instanceof IndexExpr)) {
+    const storage = target instanceof OptionalChainExpr ? target.expression : target;
+    if (!(storage instanceof MemberAccessExpr) && !(storage instanceof IndexExpr)) {
       this.errorOnNode(DiagnosticCode.E1025,
         'Delete target must be a member access (obj.field) or index access (arr[idx])', target);
     }
@@ -1408,7 +1409,8 @@ export class Parser {
       }
 
       if (!Parser.isValidAssignmentTarget(left)) {
-        this.errorOnNode(DiagnosticCode.E1033, 'Invalid assignment target', left);
+        if (left instanceof OptionalChainExpr) this.optionalMutationTarget(left, false);
+        else this.errorOnNode(DiagnosticCode.E1033, 'Invalid assignment target', left);
       }
 
       const sp = this.spanBetweenSpans(this.expressionSpan(left), this.expressionSpan(right));
@@ -1577,10 +1579,20 @@ export class Parser {
     return target;
   }
 
+  private optionalMutationTarget(target: ExpressionNode, update: boolean): void {
+    this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E1033, update
+      ? 'Optional chains are not update targets; guard the receiver before updating'
+      : 'Optional chains are not assignment targets; guard the receiver before writing', target.span.range())
+      .withFacts(new DiagnosticFacts('syntax.subset.optional-chain-' + (update ? 'update' : 'assignment'),
+        'parse.target', 'non-optional writable target', 'optional chain',
+        ['Guard every admitted null/undefined receiver before the intended mutation; skipped writes or update results are not inferred.'])));
+  }
+
   private updateExpression(operator: Token, target: ExpressionNode,
                            postfix: boolean): AssignmentExpr {
     if (!Parser.isValidAssignmentTarget(target)) {
-      this.errorOnNode(DiagnosticCode.E1033, 'Invalid update target', target);
+      if (target instanceof OptionalChainExpr) this.optionalMutationTarget(target, true);
+      else this.errorOnNode(DiagnosticCode.E1033, 'Invalid update target', target);
     }
     const kind = operator.type === TokenType.INCREMENT
       ? (postfix ? AssignmentOperator.POST_INCREMENT : AssignmentOperator.PRE_INCREMENT)
@@ -1597,9 +1609,16 @@ export class Parser {
       return null;
     }
     let expr: ExpressionNode = firstExpr;
+    let optionalChain: boolean = false;
 
     while (true) {
-      if (this.match(TokenType.DOT)) {
+      const optionalPart = this.v16Syntax && this.match(TokenType.OPTIONAL_CHAIN);
+      if (optionalPart) {
+        optionalChain = true;
+        expr = new OptionalGuardExpr(this.expressionSpan(expr), expr);
+      }
+      if ((!optionalPart && this.match(TokenType.DOT)) || (optionalPart
+          && this.peek().type !== TokenType.LBRACKET && this.peek().type !== TokenType.LPAREN)) {
         const fieldToken = this.expectPropertyName(DiagnosticCode.E1034, "Expected field name after '.'");
         if (fieldToken === null) {
           break;
@@ -1607,12 +1626,15 @@ export class Parser {
         const sp = this.spanBetweenSpans(this.expressionSpan(expr), this.spanOf(fieldToken));
         expr = new MemberAccessExpr(sp, expr, fieldToken.lexeme);
       } else if (this.match(TokenType.LBRACKET)) {
+        const opener: Token = this.previous();
         const index = this.parseExpression();
         if (index === null) {
           this.synchronize();
           break;
         }
-        const rbracket = this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']'");
+        const rbracket = this.v16Syntax
+          ? this.expectCloser(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']'", opener)
+          : this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']'");
         let sp: Span;
         if (rbracket !== null) {
           sp = this.spanBetweenSpans(this.expressionSpan(expr), this.spanOf(rbracket));
@@ -1671,7 +1693,7 @@ export class Parser {
       }
     }
 
-    return expr;
+    return optionalChain ? new OptionalChainExpr(expr.span, expr) : expr;
   }
 
   private parseCallArgument(): ExpressionNode | null {

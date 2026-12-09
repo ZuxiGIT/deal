@@ -9,7 +9,7 @@ import {
   ElseBlockBranch, IfStatement, WhileStatement, ForStatement, ForOfStatement, BreakStatement,
   ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, TryStatement, ThrowStatement, LiteralExpr, IdentifierExpr, BinaryExpr,
-  UnaryExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr,
+  UnaryExpr, AssertionExpr, InstanceofExpr, CallExpr, OptionalGuardExpr, OptionalChainExpr, MemberAccessExpr, IndexExpr,
   ArrayLiteralExpr, ObjectLiteralExpr, FunctionExpr, HasExpr, AssignmentExpr,
   TemplateLiteralExpr, AwaitExpression, NamedType, ArrayTypeNode, NullableType, FunctionTypeParam,
   FunctionTypeNode, QualifiedType, Property, ProgramNode, NullLiteral, BooleanLiteral,
@@ -241,6 +241,12 @@ function dumpExpr(expr: ExpressionNode): string {
       out += ' ' + dumpExpr(expr.args[i]);
     }
     return out + ')';
+  }
+  if (expr instanceof OptionalGuardExpr) {
+    return '(OptionalGuard' + spanText(expr.span) + ' ' + dumpExpr(expr.value) + ')';
+  }
+  if (expr instanceof OptionalChainExpr) {
+    return '(OptionalChain' + spanText(expr.span) + ' ' + dumpExpr(expr.expression) + ')';
   }
   if (expr instanceof MemberAccessExpr) {
     return '(Member' + spanText(expr.span) + ' ' + dumpExpr(expr.obj) + ' ' + expr.field + ')';

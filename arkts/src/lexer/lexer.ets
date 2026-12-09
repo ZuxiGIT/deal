@@ -933,6 +933,11 @@ export class Lexer {
         this.bump();
         return this.makeToken(TokenType.COALESCE, '??');
       }
+      if (this.v16Syntax && this.source.charCodeAt(this.pos) === 0x2E
+          && !Lexer.isDigit(this.source.charCodeAt(this.pos + 1))) {
+        this.bump();
+        return this.makeToken(TokenType.OPTIONAL_CHAIN, '?.');
+      }
       return this.makeToken(TokenType.QUESTION, '?');
     }
     if (c === 0x3A) {

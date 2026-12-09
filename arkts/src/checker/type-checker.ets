@@ -9,7 +9,7 @@ import {
   ElseBlockBranch, WhileStatement, ForStatement, ForOfStatement, TryStatement, BreakStatement,
   ContinueStatement, ExpressionStatement, ImportDeclaration, ExportDeclaration,
   DeleteStatement, ThrowStatement, Parameter, FunctionExpr, LiteralExpr, IdentifierExpr,
-  BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, MemberAccessExpr,
+  BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr, InstanceofExpr, CallExpr, OptionalGuardExpr, OptionalChainExpr, MemberAccessExpr,
   IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr, HasExpr, AssignmentExpr,
   TemplateLiteralExpr, AwaitExpression, NamedType, QualifiedType, ArrayTypeNode,
   NullableType, FunctionTypeNode, Property, ProgramNode, NullLiteral, BooleanLiteral,
@@ -131,6 +131,7 @@ export class TypeChecker {
   private insideAsyncFunction = false;
   private directAwaitCallee: CallExpr | null = null;
   private directBuiltinCall: CallExpr | null = null;
+  private optionalTerminal: ExpressionNode | null = null;
   private terminatingPosition: ExpressionNode | null = null;
   private currentReturnType: DealType | null = null;
   private currentReturnAnnotation: TypeNode | null = null;
@@ -1367,6 +1368,10 @@ export class TypeChecker {
       for (let i = 0; i < call.args.length; i++) {
         this.scanLoopExpression(call.args[i], entry);
       }
+    } else if (expression instanceof OptionalGuardExpr) {
+      this.scanLoopExpression(expression.value, entry);
+    } else if (expression instanceof OptionalChainExpr) {
+      this.scanLoopExpression(expression.expression, entry);
     } else if (expression instanceof MemberAccessExpr) {
       this.scanLoopExpression((expression as MemberAccessExpr).obj, entry);
     } else if (expression instanceof IndexExpr) {
@@ -1564,8 +1569,8 @@ export class TypeChecker {
   private checkDeleteStatement(ds: DeleteStatement): void {
     const savedMode = this.assignmentTargetMode;
     this.assignmentTargetMode = true;
-    const target = ds.target;
-    const targetType = this.checkExpression(target);
+    const targetType = this.checkExpression(ds.target);
+    const target = ds.target instanceof OptionalChainExpr ? ds.target.expression : ds.target;
     this.invalidatePropertyNarrowing(ds.span, 'delete');
     if (target instanceof IndexExpr && this.typeOf(target.array) instanceof TypeArray) {
       this.mutationError(DiagnosticCode.E3017, 'Array elements cannot be deleted', ds.span,
@@ -1589,7 +1594,7 @@ export class TypeChecker {
     if (target instanceof MemberAccessExpr) {
       const objType = this.typeOf(target.obj);
       if ((objType instanceof TypeArray || objType instanceof TypeString) && target.field === 'length') {
-        this.mutationError(DiagnosticCode.E3017, 'Length is read-only', target.span,
+        this.mutationError(DiagnosticCode.E3017, 'Length is read-only', ds.target.span,
           'mutation.length-readonly', 'delete', 'read-only length', TypeChecker.typeName(objType), null);
         return;
       }
@@ -1663,7 +1668,8 @@ export class TypeChecker {
           }
         }
       }
-      if (t instanceof TypeNever && expr !== this.terminatingPosition && expr !== this.directAwaitCallee) {
+      if (t instanceof TypeNever && expr !== this.terminatingPosition && expr !== this.directAwaitCallee
+          && expr !== this.optionalTerminal) {
         this.error(DiagnosticCode.E3001, 'Never expressions are allowed only as statements or return bodies', expr.span);
       }
       this.typeMap.set(expr, t);
@@ -1729,7 +1735,39 @@ export class TypeChecker {
     return t;
   }
 
+  private checkOptionalGuard(guard: OptionalGuardExpr): DealType {
+    const type = this.checkAddressOperand(guard.value);
+    const base = type instanceof TypeNullable ? type.inner : type;
+    this.recordExactClassDecl(guard, base, this.exactClassDecls.get(guard.value) ?? null);
+    if (base instanceof TypeVoid) {
+      this.voidDataError(DiagnosticCode.E3007, 'Void results are not data', guard.span,
+        guard.value, 'optional.receiver');
+      return TypeErrorType.INSTANCE;
+    }
+    return base;
+  }
+
+  private checkOptionalChain(chain: OptionalChainExpr): DealType {
+    const skipped = this.narrowing.branch();
+    const saved = this.optionalTerminal;
+    this.optionalTerminal = chain.expression;
+    let type: DealType;
+    try {
+      type = this.checkExpression(chain.expression);
+    } finally {
+      this.optionalTerminal = saved;
+    }
+    skipped.merge(this.narrowing);
+    this.narrowing = skipped;
+    this.recordExactClassDecl(chain, type, this.exactClassDecls.get(chain.expression) ?? null);
+    if (type instanceof TypeNever) return TypeUndefined.INSTANCE;
+    if (type instanceof TypeVoid || type instanceof TypeErrorType) return type;
+    return Types.optionalRead(type);
+  }
+
   private computeExpressionType(expr: ExpressionNode): DealType {
+    if (expr instanceof OptionalGuardExpr) return this.checkOptionalGuard(expr);
+    if (expr instanceof OptionalChainExpr) return this.checkOptionalChain(expr);
     if (expr instanceof LiteralExpr) {
       return TypeChecker.checkLiteral(expr);
     }
@@ -2420,9 +2458,23 @@ export class TypeChecker {
     return target;
   }
 
+  private static optionalCallee(expression: ExpressionNode): boolean {
+    if (expression instanceof OptionalGuardExpr) return true;
+    if (expression instanceof MemberAccessExpr) return TypeChecker.optionalCallee(expression.obj);
+    if (expression instanceof IndexExpr) return TypeChecker.optionalCallee(expression.array);
+    if (expression instanceof CallExpr) return TypeChecker.optionalCallee(expression.callee);
+    return false;
+  }
+
+  private static unguardedCallee(call: CallExpr): ExpressionNode {
+    let callee = call.callee;
+    while (callee instanceof OptionalGuardExpr) callee = callee.value;
+    return callee;
+  }
+
   private checkCall(call: CallExpr): DealType {
     const result = this.checkCallSelected(call);
-    const callee = call.callee;
+    const callee = TypeChecker.unguardedCallee(call);
     const selection = callee instanceof IdentifierExpr ? this.resolvedBindings.get(callee)
       : callee instanceof MemberAccessExpr ? this.selectedMembers.get(callee)
       : callee instanceof FunctionExpr ? callee : undefined;
@@ -2513,6 +2565,14 @@ export class TypeChecker {
       calleeType = this.checkWithoutContext(calleeExpr);
     } finally {
       this.directBuiltinCall = savedBuiltinCall;
+    }
+    if (TypeChecker.optionalCallee(calleeExpr) && calleeType instanceof TypeFunc && calleeType.isAsync) {
+      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E3014,
+        'Async calls are not permitted in optional chains', call.span.range())
+        .withFacts(this.callDiagnosticFacts('call.async-optional-chain', call, calleeType, -1,
+          'non-optional direct async call', TypeChecker.typeName(calleeType))));
+      for (let i = 0; i < call.args.length; i++) this.checkExpression(call.args[i]);
+      return TypeErrorType.INSTANCE;
     }
     if (calleeType === TypeErrorType.INSTANCE) {
       for (let i = 0; i < call.args.length; i++) {
@@ -2741,7 +2801,7 @@ export class TypeChecker {
   }
 
   private calleeDeclarationOf(call: CallExpr): FunctionSymbol | null {
-    const callee = call.callee;
+    const callee = TypeChecker.unguardedCallee(call);
     if (callee instanceof IdentifierExpr) {
       const sym = this.currentScope.resolve(callee.name);
       return sym instanceof FunctionSymbol ? sym : null;
@@ -3015,12 +3075,21 @@ export class TypeChecker {
         obj instanceof IdentifierExpr ? this.bindingDeclarationRange(this.resolveVisibleBinding(obj.name)) : null);
       return TypeErrorType.INSTANCE;
     }
-    if (objType instanceof TypeArray && field === 'push') {
-      if (this.directBuiltinCall === null || mae !== this.directBuiltinCall.callee) {
-        this.receiverDirectOnlyError(mae.span, 'Array.push');
+    if (objType instanceof TypeArray && (field === 'push' || field === 'pop' || field === 'splice')) {
+      const call = this.directBuiltinCall;
+      if (call === null || mae !== call.callee) {
+        this.receiverDirectOnlyError(mae.span, 'Array.' + field);
         return TypeErrorType.INSTANCE;
       }
-      this.selectedIntrinsics.set(this.directBuiltinCall, IntrinsicOperation.ARRAY_PUSH);
+      if (field === 'pop') {
+        this.selectedIntrinsics.set(call, IntrinsicOperation.ARRAY_POP);
+        return new TypeFunc([], Types.optionalRead(objType.element), false);
+      }
+      if (field === 'splice') {
+        this.selectedIntrinsics.set(call, IntrinsicOperation.ARRAY_SPLICE);
+        return new TypeFunc([TypeNumber.INSTANCE, TypeNumber.INSTANCE], objType, false);
+      }
+      this.selectedIntrinsics.set(call, IntrinsicOperation.ARRAY_PUSH);
       return new TypeFunc([objType.element], TypeNumber.INSTANCE, false);
     }
     if ((objType instanceof TypeArray || objType instanceof TypeString) && field === 'length') {
@@ -4427,7 +4496,8 @@ export class TypeChecker {
     let facts = new DiagnosticFacts(reason, operation, 'data value', result, [never
       ? 'Use the never call as a statement or return body; it cannot produce data.'
       : 'Use the void call as a statement, or choose an intended data-producing expression; no result value or return-type change is inferred.']);
-    const value = producer instanceof AwaitExpression ? producer.callee : producer;
+    let value = producer instanceof AwaitExpression ? producer.callee : producer;
+    if (value instanceof OptionalChainExpr) value = value.expression;
     let declaration: FunctionDeclaration | null = null;
     if (value instanceof CallExpr) {
       const signature = this.typeMap.get(value.callee);

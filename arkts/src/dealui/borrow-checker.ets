@@ -241,11 +241,52 @@ export class UiBorrowedValueChecker {
   }
 }
 
+// Save the evaluated value, not just its receiver spelling. Argument effects can
+// rebind the spelling or add elements through an alias of this same array.
+class ArrayReceiver {
+  readonly shape: Shape;
+  readonly origin: Origin;
+  readonly sites: Set<ExpressionNode>;
+
+  constructor(shape: Shape, origin: Origin, sites: Set<ExpressionNode>) {
+    this.shape = shape;
+    this.origin = origin;
+    this.sites = sites;
+  }
+}
+
+class ArrayRemovalResult {
+  readonly shape: Shape;
+  readonly origin: Origin;
+
+  constructor(shape: Shape, origin: Origin) {
+    this.shape = shape;
+    this.origin = origin;
+  }
+}
+
+class LocalBindingFacts {
+  readonly origin: Origin | undefined;
+  readonly shape: Shape | undefined;
+  readonly sites: Set<ExpressionNode> | undefined;
+
+  constructor(origin: Origin | undefined, shape: Shape | undefined, sites: Set<ExpressionNode> | undefined) {
+    this.origin = origin;
+    this.shape = shape;
+    this.sites = sites;
+  }
+}
+
 class BorrowAnalyzer {
   readonly owner: UiBorrowedValueChecker;
   readonly summaries: Map<string, Summary>;
   readonly origins = new Map<string, Origin>();
   readonly shapes = new Map<string, Shape>();
+  // Allocation-site identities for local array carriers. Copies of bindings
+  // share sites; rebinding replaces the set rather than changing old carriers.
+  private readonly arraySites = new Map<string, Set<ExpressionNode>>();
+  private readonly arrayElements = new Map<ExpressionNode, Origin>();
+  private readonly removalResults = new Map<CallExpr, ArrayRemovalResult>();
   readonly violations = new Map<number, Violation>();
   returned: Origin = Origin.NONE;
 
@@ -277,28 +318,62 @@ class BorrowAnalyzer {
     this.shapes.forEach((value: Shape, name: string) => {
       copy.shapes.set(name, value);
     });
+    this.arraySites.forEach((sites: Set<ExpressionNode>, name: string) => {
+      copy.arraySites.set(name, sites);
+    });
+    this.arrayElements.forEach((origin: Origin, site: ExpressionNode) => {
+      copy.arrayElements.set(site, origin);
+    });
     return copy;
   }
 
   block(block: Block): void {
+    const locals = new Map<string, LocalBindingFacts>();
     for (let i = 0; i < block.statements.length; i++) {
-      this.statement(block.statements[i]);
+      const statement = block.statements[i];
+      if (statement instanceof VariableDeclaration) {
+        this.declareLocal(statement, locals);
+      } else {
+        this.statement(statement);
+      }
     }
+    // Restore bindings only. Effects on the arrays they shared stay recorded.
+    locals.forEach((previous: LocalBindingFacts, name: string) => {
+      if (previous.origin === undefined) { this.origins.delete(name); }
+      else { this.origins.set(name, previous.origin); }
+      if (previous.shape === undefined) { this.shapes.delete(name); }
+      else { this.shapes.set(name, previous.shape); }
+      if (previous.sites === undefined) { this.arraySites.delete(name); }
+      else { this.arraySites.set(name, previous.sites); }
+    });
+  }
+
+  private declareLocal(variable: VariableDeclaration, locals: Map<string, LocalBindingFacts> | null): void {
+    const initializer = variable.initializer;
+    if (initializer !== null) {
+      this.expression(initializer);
+    }
+    // The initializer can read and modify the outer binding before it is shadowed.
+    if (locals !== null && !locals.has(variable.name)) {
+      locals.set(variable.name, new LocalBindingFacts(this.origins.get(variable.name),
+        this.shapes.get(variable.name), this.arraySites.get(variable.name)));
+    }
+    if (initializer === null) {
+      this.arraySites.delete(variable.name);
+      this.origins.set(variable.name, Origin.NONE);
+    } else {
+      const origin = this.origin(initializer);
+      this.bindArraySites(variable.name, initializer);
+      this.origins.set(variable.name, origin);
+    }
+    this.shapes.set(variable.name, variable.typeAnnotation === null
+      ? initializer === null ? BorrowAnalyzer.unknownShape() : this.expressionShape(initializer)
+      : this.owner.shape(variable.typeAnnotation));
   }
 
   private statement(statement: StatementNode): void {
     if (statement instanceof VariableDeclaration) {
-      const variable = statement as VariableDeclaration;
-      if (variable.initializer === null) {
-        this.origins.set(variable.name, Origin.NONE);
-        if (variable.typeAnnotation !== null) { this.shapes.set(variable.name, this.owner.shape(variable.typeAnnotation)); }
-        return;
-      }
-      this.expression(variable.initializer);
-      this.origins.set(variable.name, this.origin(variable.initializer));
-      this.shapes.set(variable.name, variable.typeAnnotation === null
-        ? this.expressionShape(variable.initializer)
-        : this.owner.shape(variable.typeAnnotation));
+      this.declareLocal(statement, null);
     } else if (statement instanceof ExpressionStatement) {
       this.expression((statement as ExpressionStatement).expr);
     } else if (statement instanceof ReturnStatement) {
@@ -345,6 +420,7 @@ class BorrowAnalyzer {
         ? new Shape(iterableShape.name, iterableShape.dimensions - 1,
           iterableShape.unknown)
         : new Shape('string', 0, false);
+      body.arraySites.delete(loop.varName);
       body.shapes.set(loop.varName, itemShape);
       body.origins.set(loop.varName,
         this.origin(loop.iterable).element(itemShape.reference(this.owner.classes)));
@@ -361,6 +437,7 @@ class BorrowAnalyzer {
       const tried = this.clone();
       tried.block(attempt.tryBlock);
       const caught = this.clone();
+      caught.arraySites.delete(attempt.catchVar);
       caught.origins.set(attempt.catchVar, Origin.NONE);
       caught.shapes.set(attempt.catchVar, new Shape('string', 0, false));
       caught.block(attempt.catchBlock);
@@ -400,11 +477,20 @@ class BorrowAnalyzer {
       this.expression((expression as AssertionExpr).value);
     } else if (expression instanceof CallExpr) {
       const call = expression as CallExpr;
+      this.removalResults.delete(call);
       this.expression(call.callee);
+      const callee = call.callee;
+      let receiver: ArrayReceiver | null = null;
+      if (callee instanceof MemberAccessExpr && ['push', 'pop', 'splice'].includes(callee.field)) {
+        const shape = this.expressionShape(callee.obj);
+        if (shape.dimensions > 0) {
+          receiver = new ArrayReceiver(shape, this.origin(callee.obj), this.sitesOf(callee.obj));
+        }
+      }
       for (let i = 0; i < call.args.length; i++) {
         this.expression(call.args[i]);
       }
-      this.call(call);
+      this.call(call, receiver);
     } else if (expression instanceof MemberAccessExpr) {
       this.expression((expression as MemberAccessExpr).obj);
     } else if (expression instanceof IndexExpr) {
@@ -424,6 +510,7 @@ class BorrowAnalyzer {
       const fn = expression as FunctionExpr;
       const nested = this.clone();
       for (let i = 0; i < fn.params.length; i++) {
+        nested.arraySites.delete(fn.params[i].name);
         nested.origins.set(fn.params[i].name, Origin.NONE);
         nested.shapes.set(fn.params[i].name, this.owner.shape(fn.params[i].type));
       }
@@ -442,10 +529,38 @@ class BorrowAnalyzer {
   }
 
   private assignment(assignment: AssignmentExpr): void {
+    const target = assignment.target;
+    if (target instanceof IndexExpr && target.array instanceof IdentifierExpr
+        && this.expressionShape(target.array).dimensions > 0) {
+      const array = target.array;
+      // A local identifier read has no effects. Save its value facts before
+      // either the index or RHS can rebind the array name.
+      const origin = this.origins.get(array.name);
+      const sites = this.arraySites.get(array.name);
+      this.expression(target.index);
+      const keyOrigin = this.origins.get(array.name);
+      const keySites = this.arraySites.get(array.name);
+      this.expression(assignment.value);
+      const rhsOrigin = this.origins.get(array.name);
+      const rhsSites = this.arraySites.get(array.name);
+      const added = this.origin(assignment.value);
+      this.writeArrayElements(array, assignment.span, origin, sites, added);
+      // Until JS address-chain emission captures the receiver before operand
+      // effects, also guard the changed binding facts that a late load can see.
+      if (keyOrigin !== origin || keySites !== sites) {
+        this.writeArrayElements(array, assignment.span, keyOrigin, keySites, added);
+      }
+      if ((rhsOrigin !== origin || rhsSites !== sites)
+          && (rhsOrigin !== keyOrigin || rhsSites !== keySites)) {
+        this.writeArrayElements(array, assignment.span, rhsOrigin, rhsSites, added);
+      }
+      return;
+    }
     this.expression(assignment.value);
     if (assignment.target instanceof IdentifierExpr) {
-      this.origins.set((assignment.target as IdentifierExpr).name,
-        this.origin(assignment.value));
+      const origin = this.origin(assignment.value);
+      this.bindArraySites(assignment.target.name, assignment.value);
+      this.origins.set((assignment.target as IdentifierExpr).name, origin);
       this.shapes.set((assignment.target as IdentifierExpr).name,
         this.expressionShape(assignment.value));
       return;
@@ -476,38 +591,27 @@ class BorrowAnalyzer {
     if (owner === null) {
       return;
     }
-    this.origin(owner).direct.forEach((parameter: number) => {
+    this.mutateOrigin(this.origin(owner), span, message);
+  }
+
+  private mutateOrigin(origin: Origin, span: Span, message: string): void {
+    origin.direct.forEach((parameter: number) => {
       if (!this.violations.has(parameter)) {
         this.violations.set(parameter, new Violation('UI2050', message, span));
       }
     });
   }
 
-  private call(call: CallExpr): void {
+  private call(call: CallExpr, receiver: ArrayReceiver | null): void {
     const callee = call.callee;
-    if (callee instanceof MemberAccessExpr && this.expressionShape(callee.obj).dimensions > 0) {
-      if (callee.field === 'slice' || callee.field === 'concat') {
-        // Closed shallow-copy intrinsics retain elements, not the source container.
-        return;
-      }
-      if (callee.field === 'push') {
-        this.origin(callee.obj).direct.forEach((parameter: number) => {
-          if (!this.violations.has(parameter)) {
-            this.violations.set(parameter, new Violation('UI2050',
-              "mutates a borrowed array through 'push'", call.span));
-          }
-        });
-        if (callee.obj instanceof IdentifierExpr) {
-          const name = callee.obj.name;
-          const previous = this.origins.get(name);
-          let origin = previous === undefined ? Origin.NONE : previous;
-          for (const argument of call.args) {
-            origin = new Origin(origin.direct, Origin.union(origin.nested, this.origin(argument).all()));
-          }
-          this.origins.set(name, origin);
-        }
-        return;
-      }
+    if (receiver !== null && callee instanceof MemberAccessExpr) {
+      this.arrayMutation(call, callee, receiver);
+      return;
+    }
+    if (callee instanceof MemberAccessExpr && this.expressionShape(callee.obj).dimensions > 0
+        && (callee.field === 'slice' || callee.field === 'concat')) {
+      // Closed shallow-copy intrinsics retain elements, not the source container.
+      return;
     }
     if (call.callee instanceof MemberAccessExpr && call.callee.field === 'toSorted'
         && this.expressionShape(call.callee.obj).dimensions > 0) {
@@ -547,12 +651,98 @@ class BorrowAnalyzer {
     });
   }
 
+  private sitesOf(expression: ExpressionNode): Set<ExpressionNode> {
+    if (expression instanceof IdentifierExpr) {
+      const sites = this.arraySites.get(expression.name);
+      return sites === undefined ? new Set<ExpressionNode>() : sites;
+    }
+    if (expression instanceof AssertionExpr) {
+      return this.sitesOf(expression.value);
+    }
+    if (expression instanceof AssignmentExpr) {
+      return this.sitesOf(expression.value);
+    }
+    if (expression instanceof ArrayLiteralExpr || expression instanceof CallExpr
+        && expression.callee instanceof MemberAccessExpr
+        && this.expressionShape(expression).dimensions > 0
+        && ['slice', 'concat', 'toSorted', 'splice'].includes(expression.callee.field)) {
+      return new Set<ExpressionNode>([expression]);
+    }
+    return new Set<ExpressionNode>();
+  }
+
+  private bindArraySites(name: string, expression: ExpressionNode): void {
+    const sites = this.sitesOf(expression);
+    if (sites.size === 0) {
+      this.arraySites.delete(name);
+    } else {
+      this.arraySites.set(name, sites);
+    }
+  }
+
+  private withArrayElements(origin: Origin, sites: Set<ExpressionNode>): Origin {
+    let nested = origin.nested;
+    sites.forEach((site: ExpressionNode) => {
+      const elements = this.arrayElements.get(site);
+      if (elements !== undefined) {
+        nested = Origin.union(nested, elements.all());
+      }
+    });
+    return nested === origin.nested ? origin : new Origin(origin.direct, nested, origin.projected);
+  }
+
+  private writeArrayElements(array: IdentifierExpr, span: Span, bindingOrigin: Origin | undefined,
+                             bindingSites: Set<ExpressionNode> | undefined, added: Origin): void {
+    const origin = bindingOrigin === undefined ? Origin.NONE : bindingOrigin;
+    const sites = bindingSites === undefined ? new Set<ExpressionNode>() : bindingSites;
+    this.mutateOrigin(origin, span, 'writes through a borrowed value');
+    this.addArrayElements(array, origin, sites, added);
+  }
+
+  private addArrayElements(array: ExpressionNode, origin: Origin, sites: Set<ExpressionNode>, added: Origin): void {
+    sites.forEach((site: ExpressionNode) => {
+      const previous = this.arrayElements.get(site);
+      this.arrayElements.set(site, previous === undefined ? added : previous.merge(added));
+    });
+    // Preserve the binding projection for untracked identifier receivers
+    // only while the saved provenance is still the current binding fact.
+    if (sites.size === 0 && array instanceof IdentifierExpr) {
+      const current = this.origins.get(array.name);
+      if (current !== undefined && current === origin) {
+        this.origins.set(array.name, new Origin(current.direct,
+          Origin.union(current.nested, added.all()), current.projected));
+      }
+    }
+  }
+
+  private arrayMutation(call: CallExpr, callee: MemberAccessExpr, receiver: ArrayReceiver): void {
+    const origin = this.withArrayElements(receiver.origin, receiver.sites);
+    this.mutateOrigin(origin, call.span, "mutates a borrowed array through '" + callee.field + "'");
+    if (callee.field === 'push') {
+      let added = Origin.NONE;
+      for (const argument of call.args) {
+        added = added.merge(this.origin(argument));
+      }
+      this.addArrayElements(callee.obj, receiver.origin, receiver.sites, added);
+      return;
+    }
+    if (callee.field === 'splice') {
+      this.removalResults.set(call, new ArrayRemovalResult(receiver.shape,
+        new Origin(new Set<number>(), origin.all())));
+    } else {
+      const shape = new Shape(receiver.shape.name, receiver.shape.dimensions - 1, receiver.shape.unknown);
+      this.removalResults.set(call, new ArrayRemovalResult(shape,
+        origin.element(shape.reference(this.owner.classes))));
+    }
+  }
+
   // Canonical UI2b comparator parameters borrow both elements, not the fresh outer array.
   private sortCallback(callback: ExpressionNode, receiver: ExpressionNode): void {
     const borrowed = this.origin(receiver).member(true);
     if (callback instanceof FunctionExpr) {
       const nested = this.clone();
       for (const parameter of callback.params) {
+        nested.arraySites.delete(parameter.name);
         nested.shapes.set(parameter.name, this.owner.shape(parameter.type));
         nested.origins.set(parameter.name, borrowed);
       }
@@ -586,7 +776,9 @@ class BorrowAnalyzer {
     const resultShape = this.expressionShape(expression);
     if (expression instanceof IdentifierExpr) {
       const stored = this.origins.get((expression as IdentifierExpr).name);
-      return stored === undefined ? Origin.NONE : stored;
+      const sites = this.arraySites.get(expression.name);
+      const origin = stored === undefined ? Origin.NONE : stored;
+      return sites === undefined ? origin : this.withArrayElements(origin, sites);
     }
     if (expression instanceof MemberAccessExpr) {
       return this.origin((expression as MemberAccessExpr).obj)
@@ -634,6 +826,10 @@ class BorrowAnalyzer {
     }
     if (expression instanceof CallExpr) {
       const call = expression as CallExpr;
+      const removed = this.removalResults.get(call);
+      if (removed !== undefined) {
+        return removed.origin;
+      }
       const callee = call.callee;
       if (callee instanceof MemberAccessExpr && this.expressionShape(callee.obj).dimensions > 0
           && (callee.field === 'slice' || callee.field === 'concat')) {
@@ -645,6 +841,10 @@ class BorrowAnalyzer {
         }
         // A new outer array owns its slots; reference-valued elements still alias.
         return new Origin(new Set<number>(), nested);
+      }
+      if (callee instanceof MemberAccessExpr && callee.field === 'pop'
+          && this.expressionShape(callee.obj).dimensions > 0) {
+        return this.origin(callee.obj).element(resultShape.reference(this.owner.classes));
       }
       if (!resultShape.reference(this.owner.classes)) {
         return Origin.NONE;
@@ -706,11 +906,21 @@ class BorrowAnalyzer {
         : BorrowAnalyzer.unknownShape();
     }
     if (expression instanceof CallExpr) {
+      const removed = this.removalResults.get(expression);
+      if (removed !== undefined) {
+        return removed.shape;
+      }
       const callee = expression.callee;
       if (callee instanceof MemberAccessExpr) {
         const receiver = this.expressionShape(callee.obj);
-        if (receiver.dimensions > 0 && (callee.field === 'slice' || callee.field === 'concat' || callee.field === 'toSorted')) {
-          return receiver;
+        if (receiver.dimensions > 0) {
+          if (callee.field === 'slice' || callee.field === 'concat' || callee.field === 'toSorted'
+              || callee.field === 'splice') {
+            return receiver;
+          }
+          if (callee.field === 'pop') {
+            return new Shape(receiver.name, receiver.dimensions - 1, receiver.unknown);
+          }
         }
       }
       const called = BorrowAnalyzer.calledFunction((expression as CallExpr).callee);
@@ -761,7 +971,7 @@ class BorrowAnalyzer {
     return BorrowAnalyzer.unknownShape();
   }
 
-  private merge(branch: BorrowAnalyzer): void {
+  private merge(branch: BorrowAnalyzer): boolean {
     this.returned = this.returned.merge(branch.returned);
     branch.violations.forEach((violation: Violation, index: number) => {
       if (!this.violations.has(index)) {
@@ -777,18 +987,47 @@ class BorrowAnalyzer {
         this.shapes.set(name, value);
       }
     });
+    return this.mergeArrayFacts(branch);
+  }
+
+  private mergeArrayFacts(branch: BorrowAnalyzer): boolean {
+    let changed = false;
+    branch.arraySites.forEach((sites: Set<ExpressionNode>, name: string) => {
+      const current = this.arraySites.get(name);
+      const joined = current === undefined ? new Set<ExpressionNode>() : new Set<ExpressionNode>(current);
+      sites.forEach((site: ExpressionNode) => { joined.add(site); });
+      if (current === undefined || joined.size !== current.size) {
+        this.arraySites.set(name, joined);
+        changed = true;
+      }
+    });
+    branch.arrayElements.forEach((origin: Origin, site: ExpressionNode) => {
+      const current = this.arrayElements.get(site);
+      const joined = current === undefined ? origin : current.merge(origin);
+      if (current === undefined || !joined.equals(current)) {
+        this.arrayElements.set(site, joined);
+        changed = true;
+      }
+    });
+    branch.removalResults.forEach((result: ArrayRemovalResult, call: CallExpr) => {
+      const current = this.removalResults.get(call);
+      this.removalResults.set(call, current === undefined ? result
+        : new ArrayRemovalResult(result.shape, current.origin.merge(result.origin)));
+    });
+    return changed;
   }
 
   private loopFixedPoint(iteration: (body: BorrowAnalyzer) => void): void {
     let before = this.snapshotOrigins();
     let beforeShapes = this.snapshotShapes();
+    let arrayFactsChanged: boolean;
     do {
       before = this.snapshotOrigins();
       beforeShapes = this.snapshotShapes();
       const body = this.clone();
       iteration(body);
-      this.merge(body);
-    } while (!BorrowAnalyzer.originsEqual(before, this.origins)
+      arrayFactsChanged = this.merge(body);
+    } while (arrayFactsChanged || !BorrowAnalyzer.originsEqual(before, this.origins)
       || !BorrowAnalyzer.shapesEqual(beforeShapes, this.shapes));
   }
 

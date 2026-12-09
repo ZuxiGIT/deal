@@ -30,16 +30,17 @@ export class ConstructKind {
     [SemanticOpKind.STRING_CONCAT]);
   static readonly CALL: ConstructKind = new ConstructKind('CALL',
     'CALL (DIRECT/INDIRECT with execution-binding resolution), CALLBACK_INVOKE, '
-    + 'STDLIB_CALL, or ASYNC_START+AWAIT',
+    + 'STDLIB_CALL, ARRAY_POP, ARRAY_SPLICE, or ASYNC_START+AWAIT',
     [SemanticOpKind.CALL, SemanticOpKind.CALLBACK_INVOKE, SemanticOpKind.STDLIB_CALL,
-      SemanticOpKind.ASYNC_START, SemanticOpKind.AWAIT]);
+      SemanticOpKind.ARRAY_POP, SemanticOpKind.ARRAY_SPLICE, SemanticOpKind.ASYNC_START, SemanticOpKind.AWAIT]);
   static readonly CROSS_MODULE_CALL: ConstructKind = new ConstructKind('CROSS_MODULE_CALL',
     'CALL(EXTERNAL)/ASYNC_START(EXTERNAL) with EXTERNAL_ENTRY on the '
     + 'shared-body callee side, or the retained ABI path',
     [SemanticOpKind.CALL, SemanticOpKind.ASYNC_START, SemanticOpKind.EXTERNAL_ENTRY]);
   static readonly MEMBER_ACCESS: ConstructKind = new ConstructKind('MEMBER_ACCESS',
-    'ARRAY_LENGTH, FIELD_READ, MEMBER_READ, or EXPORT_READ from checked type/symbol',
-    [SemanticOpKind.ARRAY_LENGTH, SemanticOpKind.FIELD_READ, SemanticOpKind.MEMBER_READ,
+    'ARRAY_LENGTH, ARRAY_POP, ARRAY_SPLICE, FIELD_READ, MEMBER_READ, or EXPORT_READ from checked type/symbol',
+    [SemanticOpKind.ARRAY_LENGTH, SemanticOpKind.ARRAY_POP, SemanticOpKind.ARRAY_SPLICE,
+      SemanticOpKind.FIELD_READ, SemanticOpKind.MEMBER_READ,
       SemanticOpKind.EXPORT_READ]);
   static readonly INDEX_ACCESS: ConstructKind = new ConstructKind('INDEX_ACCESS',
     'INDEX_NORMALIZE, INDEX_READ (ARRAY_ELEMENT_READ boundary), contextual BOUNDARY',

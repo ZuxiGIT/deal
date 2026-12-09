@@ -53,6 +53,8 @@ public final class ParserDumpMain {
             for (var a : c.args()) out.append(' ').append(expr(a));
             return out.append(')').toString();
         }
+        if (e instanceof OptionalGuardExpr g) return "(OptionalGuard" + span(g.span()) + " " + expr(g.value()) + ")";
+        if (e instanceof OptionalChainExpr c) return "(OptionalChain" + span(c.span()) + " " + expr(c.expression()) + ")";
         if (e instanceof MemberAccessExpr m) return "(Member" + span(m.span()) + " " + expr(m.object()) + " " + m.field() + ")";
         if (e instanceof IndexExpr i) return "(Index" + span(i.span()) + " " + expr(i.array()) + " " + expr(i.index()) + ")";
         if (e instanceof ArrayLiteralExpr a) {

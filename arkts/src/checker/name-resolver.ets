@@ -9,7 +9,7 @@ import {
   WhileStatement, ForStatement, ForOfStatement, TryStatement, BreakStatement, ContinueStatement,
   ReturnStatement, ExpressionStatement, DeleteStatement, ThrowStatement, ImportDeclaration,
   ExportDeclaration, Parameter, FunctionExpr, BinaryExpr, UnaryExpr, ConditionalExpr, AssertionExpr,
-  InstanceofExpr, CallExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
+  InstanceofExpr, CallExpr, OptionalGuardExpr, OptionalChainExpr, MemberAccessExpr, IndexExpr, ArrayLiteralExpr, ObjectLiteralExpr,
   HasExpr, AssignmentExpr, TemplateLiteralExpr, AwaitExpression, NamedType, QualifiedType,
   ArrayTypeNode, NullableType, FunctionTypeNode, FunctionTypeParam, Property, ProgramNode
 } from '../ast/nodes';
@@ -428,6 +428,10 @@ export class NameResolver {
       for (let i = 0; i < expr.args.length; i++) {
         this.walkExpression(expr.args[i]);
       }
+    } else if (expr instanceof OptionalGuardExpr) {
+      this.walkExpression(expr.value);
+    } else if (expr instanceof OptionalChainExpr) {
+      this.walkExpression(expr.expression);
     } else if (expr instanceof MemberAccessExpr) {
       this.walkExpression(expr.obj);
     } else if (expr instanceof IndexExpr) {

@@ -23,7 +23,7 @@ import {
 import {
   KindPayload, ConstPayload, UnaryPayload, BinaryPayload, StringConcatPayload, ArrayNewPayload,
   TableNewPayload, ArrayLengthPayload, ObjectKeysPayload, ArrayElementGetPayload, ArrayHasPayload, ArrayJoinPayload,
-  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload,
+  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload, ArrayPopPayload, ArraySplicePayload,
   MemberReadPayload, MemberWritePayload, MemberDeletePayload,
   IndexNormalizePayload, IndexReadPayload, IndexWritePayload, IndexDeletePayload,
   OptionalReadPayload, HasFieldPayload, BoundaryPayload, BindingAllocPayload, BindingInitPayload,
@@ -565,6 +565,13 @@ export class ContractSnapshotCanonicalizer {
     }
     if (payload instanceof ArrayConcatPayload) {
       return obj([e('arrayValue', idJson(payload.arrayValue)), e('other', idJson(payload.other))]);
+    }
+    if (payload instanceof ArrayPopPayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue))]);
+    }
+    if (payload instanceof ArraySplicePayload) {
+      return obj([e('arrayValue', idJson(payload.arrayValue)), e('deleteCount', idJson(payload.deleteCount)),
+        e('start', idJson(payload.start))]);
     }
     if (payload instanceof ArraySlicePayload) {
       return obj([e('arrayValue', idJson(payload.arrayValue)), e('end', idJson(payload.end)),

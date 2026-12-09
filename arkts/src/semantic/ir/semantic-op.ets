@@ -9,7 +9,7 @@ import { RuntimeDescriptor, DescArray } from './runtime-descriptor';
 import { SemanticOpKind } from './semantic-op-kind';
 import {
   KindPayload, StdlibCallPayload, UnaryPayload, BinaryPayload, ArrayJoinPayload,
-  ArrayHasPayload, ArrayElementGetPayload, ForEachPayload, ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload
+  ArrayHasPayload, ArrayElementGetPayload, ForEachPayload, ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload, ArrayPopPayload, ArraySplicePayload
 } from './kind-payload';
 import { CompilerDiagnostic } from '../../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../../diagnostics/diagnostic-code';
@@ -271,10 +271,13 @@ export function validateArrayJoinContracts(ops: SemanticOp[], modulePath: string
       }
     }
     if (op.kind === SemanticOpKind.ARRAY_SEARCH || op.kind === SemanticOpKind.ARRAY_CONCAT
-        || op.kind === SemanticOpKind.ARRAY_SLICE) {
+        || op.kind === SemanticOpKind.ARRAY_SLICE || op.kind === SemanticOpKind.ARRAY_POP
+        || op.kind === SemanticOpKind.ARRAY_SPLICE) {
       const payload = op.payload;
       const payloadMatchesKind = op.kind === SemanticOpKind.ARRAY_SEARCH ? payload instanceof ArraySearchPayload
         : op.kind === SemanticOpKind.ARRAY_CONCAT ? payload instanceof ArrayConcatPayload
+        : op.kind === SemanticOpKind.ARRAY_POP ? payload instanceof ArrayPopPayload
+        : op.kind === SemanticOpKind.ARRAY_SPLICE ? payload instanceof ArraySplicePayload
         : payload instanceof ArraySlicePayload;
       if (!payloadMatchesKind) {
         const origin = 'SemanticIrValidator R-ENUM (' + op.kind.name + ' requires ' + op.kind.payloadName + ')';
@@ -291,7 +294,8 @@ export function validateArrayJoinContracts(ops: SemanticOp[], modulePath: string
       let result = '';
       let detail = '';
       const receiver = payload instanceof ArraySearchPayload || payload instanceof ArrayConcatPayload
-          || payload instanceof ArraySlicePayload ? payload.arrayValue : null;
+          || payload instanceof ArraySlicePayload || payload instanceof ArrayPopPayload
+          || payload instanceof ArraySplicePayload ? payload.arrayValue : null;
       const receiverText = receiver === null ? undefined : producers.get(receiver.id);
       const array = receiverText === undefined ? null : RuntimeDescriptor.parseCanonicalText(receiverText);
       if (payload instanceof ArraySearchPayload) {
@@ -316,8 +320,24 @@ export function validateArrayJoinContracts(ops: SemanticOp[], modulePath: string
           result = new DescArray(array.element).canonicalSpecText();
         }
         detail = 'ARRAY_SLICE requires preceding array/number/number operands and the same array result descriptor';
+      } else if (payload instanceof ArrayPopPayload) {
+        operands = [payload.arrayValue];
+        if (array instanceof DescArray && !array.readonly) {
+          types = [array.canonicalSpecText()];
+          result = RuntimeDescriptor.optionalRead(array.element).canonicalSpecText();
+        }
+        detail = 'ARRAY_POP requires one preceding array receiver and its optional element result';
+      } else if (payload instanceof ArraySplicePayload) {
+        operands = [payload.arrayValue, payload.start, payload.deleteCount];
+        if (array instanceof DescArray && !array.readonly) {
+          types = [array.canonicalSpecText(), 'number', 'number'];
+          result = array.canonicalSpecText();
+        }
+        detail = 'ARRAY_SPLICE requires preceding array/number/number operands and the same array result descriptor';
       }
-      let valid = operands.length > 0 && operands.length === types.length
+      const mutation = payload instanceof ArrayPopPayload || payload instanceof ArraySplicePayload;
+      let valid = (!mutation || (op.result instanceof ValueId
+        && op.failurePolicy === FailurePolicyId.ARRAY_ELEMENT_DESCRIPTOR)) && operands.length > 0 && operands.length === types.length
         && op.operands.length === operands.length && op.operandTypes.length === types.length
         && op.resultType instanceof RuntimeDescriptor && op.resultType.canonicalSpecText() === result;
       for (let i = 0; valid && i < operands.length; i++) {

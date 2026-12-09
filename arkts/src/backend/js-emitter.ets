@@ -19,7 +19,7 @@ import {
 import {
   KindPayload, ConstPayload, UnaryPayload, BinaryPayload, StringConcatPayload,
   ArrayNewPayload, TableNewPayload, ArrayLengthPayload, ObjectKeysPayload, ArrayElementGetPayload, ArrayHasPayload, ArrayJoinPayload,
-  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload,
+  ArraySearchPayload, ArrayConcatPayload, ArraySlicePayload, ArrayPopPayload, ArraySplicePayload,
   MemberReadPayload,
   MemberWritePayload, MemberDeletePayload, IndexNormalizePayload, IndexReadPayload,
   IndexWritePayload, IndexDeletePayload, OptionalReadPayload, HasFieldPayload,
@@ -837,6 +837,8 @@ export class JsEmitterSession {
       case 'ARRAY_JOIN': this.emitArrayJoin(op); break;
       case 'ARRAY_SEARCH': this.emitArraySearch(op); break;
       case 'ARRAY_CONCAT': this.emitArrayConcat(op); break;
+      case 'ARRAY_POP': this.emitArrayPop(op); break;
+      case 'ARRAY_SPLICE': this.emitArraySplice(op); break;
       case 'ARRAY_SLICE': this.emitArraySlice(op); break;
       case 'ARRAY_HAS': {
         const payload = op.payload as ArrayHasPayload;
@@ -1147,6 +1149,28 @@ export class JsEmitterSession {
     this.emitLine(this.slotOf(op) + ' = $rt.arrayConcat(' + JsEmitterSession.slot(payload.arrayValue) + ', '
       + JsEmitterSession.slot(payload.other) + ', ' + JsEmitterSession.jsString(element.canonicalSpecText())
       + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArrayPop(op: SemanticOp): void {
+    const payload = op.payload;
+    if (!(payload instanceof ArrayPopPayload)) {
+      throw new Error('ARRAY_POP requires ArrayPopPayload (producer defect)');
+    }
+    const element = (op.operandTypes[0] as DescArray).element;
+    this.emitLine(this.slotOf(op) + ' = $rt.arrayPop(' + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.jsString(element.canonicalSpecText()) + ', ' + JsEmitterSession.spanArgs(op) + ');');
+  }
+
+  private emitArraySplice(op: SemanticOp): void {
+    const payload = op.payload;
+    if (!(payload instanceof ArraySplicePayload)) {
+      throw new Error('ARRAY_SPLICE requires ArraySplicePayload (producer defect)');
+    }
+    const element = (op.operandTypes[0] as DescArray).element;
+    this.emitLine(this.slotOf(op) + ' = $rt.arraySplice(' + JsEmitterSession.slot(payload.arrayValue) + ', '
+      + JsEmitterSession.numeric(JsEmitterSession.slot(payload.start)) + ', '
+      + JsEmitterSession.numeric(JsEmitterSession.slot(payload.deleteCount)) + ', '
+      + JsEmitterSession.jsString(element.canonicalSpecText()) + ', ' + JsEmitterSession.spanArgs(op) + ');');
   }
 
   private emitArraySlice(op: SemanticOp): void {

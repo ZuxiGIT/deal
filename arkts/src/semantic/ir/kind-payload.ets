@@ -308,6 +308,34 @@ export class ArrayConcatPayload extends KindPayload {
   }
 }
 
+export class ArrayPopPayload extends KindPayload {
+  readonly arrayValue: ValueId;
+
+  constructor(arrayValue: ValueId) {
+    super();
+    if (arrayValue === null) {
+      throw new Error('arrayValue must not be null');
+    }
+    this.arrayValue = arrayValue;
+  }
+}
+
+export class ArraySplicePayload extends KindPayload {
+  readonly arrayValue: ValueId;
+  readonly start: ValueId;
+  readonly deleteCount: ValueId;
+
+  constructor(arrayValue: ValueId, start: ValueId, deleteCount: ValueId) {
+    super();
+    if (arrayValue === null || start === null || deleteCount === null) {
+      throw new Error('arrayValue, start and deleteCount must not be null');
+    }
+    this.arrayValue = arrayValue;
+    this.start = start;
+    this.deleteCount = deleteCount;
+  }
+}
+
 export class ArraySlicePayload extends KindPayload {
   readonly arrayValue: ValueId;
   readonly start: ValueId;
