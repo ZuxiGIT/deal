@@ -18,7 +18,7 @@ import {
 import { CheckResult } from '../checker/check-result';
 import { checkProgramIdentified } from '../checker/checker-driver';
 import { NameResolver, ModuleClassification } from '../checker/name-resolver';
-import { ModuleResolver, ModuleNotFoundException } from '../checker/module-resolver';
+import { ClosedModuleResolver, ModuleResolver, ModuleNotFoundException } from '../checker/module-resolver';
 import { RuntimeDescriptor } from '../semantic/ir/runtime-descriptor';
 import { ContainerPayloadDescriptors } from '../semantic/container-payload-descriptors';
 import { DescriptorService } from '../semantic/checked-input';
@@ -96,12 +96,23 @@ export class ModuleRegistry implements ModuleResolver {
   private readonly externalSourceFiles: Map<string, string>;
   private readonly resolvedImportTargets: Map<string, Map<string, string>>;
   private readonly legacyLanguage: boolean;
+  private readonly suppliedPrograms: Map<string, ProgramNode> | null;
+
+  // All units, including declaration files, use the same checked-source path.
+  // The caller has parsed/validated these exact bytes and selected all imports.
+  static forSuppliedSource(modules: ProjectModuleInput[], programs: Map<string, ProgramNode>,
+                           targets: Map<string, Map<string, string>>): ModuleRegistry {
+    return new ModuleRegistry(modules, '', new ClosedModuleResolver(), null, null,
+      false, targets, programs);
+  }
 
   constructor(modules: ProjectModuleInput[], moduleRootText: string,
               stdlibResolver: ModuleResolver, externalDecls: Map<string, string> | null = null,
               externalSourceFiles: Map<string, string> | null = null,
               legacyLanguage: boolean = true,
-              resolvedImportTargets: Map<string, Map<string, string>> | null = null) {
+              resolvedImportTargets: Map<string, Map<string, string>> | null = null,
+              suppliedPrograms: Map<string, ProgramNode> | null = null) {
+    this.suppliedPrograms = suppliedPrograms === null ? null : new Map<string, ProgramNode>(suppliedPrograms);
     this.moduleRootText = moduleRootText;
     this.stdlibResolver = stdlibResolver;
     this.legacyLanguage = legacyLanguage;
@@ -398,6 +409,7 @@ export class ModuleRegistry implements ModuleResolver {
     if (selected !== undefined) {
       return this.modules.has(selected) ? selected : null;
     }
+    if (this.suppliedPrograms !== null) { return null; }
     let spec = raw;
     if (spec.endsWith('.deal')) { spec = spec.substring(0, spec.length - 5); }
     const parts: string[] = [];
@@ -430,6 +442,9 @@ export class ModuleRegistry implements ModuleResolver {
   // ---------------------------------------------------------------------------
 
   private classificationOf(modulePath: string): ModuleClassification {
+    if (this.suppliedPrograms !== null) {
+      return NameResolver.standaloneClassification(modulePath);
+    }
     const fileOf = this.sourceFileOf(modulePath);
     const filename = fileOf.substring(fileOf.lastIndexOf('/') + 1);
     const basename = filename.substring(0, filename.length - '.deal'.length);
@@ -470,27 +485,33 @@ export class ModuleRegistry implements ModuleResolver {
       if (input === undefined) {
         throw new Error('unknown module ' + modulePath);
       }
-      const lexer = new Lexer(input.source, this.sourceFileOf(modulePath), this.legacyLanguage, !this.legacyLanguage);
-      const lexResult = lexer.tokenize();
-      const parser = new Parser(lexResult.tokens, this.sourceFileOf(modulePath),
-        lexResult.directiveEvents, !this.legacyLanguage);
-      const parseResult = parser.parse();
-      const syntaxDiagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
-      if (syntaxDiagnostics.length > 0) {
-        throw new CheckFailed(modulePath, syntaxDiagnostics);
-      }
-      this.parsed.set(modulePath, parseResult.program);
+      const program = this.programForCheck(input);
+      this.parsed.set(modulePath, program);
       const resolver = new NameResolver(modulePath, this, null,
-        this.classificationOf(modulePath));
+        this.classificationOf(modulePath), this.suppliedPrograms !== null);
       this.moduleResolvers.set(modulePath, resolver);
-      const symbols = resolver.resolve(parseResult.program);
-      const result = TypeChecker.check(modulePath, symbols, resolver, parseResult.program);
+      const symbols = resolver.resolve(program);
+      const result = TypeChecker.check(modulePath, symbols, resolver, program);
       this.checked.set(modulePath, result);
-      this.indexExports(modulePath, parseResult.program, symbols);
+      this.indexExports(modulePath, program, symbols);
       return result;
     } finally {
       this.checking.delete(modulePath);
     }
+  }
+
+  private programForCheck(input: ProjectModuleInput): ProgramNode {
+    if (this.suppliedPrograms !== null) {
+      const program = this.suppliedPrograms.get(input.path);
+      if (program === undefined) { throw new Error('missing supplied program: ' + input.path); }
+      return program;
+    }
+    const lexResult = new Lexer(input.source, input.sourceFile, this.legacyLanguage, !this.legacyLanguage).tokenize();
+    const parseResult = new Parser(lexResult.tokens, input.sourceFile,
+      lexResult.directiveEvents, !this.legacyLanguage).parse();
+    const syntaxDiagnostics = lexResult.diagnostics.concat(parseResult.diagnostics);
+    if (syntaxDiagnostics.length > 0) { throw new CheckFailed(input.path, syntaxDiagnostics); }
+    return parseResult.program;
   }
 
   checkModule(modulePath: string): CheckResult {
@@ -663,7 +684,13 @@ export class ModuleRegistry implements ModuleResolver {
         || !this.modules.has(modulePath)) {
       return null;
     }
-    this.requireChecked(modulePath);
+    const checked = this.requireChecked(modulePath);
+    if (this.suppliedPrograms !== null) {
+      // A checked field type can name a private class from the owning unit.
+      // Import visibility still comes from resolveModuleClassSymbols/exports.
+      const symbol = checked.symbolTable.resolveLocal(className);
+      return symbol instanceof ClassSymbol ? symbol : null;
+    }
     const map = this.exportClasses.get(modulePath);
     if (map === undefined) {
       return null;
@@ -678,6 +705,15 @@ export class ModuleRegistry implements ModuleResolver {
       const classes = this.externalExportClasses.get((declaringModule as ModuleIdentityExternal).rawImportSpecifier);
       const symbol = classes === undefined ? undefined : classes.get(className);
       return symbol === undefined ? null : symbol;
+    }
+    if (this.suppliedPrograms !== null) {
+      for (const checked of this.checked.values()) {
+        const symbol = checked.symbolTable.resolveLocal(className);
+        if (symbol instanceof ClassSymbol && symbol.identity.moduleIdentity.equals(declaringModule)) {
+          return symbol;
+        }
+      }
+      return null;
     }
     for (const entry of this.exportClasses.entries()) {
       const path = entry[0];
@@ -694,6 +730,10 @@ export class ModuleRegistry implements ModuleResolver {
                           importingModule: string): DealType | null {
     if (this.isStdlibSpecifier(modulePath) || modulePath === importingModule) {
       return null;
+    }
+    if (this.suppliedPrograms !== null) {
+      const selected = this.requireChecked(modulePath).selections.resolvedAnnotations.get(typeNode);
+      return selected === undefined || selected instanceof TypeErrorType ? null : selected;
     }
     const external = this.externalExportTypes.get(modulePath);
     if (external !== undefined) {
@@ -716,6 +756,15 @@ export class ModuleRegistry implements ModuleResolver {
                                      importingModule: string): ClassSymbol | null {
     if (this.isStdlibSpecifier(modulePath) || modulePath === importingModule) {
       return null;
+    }
+    if (this.suppliedPrograms !== null) {
+      const checked = this.requireChecked(modulePath);
+      let leaf: TypeNode = typeNode;
+      while (leaf instanceof NullableType || leaf instanceof ArrayTypeNode) {
+        leaf = leaf instanceof NullableType ? leaf.innerType : leaf.elementType;
+      }
+      const selected = checked.selections.typeTargets.get(leaf);
+      return selected instanceof ClassSymbol ? selected : null;
     }
     const external = this.externalExportClasses.get(modulePath);
     if (external !== undefined) {

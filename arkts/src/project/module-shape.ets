@@ -45,6 +45,27 @@ export class ModuleShapeValidator {
     return diagnostics;
   }
 
+  // Source-only closure lane, matching the JVM's separate declaration check.
+  static validateDeclarationFile(program: ProgramNode): CompilerDiagnostic[] {
+    const diagnostics: CompilerDiagnostic[] = [];
+    for (const statement of program.statements) {
+      if (!(statement instanceof ExportDeclaration || statement instanceof ClassDeclaration
+          || statement instanceof ImportDeclaration)) {
+        diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E7001,
+          'Declaration files may only contain export declarations and class declarations', statement.span.range()));
+      }
+      if (statement instanceof ExportDeclaration) {
+        const declaration = statement.declaration;
+        if (declaration instanceof FunctionDeclaration && declaration.body.statements.length > 0) {
+          diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E7001,
+            "Exported function '" + declaration.name + "' in declaration file must not have a body",
+            declaration.span.range()));
+        }
+      }
+    }
+    return diagnostics;
+  }
+
   private static isTopLevelDeclaration(statement: StatementNode): boolean {
     return statement instanceof FunctionDeclaration || statement instanceof ClassDeclaration
       || statement instanceof ExportDeclaration;

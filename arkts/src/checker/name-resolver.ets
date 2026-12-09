@@ -74,10 +74,13 @@ export class NameResolver {
   private unknownTypeOccurrences: Set<string> = new Set<string>();
   private modulesInProgress: Set<string>;
   private shapeOnly: boolean = false;
+  private readonly suppliedSource: boolean;
 
   constructor(modulePath: string, moduleResolver: ModuleResolver,
               modulesInProgress: Set<string> | null,
-              moduleClassification: ModuleClassification | null) {
+              moduleClassification: ModuleClassification | null,
+              suppliedSource: boolean = false) {
+    this.suppliedSource = suppliedSource;
     this.modulePath = modulePath;
     this.moduleResolver = moduleResolver;
     this.modulesInProgress = modulesInProgress === null ? new Set<string>() : modulesInProgress;
@@ -275,8 +278,21 @@ export class NameResolver {
     this.define(this.root, name, classSymbol, cd.span);
     this.selectedDeclarations.set(cd, classSymbol);
 
-    for (let i = 0; i < cd.fields.length; i++) {
-      this.checkPropertyName(cd.fields[i].name, cd.fields[i].span);
+    const fieldsByName = new Map<string, ClassField>();
+    for (const field of cd.fields) {
+      this.checkPropertyName(field.name, field.span);
+      if (this.suppliedSource) {
+        const previous = fieldsByName.get(field.name);
+        if (previous === undefined) {
+          fieldsByName.set(field.name, field);
+        } else {
+          this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2002,
+            "Redeclaration of field '" + field.name + "'", field.span.range())
+            .withFacts(new DiagnosticFacts('declaration.duplicate-field', 'declare.field',
+              'unique field name in ' + cd.name, field.name, ['Choose which declaration is intended.']))
+            .withNote('Previous field declaration', previous.span.range()));
+        }
+      }
     }
 
     if (cd.isJsonable()) {
@@ -785,7 +801,14 @@ export class NameResolver {
     throw new Error('Unsupported type syntax');
   }
 
+  private readonly validatedSuppliedFunctionTypes = new Set<FunctionTypeNode>();
+
   private validateFunctionTypeParameters(node: FunctionTypeNode): void {
+    // The same annotation can be resolved during hoisting, binding and checking.
+    if (this.suppliedSource) {
+      if (this.validatedSuppliedFunctionTypes.has(node)) return;
+      this.validatedSuppliedFunctionTypes.add(node);
+    }
     const byName = new Map<string, FunctionTypeParam>();
     for (const p of node.params) {
       this.checkNoDollar(p.name, p.span);
@@ -813,6 +836,7 @@ export class NameResolver {
     } else if (node instanceof NullableType) {
       this.rejectVoidDataAnnotation(node.innerType);
     } else if (node instanceof FunctionTypeNode) {
+      if (this.suppliedSource) this.validateFunctionTypeParameters(node);
       for (let i = 0; i < node.params.length; i++) {
         this.rejectVoidDataAnnotation(node.params[i].type);
       }
@@ -883,12 +907,13 @@ export class NameResolver {
     }
     if (tn instanceof FunctionTypeNode) {
       const paramTypes: DealType[] = [];
-      // In the canonical shape lane, validate the entire binding list before
-      // resolving any parameter types, as the current JVM resolver does.
-      if (this.shapeOnly) this.validateFunctionTypeParameters(tn);
+      // Canonical shape and supplied-source lanes validate the entire binding
+      // list before resolving any parameter types, as the JVM resolver does.
+      const canonicalParameters = this.shapeOnly || this.suppliedSource;
+      if (canonicalParameters) this.validateFunctionTypeParameters(tn);
       for (let i = 0; i < tn.params.length; i++) {
         const p = tn.params[i];
-        if (!this.shapeOnly) this.checkNoDollar(p.name, p.span);
+        if (!canonicalParameters) this.checkNoDollar(p.name, p.span);
         const pt = this.resolveTypeNode(p.type);
         if (pt === TypeErrorType.INSTANCE) {
           return TypeErrorType.INSTANCE;
