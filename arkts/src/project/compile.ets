@@ -3,6 +3,7 @@
 // js-relevant slice of deal.project + deal.module (single-module surface).
 
 import { Lexer } from '../lexer/lexer';
+import { renderCheckpointInventory } from '../dealui/checkpoint-inventory';
 import { Parser } from '../parser/parser';
 import { checkProgram, checkProgramIdentified } from '../checker/checker-driver';
 import { ModuleClassification } from '../checker/name-resolver';
@@ -338,6 +339,16 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
 }
 
 export function compileProjectJson(projectJson: string): string {
+  return compileProjectReport(projectJson, false);
+}
+
+// Opt-in projection of the very same admitted, emitted project. Rejected and
+// operational reports keep their existing shape and never publish a schema.
+export function compileProjectWithCheckpointJson(projectJson: string): string {
+  return compileProjectReport(projectJson, true);
+}
+
+function compileProjectReport(projectJson: string, checkpoint: boolean): string {
   let descriptor: ProjectDescriptor;
   try {
     descriptor = JSON.parse(projectJson) as ProjectDescriptor;
@@ -348,7 +359,7 @@ export function compileProjectJson(projectJson: string): string {
         + (error instanceof Error ? error.message : String(error))) + '}';
   }
   try {
-    return compileDescriptor(descriptor);
+    return compileDescriptor(descriptor, false, checkpoint);
   } catch (error) {
     return '{"profile":null,"diagnostics":' + DiagnosticStructuredOutput.toJson([])
       + ',"modules":null,"internalError":'
@@ -631,7 +642,8 @@ function entryDiagnostics(program: ProgramNode): CompilerDiagnostic[] {
     "Entry module must export 'main' with non-async signature '(): void'", program.span.range())];
 }
 
-function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boolean = false): string {
+function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boolean = false,
+                           checkpoint: boolean = false): string {
   const isV16 = descriptor.languageVersion === '1.6';
   const profile = isV16 ? SemanticProfile.DEAL_V1_6_BINARY64 : SemanticProfile.DEAL_V1_5_BINARY64;
   const reportStart = isV16 ? '{"profile":"DEAL_V1_6",' : '{"profile":"DEAL_V1_5",';
@@ -861,6 +873,15 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
       + ',"mapJson":' + JSON.stringify(mapJson) + '}';
   }
   modulesJson += ']';
+  let checkpointJson = '';
+  if (checkpoint) {
+    for (const artifact of emission.modules) {
+      if (artifact.artifactRelativePath === 'checkpoint-schema.js') {
+        throw new Error('checkpoint-schema.js conflicts with an implementation artifact');
+      }
+    }
+    checkpointJson = ',"checkpointSchemaJs":' + JSON.stringify(renderCheckpointInventory(hostClassLayouts, units));
+  }
   return reportStart + '"diagnostics":' + emptyDoc + ','
-    + '"modules":' + modulesJson + ',"internalError":null}';
+    + '"modules":' + modulesJson + ',"internalError":null' + checkpointJson + '}';
 }
