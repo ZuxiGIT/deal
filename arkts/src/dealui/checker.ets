@@ -429,7 +429,7 @@ export class UiChecker {
     return this.policyMayStart((branch as ElseBlockBranch).value);
   }
 
-  private static parserSource(source: string): string {
+  static parserSource(source: string): string {
     return source.replace(/^(\s*)\/\/ @(ui-(?:update|effect|effect-policy|effect-failure))(\s*)$/gm,
       '$1//  $2$3');
   }

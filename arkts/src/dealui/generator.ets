@@ -13,6 +13,9 @@ import { TokenType } from '../ast/token-type';
 import { Lexer } from '../lexer/lexer';
 import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
 import { Token as DealToken } from '../lexer/token';
+import { UiCheckedSource } from './checked-source';
+import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNull, TypeNullable,
+  TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 
 export class GeneratedAction {
   readonly action: Action;
@@ -39,6 +42,7 @@ export class GeneratedOutput {
 
 const FRAMEWORK_MODULES = ['core', 'store', 'actions', 'effects', 'interaction',
   'reconcile', 'session'];
+const FLATTENED_CORE_IMPORT: string = 'import * as core from "./core";\n\n';
 
 export class UiDealGenerator {
   private readonly program: CheckedProgram;
@@ -64,13 +68,75 @@ export class UiDealGenerator {
     });
   }
 
-  generateSession(): GeneratedOutput {
-    return this.generate(true);
+  static frameworkFromSources(sources: Map<string, string>, modules: Map<string, string>): Map<string, string> {
+    const framework = new Map<string, string>();
+    for (const name of FRAMEWORK_MODULES) {
+      const id: string | undefined = modules.get(name);
+      const source: string | undefined = id === undefined ? undefined : sources.get(id);
+      if (id === undefined || source === undefined || id.endsWith('.d.deal')) {
+        throw new Error('Missing supplied UI framework module: ' + name);
+      }
+      framework.set(name, source);
+    }
+    return framework;
   }
 
-  private generate(sessionExports: boolean): GeneratedOutput {
+  // The legacy flattener only removes the canonical core namespace import.
+  // Validate every checked framework import against that exact layout before
+  // discarding any namespace boundary. Source IDs, not names or bytes, identify
+  // the provider selected by the checked closure.
+  static validateFrameworkImports(framework: Map<string, string>, modules: Map<string, string>,
+                                  checkedSource: UiCheckedSource): void {
+    const core = modules.get('core');
+    const seen = new Set<string>();
+    for (const name of FRAMEWORK_MODULES) {
+      const id = modules.get(name);
+      const source = framework.get(name);
+      if (id === undefined || source === undefined || seen.has(id)) {
+        throw new Error('Inconsistent flattened framework module: ' + name);
+      }
+      seen.add(id);
+      for (const imported of checkedSource.imports(id)) {
+        if (imported.alias !== 'core' || imported.specifier !== './core'
+            || !UiDealGenerator.removesCoreImport(source, imported.startOffset)) {
+          throw new Error('Unsupported flattened framework import: ' + id + ' -> ' + imported.specifier);
+        }
+        if (imported.target !== core) {
+          throw new Error('Inconsistent flattened framework import: ' + id + ' -> '
+            + imported.specifier + ' resolves to ' + imported.target + ', expected ' + core);
+        }
+        for (const reference of checkedSource.namespaceReferences(id, imported.alias)) {
+          const text = source.substring(reference.startScalarOffset, reference.endScalarOffset);
+          const tokens = new Lexer(text, id, false, true).tokenize().tokens;
+          // Removing the qualifier is only supported for adjacent tokens. In
+          // particular, retaining trivia after the dot could expose a newline
+          // (or a line comment) at a statement boundary such as return.
+          if (tokens.length !== 4 || tokens[0].type !== TokenType.IDENTIFIER
+              || tokens[0].lexeme !== imported.alias || tokens[1].type !== TokenType.DOT
+              || !UiDealGenerator.adjacent(tokens[0], tokens[1])
+              || !UiDealGenerator.adjacent(tokens[1], tokens[2])) {
+            throw new Error('Unsupported flattened framework namespace reference: ' + id
+              + ':' + reference.startLine + ':' + reference.startColumn + ' (' + imported.alias + ')');
+          }
+        }
+      }
+    }
+  }
+
+  generateSession(): GeneratedOutput {
+    return this.generate(true, null, new Map<string, string>());
+  }
+
+  generateCheckedSession(checkedSource: UiCheckedSource,
+                         nominalSpecifiers: Map<string, string>): GeneratedOutput {
+    return this.generate(true, checkedSource, nominalSpecifiers);
+  }
+
+  private generate(sessionExports: boolean, checkedSource: UiCheckedSource | null,
+                   nominalSpecifiers: Map<string, string>): GeneratedOutput {
     const app = UiDealGenerator.moduleName(this.program.dealSource);
     this.validateEffectPolicyTypes();
+    const checkImports = new Map<string, string>();
     let out = '';
     out += 'import * as app from "./' + app + '";\n\n';
     out += 'export class UiAction {\n  slot: number;\n';
@@ -100,6 +166,9 @@ export class UiDealGenerator {
       out += text;
     });
     if (sessionExports) {
+      if (checkedSource !== null) {
+        out += this.generateCheckActions(checkedSource, nominalSpecifiers, checkImports);
+      }
       out += 'export function bridgeSessionStatus(): SessionStatus '
         + '{ return {inFlight: 0, version: 1, fault: ""}; }\n'
         + 'export function bridgeSessionCommitted(current: SessionStatus): SessionStatus '
@@ -165,8 +234,85 @@ export class UiDealGenerator {
           augmentation += text;
         });
     });
+    let imports: string = '';
+    checkImports.forEach((specifier: string, alias: string) => {
+      imports += 'import * as ' + alias + ' from ' + UiDealGenerator.quote(specifier) + ';\n';
+    });
     const flattened = this.flattenFramework(out);
-    return new GeneratedOutput(flattened, augmentation);
+    return new GeneratedOutput(imports + flattened, augmentation);
+  }
+
+  private generateCheckActions(checkedSource: UiCheckedSource, nominalSpecifiers: Map<string, string>,
+                               imports: Map<string, string>): string {
+    const appSource: string = this.program.dealSource;
+    let source: string = 'export function checkHandlerCount(): number { return '
+      + this.actionIds.size + '; }\n';
+    this.actionIds.forEach((id: number, name: string) => {
+      const handler: Handler | undefined = this.program.updates.get(name);
+      if (handler === undefined) throw new Error('Missing update handler for slot ' + id);
+      const signature = checkedSource.handlerSignature(appSource, handler.name);
+      if (signature === null || signature.paramTypes.length !== 2) {
+        throw new Error('Missing checked update signature: ' + handler.name);
+      }
+      const action: DealType = signature.paramTypes[1];
+      // Routing emits app.<name>; its label is not evidence of nominal identity.
+      if (!(action instanceof TypeClass) || action.providerModule !== appSource || action.name !== name) {
+        throw new UiDiagnostic('UI2053', 'Missing event nominal declaration', appSource, 1, 1);
+      }
+      const sample: string = this.checkSample(action, checkedSource, [], nominalSpecifiers, imports);
+      source += 'export function checkAction_' + id + '(): UiAction { return {slot: -1, nominal'
+        + id + ': ' + sample + '}; }\n';
+    });
+    return source;
+  }
+
+  private checkSample(type: DealType, checkedSource: UiCheckedSource, active: TypeClass[],
+                      nominalSpecifiers: Map<string, string>, imports: Map<string, string>): string {
+    // These are outer qualifiers only. An array of nullable elements is an array.
+    if (type instanceof TypeNullable) {
+      return type.admitsNull || type.inner instanceof TypeNull ? 'null' : 'undefined';
+    }
+    if (type instanceof TypeArray) return '[]';
+    if (type instanceof TypeNumber) return '1';
+    if (type instanceof TypeBoolean) return 'true';
+    if (type instanceof TypeString) return '"12"';
+    if (type instanceof TypeUnknown || type instanceof TypeNull) return 'null';
+    if (type instanceof TypeUndefined) return 'undefined';
+    if (type instanceof TypeTable) return '{}';
+    const appSource: string = this.program.dealSource;
+    if (!(type instanceof TypeClass)) {
+      throw new UiDiagnostic('UI2053', 'Missing event nominal declaration', appSource, 1, 1);
+    }
+    if (active.some((ancestor: TypeClass) => Types.equals(ancestor, type))) {
+      throw new UiDiagnostic('UI2053', 'Synthetic event has a required recursive type', appSource, 1, 1);
+    }
+    const declaration = checkedSource.declaration(type);
+    if (declaration === null || (active.length === 0 && !declaration.exported)) {
+      throw new UiDiagnostic('UI2053', 'Missing event nominal declaration', appSource, 1, 1);
+    }
+    const provider: string | null = type.providerModule;
+    if (provider !== null && provider.endsWith('.d.deal')) {
+      // A HOST class constructor is available only in an artifact with a
+      // direct import occurrence for its defining declaration.
+      const specifier: string | undefined = nominalSpecifiers.get(provider);
+      if (specifier === undefined || !declaration.exported) {
+        throw new UiDiagnostic('UI2053', 'Missing nominal declaration: ' + provider, appSource, 1, 1);
+      }
+      const alias: string = 'UiModule_' + CanonicalJson.sha256Hex(specifier).substring(0, 16);
+      const prior: string | undefined = imports.get(alias);
+      if (prior !== undefined && prior !== specifier) throw new Error('Conflicting nominal alias');
+      imports.set(alias, specifier);
+    }
+    active.push(type);
+    const fields: string[] = [];
+    for (const field of declaration.fields) {
+      if (!field.optional) {
+        fields.push(field.name + ': '
+          + this.checkSample(field.type, checkedSource, active, nominalSpecifiers, imports));
+      }
+    }
+    active.pop();
+    return '{' + fields.join(', ') + '}';
   }
 
   private flattenFramework(generatedSource: string): string {
@@ -190,11 +336,18 @@ export class UiDealGenerator {
     return namespace === 'actions' && name === 'route' ? 'actionRoute' : name;
   }
 
+  private static adjacent(left: DealToken, right: DealToken): boolean {
+    return left.endScalarOffset() === right.startScalarOffset;
+  }
+
+  private static removesCoreImport(source: string, start: number): boolean {
+    return source.startsWith(FLATTENED_CORE_IMPORT, start);
+  }
+
   // Edit only the token ranges needed by the legacy flattened layout. Keep
   // the source between edits verbatim, including decoded-and-reserialized UI
   // values, framework literals, comments and significant line breaks.
   private static flattenCode(source: string, frameworkModule: string | null): string {
-    const coreImport: string = 'import * as core from "./core";\n\n';
     const tokens: DealToken[] = new Lexer(source, frameworkModule ?? '<generated>', false, true).tokenize().tokens;
     const output: string[] = [];
     let copied: number = 0;
@@ -205,8 +358,8 @@ export class UiDealGenerator {
       let end: number = start;
       let replacement: string = '';
       if (start < copied) continue;
-      if (frameworkModule !== null && token.type === TokenType.IMPORT && source.startsWith(coreImport, start)) {
-        end = start + coreImport.length;
+      if (frameworkModule !== null && token.type === TokenType.IMPORT && UiDealGenerator.removesCoreImport(source, start)) {
+        end = start + FLATTENED_CORE_IMPORT.length;
       } else if (token.type === TokenType.TEMPLATE_LITERAL) {
         const raw: string = source.substring(start, token.endScalarOffset());
         replacement = UiDealGenerator.flattenTemplate(raw, frameworkModule);

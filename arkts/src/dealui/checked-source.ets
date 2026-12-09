@@ -1,5 +1,6 @@
-import { ClassDeclaration, ExportDeclaration, FunctionDeclaration, ImportDeclaration, ProgramNode, Span } from '../ast/nodes';
-import { ClassSymbol, FunctionSymbol } from '../checker/symbols';
+import { ClassDeclaration, ExportDeclaration, FunctionDeclaration, IdentifierExpr, ImportDeclaration,
+  ProgramNode, Span } from '../ast/nodes';
+import { ClassSymbol, FunctionSymbol, ModuleSymbol } from '../checker/symbols';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
@@ -59,6 +60,20 @@ export class UiCheckedClass {
     this.type = type;
     this.fields = fields.slice();
     this.exported = exported;
+  }
+}
+
+export class UiCheckedImport {
+  readonly alias: string;
+  readonly specifier: string;
+  readonly target: string;
+  readonly startOffset: number;
+
+  constructor(alias: string, specifier: string, target: string, startOffset: number) {
+    this.alias = alias;
+    this.specifier = specifier;
+    this.target = target;
+    this.startOffset = startOffset;
   }
 }
 
@@ -127,6 +142,37 @@ export class UiCheckedSource {
       }
     }
     return new UiCheckedSourceResult(new UiCheckedSource(registry), diagnostics);
+  }
+
+  imports(module: string): UiCheckedImport[] {
+    const imports: UiCheckedImport[] = [];
+    for (const statement of this.registry.programOf(module).statements) {
+      if (!(statement instanceof ImportDeclaration)) continue;
+      const target = this.registry.resolveSpecifier(statement.modulePath, module);
+      if (target === null) throw new Error('Missing checked import target: ' + statement.modulePath);
+      imports.push(new UiCheckedImport(statement.alias, statement.modulePath, target,
+        statement.span.startScalarOffset));
+    }
+    return imports;
+  }
+
+  // Copy only occurrence geometry for references to this checked namespace.
+  namespaceReferences(module: string, alias: string): Span[] {
+    const checked = this.registry.checkedResultOf(module);
+    const namespace = checked.symbolTable.resolveLocal(alias);
+    if (!(namespace instanceof ModuleSymbol)) throw new Error('Missing checked namespace: ' + alias);
+    const references: Span[] = [];
+    for (const entry of checked.selections.namespaceTargets.entries()) {
+      if (entry[1] === namespace) references.push(entry[0].span);
+    }
+    for (const entry of checked.selections.members.entries()) {
+      const member = entry[0];
+      if (member.obj instanceof IdentifierExpr && member.obj.name === alias
+          && namespace.functionSymbols.get(member.field) === entry[1]) {
+        references.push(member.span);
+      }
+    }
+    return references;
   }
 
   // The caller associates its own update/effect metadata with this exact

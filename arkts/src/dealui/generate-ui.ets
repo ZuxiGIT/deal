@@ -8,6 +8,8 @@ import { UiDealGenerator, GeneratedOutput } from './generator';
 import { CheckedProgram, PackModule } from './model';
 import { UiDiagnostic } from './diagnostic';
 import { InspectionDiagnostics } from './inspection-diagnostics';
+import { UiCheckedSource } from './checked-source';
+import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 
 export function inspectUiWire(viewPath: string, viewSource: string, dealPath: string,
                               dealSource: string, packSpecifier: string, packSource: string,
@@ -59,15 +61,84 @@ export class GeneratedResult {
 export function generateUi(viewPath: string, viewSource: string, dealPath: string,
                            dealSource: string, packSpecifier: string, packSource: string,
                            framework: Map<string, string>): GeneratedResult {
+  const checked = checkUi(viewPath, viewSource, dealPath, dealSource, packSpecifier, packSource);
+  const generated = new UiDealGenerator(checked, framework).generateSession();
+  return new GeneratedResult(generated.source, generated.appAugmentation, checked);
+}
+
+// Complete caller-supplied source closure, including declaration files and
+// framework modules. Framework names select the same bytes checked by core.
+// For a declaration constructed by the entry, supply its import spelling
+// from that entry (source id -> specifier), not from the originating module.
+// Use the same external specifiers when compiling the generated source.
+export class UiGenerationSources {
+  readonly sources: Map<string, string>;
+  readonly importTargets: Map<string, Map<string, string>>;
+  readonly frameworkModules: Map<string, string>;
+  readonly entryDeclarationSpecifiers: Map<string, string>;
+
+  constructor(sources: Map<string, string>, importTargets: Map<string, Map<string, string>>,
+              frameworkModules: Map<string, string>, entryDeclarationSpecifiers: Map<string, string>) {
+    this.sources = new Map<string, string>(sources);
+    this.importTargets = new Map<string, Map<string, string>>();
+    importTargets.forEach((targets: Map<string, string>, path: string) => {
+      this.importTargets.set(path, new Map<string, string>(targets));
+    });
+    this.frameworkModules = new Map<string, string>(frameworkModules);
+    this.entryDeclarationSpecifiers = new Map<string, string>(entryDeclarationSpecifiers);
+    const specifiers = new Set<string>();
+    this.entryDeclarationSpecifiers.forEach((specifier: string, id: string) => {
+      if (!id.endsWith('.d.deal') || !this.sources.has(id) || specifier.length === 0
+          || specifiers.has(specifier)) {
+        throw new Error('Invalid supplied entry declaration import: ' + id);
+      }
+      specifiers.add(specifier);
+    });
+  }
+}
+
+export class CheckedGenerationResult {
+  readonly generated: GeneratedResult | null;
+  readonly diagnostics: CompilerDiagnostic[];
+
+  constructor(generated: GeneratedResult | null, diagnostics: CompilerDiagnostic[]) {
+    this.generated = generated;
+    this.diagnostics = diagnostics.slice();
+  }
+}
+
+export function generateUiChecked(viewPath: string, viewSource: string, dealPath: string,
+                                  packSpecifier: string, packSource: string,
+                                  context: UiGenerationSources): CheckedGenerationResult {
+  const sources = context.sources;
+  const dealSource: string | undefined = sources.get(dealPath);
+  if (dealSource === undefined || dealPath.endsWith('.d.deal')) {
+    throw new Error('Missing supplied application source: ' + dealPath);
+  }
+  const checked = checkUi(viewPath, viewSource, dealPath, dealSource, packSpecifier, packSource);
+  const framework = UiDealGenerator.frameworkFromSources(sources, context.frameworkModules);
+  const parserSources = new Map<string, string>();
+  sources.forEach((source: string, path: string) => {
+    parserSources.set(path, UiChecker.parserSource(source));
+  });
+  const result = UiCheckedSource.check(parserSources, context.importTargets);
+  if (result.context === null) return new CheckedGenerationResult(null, result.diagnostics);
+  UiDealGenerator.validateFrameworkImports(framework, context.frameworkModules, result.context);
+  const generated = new UiDealGenerator(checked, framework).generateCheckedSession(result.context,
+    context.entryDeclarationSpecifiers);
+  return new CheckedGenerationResult(new GeneratedResult(generated.source,
+    generated.appAugmentation, checked), result.diagnostics);
+}
+
+function checkUi(viewPath: string, viewSource: string, dealPath: string,
+                 dealSource: string, packSpecifier: string, packSource: string): CheckedProgram {
   const views = UiParser.parseViews(viewPath, viewSource);
   const pack: PackModule = UiParser.parsePack(dealPath + '.pack', packSource);
   const packs = new Map<string, PackModule>();
   packs.set(packSpecifier, pack);
   const checker = new UiChecker();
-  const checked = checker.check(viewPath, views, dealPath,
+  return checker.check(viewPath, views, dealPath,
     checker.parseDeal(dealPath, dealSource), packs);
-  const generated = new UiDealGenerator(checked, framework).generateSession();
-  return new GeneratedResult(generated.source, generated.appAugmentation, checked);
 }
 
 // The UiFacade wire document: the native generateUi NAPI's result shape
