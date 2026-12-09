@@ -62,34 +62,13 @@ function snapshot(unit) {
   };
 }
 // These are semantic-keyed maps, not ordered operation/body tables.
-function compareIr(actual, expected, t) {
+function compareIr(actual, expected) {
   const keyed = units => units.map(unit => ({ ...unit,
     functions: Object.fromEntries(unit.functions.map(fn => [JSON.stringify(fn.id), fn])),
     bindings: Object.fromEntries(unit.bindings.map(([key, value]) => [JSON.stringify(key), value])),
     factories: Object.fromEntries(unit.factories.map(([key, value]) => [JSON.stringify(key), value])),
   }));
-  const differences = [];
-  function compare(left, right, location) {
-    if (left === right) return;
-    if (location.endsWith('.contract') && typeof left === 'string') {
-      compare(JSON.parse(left), JSON.parse(right), location); return;
-    }
-    if (left && right && typeof left === 'object' && typeof right === 'object') {
-      assert.deepEqual(Object.keys(left).sort(), Object.keys(right).sort(), location + ' keys');
-      for (const key of Object.keys(left)) compare(left[key], right[key], location + '.' + key);
-    } else differences.push({ location, actual: left, expected: right });
-  }
-  compare(keyed(actual), keyed(expected), 'units');
-  // Preserve and expose, rather than normalize, the inherited HOST-layout identity defect.
-  // This is NOT full JVM IR parity. Every other projected canonical leaf must match.
-  assert.ok(differences.length > 0, 'known inherited raw IR mismatch remains visible');
-  for (const difference of differences) {
-    assert.match(difference.location, /^units\.\d+\.ops\.\d+\.contract\.payload\.layout\.classId\.modulePath$/);
-    assert.match(difference.expected, /^\$external\/(host|nested)$/);
-    assert.equal(difference.actual, '@' + difference.expected);
-  }
-  t.diagnostic('Raw JVM IR parity FAIL (inherited, not repaired): ' + JSON.stringify(differences));
-  return differences;
+  assert.deepEqual(keyed(actual), keyed(expected), 'JVM IR including canonical HOST layout IDs');
 }
 let adapter;
 function oracle() {
@@ -231,8 +210,7 @@ for (const [name, fixture] of Object.entries(fixtures)) {
         fs.writeFileSync(path.join(evidence, 'native-ir-before.json'), JSON.stringify(before));
         fs.writeFileSync(path.join(evidence, 'native-ir-after.json'), JSON.stringify(units.map(snapshot)));
       }
-      const differences = compareIr(before, frozen.stdout.trim().split('\n').map(line => JSON.parse(line)), t);
-      if (evidence) fs.writeFileSync(path.join(evidence, 'inherited-raw-ir-differences.json'), JSON.stringify(differences, null, 2));
+      compareIr(before, frozen.stdout.trim().split('\n').map(line => JSON.parse(line)));
       const session = sessions[0];
       for (const unit of [...units].reverse()) {
         const artifact = session.emitModule(unit.moduleId);

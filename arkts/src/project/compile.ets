@@ -24,7 +24,7 @@ import {
   CanonicalModuleIdentity, ModuleIdentityBuiltin, ModuleIdentityProject,
   ProjectModuleIdentity
 } from '../identity/identity';
-import { CheckedModuleInput, CheckedModuleKind } from '../semantic/checked-input';
+import { CheckedModuleInput, CheckedModuleKind, DescriptorService } from '../semantic/checked-input';
 import { ClassSymbol } from '../checker/symbols';
 import { SemanticIdAllocator } from '../semantic/ir/id-allocator';
 import { lowerModule } from '../semantic/lowerer';
@@ -731,6 +731,7 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     throw new Error(String(error));
   }
   try {
+    diagnostics.push(...registry.checkExternalDeclarations());
     const checkOrder = isV16 && descriptor.moduleCheckOrder !== undefined
       ? descriptor.moduleCheckOrder : paths;
     for (let i = 0; i < checkOrder.length; i++) {
@@ -779,8 +780,8 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
         layouts.push(new ClassFieldLayout(fields[j].name, fields[j].descriptor,
           fields[j].required, ConstructionProvider.HOST_DECLARATION, fields[j].readonly));
       }
-      hostClassLayouts.set('@$external/' + specifier + '/' + name,
-        new ClassLayout(new ClassId('@$external/' + specifier, name), layouts));
+      const classId = new ClassId(DescriptorService.semanticModulePath(symbol.identity), name);
+      hostClassLayouts.set(classId.text(), new ClassLayout(classId, layouts));
     });
   }
   const emittingEntry = isV16 ? entry : ordered[ordered.length - 1];

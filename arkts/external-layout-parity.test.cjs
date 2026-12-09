@@ -4,6 +4,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { frozenJvmClasses } = require('./test-tools/frozen-jvm.cjs');
+require('./host-loader.cjs');
+const { projectInput } = require('./host-run.cjs');
+const { inspectProjectJson, compileProjectJson } = require('./src/project/compile.ets');
 
 const root = path.resolve(__dirname, '..');
 const classes = frozenJvmClasses();
@@ -11,6 +14,77 @@ const experience = 'export class Experience { id: string; title: string; origin:
 const value = '{id:"one", title:"Title", origin:"local", attempts:0}';
 const embedding = { embedding: { declaration: 'host/embedding.d.deal' } };
 const metadata = specifier => `module.exports = { Experience: { $kind: "class", $classname: "@$external/${specifier}/Experience" } };`;
+
+test('private declaration layouts are registered in discovery and declaration order', t => {
+  compareProject(t, {
+    'src/main.deal': 'import * as other from "other"; import * as api from "api"; export function main(): void {}',
+    'host/api.d.deal': 'class Hidden { rows: boolean[][]; } export class Public { nested: Hidden; }',
+    'host/other.d.deal': 'export class Other { values: number[]; }',
+    'host/unused.d.deal': 'export class Unused { value: string; }',
+  }, {
+    api: { declaration: 'host/api.d.deal' },
+    other: { declaration: 'host/other.d.deal' },
+    unused: { declaration: 'host/unused.d.deal' },
+  });
+});
+
+test('a registered private declaration class is not importable', t => {
+  compareProject(t, {
+    'src/main.deal': 'import * as api from "api"; export function main(): void { let leak: api.Hidden; }',
+    'host/api.d.deal': 'class Hidden { value: number; } export class Public { nested: Hidden; }',
+  }, { api: { declaration: 'host/api.d.deal' } }, 1);
+});
+
+for (const [name, declaration] of Object.entries({
+  'duplicate export then private': 'export class Public { value: number; } class Public { secret: string; }',
+  'duplicate private then export': 'class Public { secret: string; } export class Public { value: number; }',
+  'unknown private field': 'class Hidden { value: Missing; } export class Public { nested: Hidden; }',
+  'void private field': 'class Hidden { value: void; } export class Public { nested: Hidden; }',
+  'never private field': 'class Hidden { value: never[]; } export class Public { nested: Hidden; }',
+  'duplicate private field': 'class Hidden { value: number; value: string; } export class Public { nested: Hidden; }',
+})) test('reject malformed declaration: ' + name, t => {
+  compareProject(t, {
+    'src/main.deal': 'import * as api from "api"; export function main(): void {}',
+    'host/api.d.deal': declaration,
+  }, { api: { declaration: 'host/api.d.deal' } }, 1);
+});
+
+test('declaration and implementation checking both retain diagnostics', t => {
+  compareProject(t, {
+    'src/main.deal': 'import * as api from "api"; export function main(): void { let value: Missing; }',
+    'host/api.d.deal': 'class Hidden { value: Absent; } export class Public { nested: Hidden; }',
+  }, { api: { declaration: 'host/api.d.deal' } }, 1);
+});
+
+for (const provider of ['declaration', 'implementation']) {
+  test(`direct descriptor resolves a relative ${provider} import from a declaration with or without an explicit edge`, () => {
+    const descriptor = {
+      languageVersion: '1.6', entryModule: 'main', moduleRootText: 'src', outputRoot: 'out',
+      modules: { main: 'import * as api from "host/api"; export function main(): void {}' },
+      sourceFiles: { main: 'src/main.deal' },
+      externals: {
+        'host/api': 'import * as types from "./types"; export class Public { nested: types.Row; }',
+      },
+    };
+    const types = 'export class Row { value: number; }';
+    const target = provider === 'declaration' ? 'host/types' : 'types';
+    if (provider === 'declaration') {
+      descriptor.externals[target] = types;
+    } else {
+      descriptor.modules[target] = types;
+      descriptor.sourceFiles[target] = 'src/types.deal';
+    }
+    const resolved = { ...descriptor, resolvedImportTargets: {
+      main: { 'host/api': 'host/api' }, 'host/api': { './types': target },
+    } };
+    for (const run of [compileProjectJson, inspectProjectJson]) {
+      const actual = run(JSON.stringify(descriptor));
+      assert.equal(actual, run(JSON.stringify(resolved)));
+      assert.equal(JSON.parse(actual).diagnostics.status, 'accepted');
+      assert.equal(JSON.parse(actual).internalError, null);
+    }
+  });
+}
 
 function run(command, args, cwd) {
   const result = spawnSync(command, args, { cwd, encoding: 'utf8', timeout: 120000,
@@ -68,6 +142,14 @@ function compareProject(t, sources, externals, status = 0, runtimeOutput = null)
   assert.equal(actual.status, expected.status, 'compiler status');
   assert.deepEqual(actual.diagnostics, expected.diagnostics, 'diagnostic bytes');
   assert.deepEqual(actual.artifacts, expected.artifacts, 'all JS/runtime/source-map bytes');
+  if (status === 1) {
+    const descriptor = JSON.stringify(projectInput(path.join(directory, 'src/main.deal'), output));
+    const inspected = inspectProjectJson(descriptor);
+    assert.equal(inspected, compileProjectJson(descriptor), 'inspection and compile reject identically');
+    const report = JSON.parse(inspected);
+    assert.equal(report.internalError, null);
+    assert.equal(report.modules, null);
+  }
   if (runtimeOutput !== null) {
     for (const result of [expected.runtime, actual.runtime]) {
       assert.equal(result.status, 0, result.stderr);

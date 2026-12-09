@@ -15,7 +15,7 @@ import {
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
-import { DiagnosticFacts, LanguageDifference } from '../diagnostics/diagnostic-facts';
+import { DiagnosticFacts, ExportContext, LanguageDifference } from '../diagnostics/diagnostic-facts';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
   ModuleIdentityProject, ProjectModuleIdentity
@@ -947,8 +947,18 @@ export class NameResolver {
       moduleSym.exports.forEach((value, key) => {
         available.push(key);
       });
-      this.error(DiagnosticCode.E2004, "Export '" + qt.typeName + "' not found in module '"
-        + qt.moduleName + "'. Available: " + available.join(', '), qt.span);
+      const message = "Export '" + qt.typeName + "' not found in module '"
+        + qt.moduleName + "'. Available: " + available.join(', ');
+      const listed = available.slice().sort().slice(0, 32);
+      const importRange = moduleSym.importSpan.range();
+      const facts = new DiagnosticFacts('module.export-missing', 'module.type',
+        'exported member of ' + qt.moduleName, qt.typeName, [
+          'Inspect the imported module and choose the intended existing export or revise its declaration; '
+            + 'listed names do not establish type, call or construction compatibility.'
+        ]).withExports(new ExportContext(qt.moduleName, qt.typeName, listed,
+          available.length, available.length > listed.length, importRange));
+      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2004, message, qt.span.range())
+        .withFacts(facts).withNote('Module imported here', importRange));
       return TypeErrorType.INSTANCE;
     }
     return exportType;

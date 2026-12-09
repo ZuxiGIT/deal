@@ -78,6 +78,8 @@ export class ModuleRegistry implements ModuleResolver {
     new Map<string, Map<string, DealType>>();
   private readonly externalExportClasses: Map<string, Map<string, ClassSymbol>> =
     new Map<string, Map<string, ClassSymbol>>();
+  private readonly externalDeclaredClasses: Map<string, Map<string, ClassSymbol>> =
+    new Map<string, Map<string, ClassSymbol>>();
   private readonly externalExportFunctions: Map<string, Map<string, FunctionSymbol>> =
     new Map<string, Map<string, FunctionSymbol>>();
   private readonly parsed: Map<string, ProgramNode> = new Map<string, ProgramNode>();
@@ -137,6 +139,33 @@ export class ModuleRegistry implements ModuleResolver {
     }
   }
 
+  checkExternalDeclarations(): CompilerDiagnostic[] {
+    const diagnostics: CompilerDiagnostic[] = [];
+    if (!this.legacyLanguage) {
+      for (const specifier of this.externalModuleIds()) {
+        diagnostics.push(...this.checkExternalDeclaration(specifier));
+      }
+    }
+    return diagnostics;
+  }
+
+  private checkExternalDeclaration(specifier: string): CompilerDiagnostic[] {
+    const program = this.externalProgramOf(specifier);
+    const resolver = new NameResolver(specifier, this, null,
+      (path: string): CanonicalModuleIdentity | null => {
+        if (path.length === 0) { return ModuleIdentityBuiltin.INSTANCE; }
+        return path === specifier ? new ModuleIdentityExternal(specifier) : null;
+      }, true);
+    resolver.resolve(program);
+    for (const statement of program.statements) {
+      const declaration = statement instanceof ExportDeclaration ? statement.declaration : statement;
+      if (declaration instanceof ClassDeclaration) {
+        for (const field of declaration.fields) { resolver.resolveTypeNode(field.type); }
+      }
+    }
+    return resolver.diagnosticsValue();
+  }
+
   externalModuleIds(): string[] {
     const ids: string[] = [];
     this.externalDecls.forEach((decl: string, specifier: string) => {
@@ -157,13 +186,13 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   externalClassesOf(specifier: string): Map<string, ClassSymbol> {
-    const map = this.externalExportClasses.get(specifier);
+    const map = this.externalDeclaredClasses.get(specifier);
     return map === undefined ? new Map<string, ClassSymbol>() : map;
   }
 
   externalClassFieldsOf(specifier: string,
                         className: string): ExternalDeclaredField[] | null {
-    const classes = this.externalExportClasses.get(specifier);
+    const classes = this.externalDeclaredClasses.get(specifier);
     if (classes === undefined) {
       return null;
     }
@@ -183,7 +212,7 @@ export class ModuleRegistry implements ModuleResolver {
   }
 
   private externalClassNames(specifier: string): Map<string, ClassSymbol> {
-    const classes = this.externalExportClasses.get(specifier);
+    const classes = this.externalDeclaredClasses.get(specifier);
     return classes === undefined ? new Map<string, ClassSymbol>() : classes;
   }
 
@@ -203,10 +232,7 @@ export class ModuleRegistry implements ModuleResolver {
     const classNames = new Map<string, ClassSymbol>();
     for (let i = 0; i < parseResult.program.statements.length; i++) {
       const stmt = parseResult.program.statements[i];
-      if (!(stmt instanceof ExportDeclaration)) {
-        continue;
-      }
-      const declared = (stmt as ExportDeclaration).declaration;
+      const declared = stmt instanceof ExportDeclaration ? stmt.declaration : stmt;
       if (declared instanceof ClassDeclaration) {
         const cd = declared as ClassDeclaration;
         const fields: ClassField[] = [];
@@ -216,10 +242,14 @@ export class ModuleRegistry implements ModuleResolver {
         }
         const symbol = new ClassSymbol(cd.name, fields, specifier,
           new CanonicalClassIdentity(externalIdentity, cd.name), cd.span.range());
-        classNames.set(cd.name, symbol);
+        if (!classNames.has(cd.name)) { classNames.set(cd.name, symbol); }
+        if (stmt instanceof ExportDeclaration) {
+          classes.set(cd.name, symbol);
+        }
       }
     }
-    this.externalExportClasses.set(specifier, classNames);
+    this.externalDeclaredClasses.set(specifier, classNames);
+    this.externalExportClasses.set(specifier, classes);
   }
 
   private indexExternalFunctions(specifier: string): void {
@@ -250,7 +280,7 @@ export class ModuleRegistry implements ModuleResolver {
         for (const field of cd.fields) {
           this.checkDeclaredDataAnnotation(field.type, dataDiagnostics);
         }
-        if (dataDiagnostics.length > 0) {
+        if (this.legacyLanguage && dataDiagnostics.length > 0) {
           throw new CheckFailed(specifier, dataDiagnostics);
         }
         const symbol = classNames.get(cd.name);
@@ -347,21 +377,13 @@ export class ModuleRegistry implements ModuleResolver {
         if (!(statement instanceof ImportDeclaration)) { continue; }
         const imported = statement as ImportDeclaration;
         if (imported.alias !== qualified.moduleName) { continue; }
-        const selected = this.resolvedImportTargets.get(specifier)?.get(imported.modulePath);
-        let target = selected === undefined ? imported.modulePath : selected;
-        while (selected === undefined && target.startsWith('./')) { target = target.substring(2); }
-        if (selected === undefined && target.endsWith('.deal')) { target = target.substring(0, target.length - 5); }
-        if (selected === undefined && !this.externalDecls.has(target)) {
-          const parent = specifier.substring(0, specifier.lastIndexOf('/') + 1);
-          if (this.externalDecls.has(parent + target)) { target = parent + target; }
-        }
+        const target = this.importTarget(imported.modulePath, specifier);
         let symbol: ClassSymbol | undefined;
         if (this.externalDecls.has(target)) {
-          symbol = this.externalClassNames(target).get(qualified.typeName);
+          symbol = this.externalExportClasses.get(target)?.get(qualified.typeName);
         } else {
-          const modulePath = selected === undefined ? target.replace(/\//g, '.') : selected;
-          this.requireChecked(modulePath);
-          symbol = this.exportClasses.get(modulePath)?.get(qualified.typeName);
+          this.requireChecked(target);
+          symbol = this.exportClasses.get(target)?.get(qualified.typeName);
         }
         if (symbol !== undefined) { return symbol.classType(); }
         throw new Error('unknown declaration type ' + qualified.moduleName + '.' + qualified.typeName);
@@ -404,12 +426,31 @@ export class ModuleRegistry implements ModuleResolver {
   // Import resolution
   // ---------------------------------------------------------------------------
 
+  private importTarget(raw: string, importer: string): string {
+    const selected = this.resolvedImportTargets.get(importer)?.get(raw);
+    if (selected !== undefined) { return selected; }
+    if (!this.externalDecls.has(importer)) { return raw; }
+    // In-memory descriptors do not have to supply filesystem-resolved edges.
+    let target = raw;
+    while (target.startsWith('./')) { target = target.substring(2); }
+    if (target.endsWith('.deal')) { target = target.substring(0, target.length - 5); }
+    if (this.externalDecls.has(target)) { return target; }
+    const parent = importer.substring(0, importer.lastIndexOf('/') + 1);
+    if (this.externalDecls.has(parent + target)) { return parent + target; }
+    const implementation = target.replace(/\//g, '.');
+    return this.modules.has(implementation) ? implementation : raw;
+  }
+
   resolveSpecifier(raw: string, importingModule: string): string | null {
     const selected = this.resolvedImportTargets.get(importingModule)?.get(raw);
     if (selected !== undefined) {
       return this.modules.has(selected) ? selected : null;
     }
     if (this.suppliedPrograms !== null) { return null; }
+    if (this.externalDecls.has(importingModule)) {
+      const target = this.importTarget(raw, importingModule);
+      if (this.modules.has(target) && !this.externalDecls.has(target)) { return target; }
+    }
     let spec = raw;
     if (spec.endsWith('.deal')) { spec = spec.substring(0, spec.length - 5); }
     const parts: string[] = [];
@@ -624,7 +665,8 @@ export class ModuleRegistry implements ModuleResolver {
       return this.stdlibResolver.resolveModule(modulePath, importingModule,
         modulesInProgress);
     }
-    const external = this.externalExportTypes.get(modulePath);
+    const target = this.importTarget(modulePath, importingModule);
+    const external = this.externalExportTypes.get(target);
     if (external !== undefined) {
       return external;
     }
@@ -641,7 +683,8 @@ export class ModuleRegistry implements ModuleResolver {
       return this.stdlibResolver.resolveModuleClassSymbols(modulePath, importingModule,
         modulesInProgress);
     }
-    const external = this.externalExportClasses.get(modulePath);
+    const target = this.importTarget(modulePath, importingModule);
+    const external = this.externalExportClasses.get(target);
     if (external !== undefined) {
       return external;
     }
@@ -660,7 +703,8 @@ export class ModuleRegistry implements ModuleResolver {
       return this.stdlibResolver.resolveModuleFunctionSymbols(modulePath, importingModule,
         modulesInProgress);
     }
-    const external = this.externalExportFunctions.get(modulePath);
+    const target = this.importTarget(modulePath, importingModule);
+    const external = this.externalExportFunctions.get(target);
     if (external !== undefined) {
       return external;
     }
@@ -675,7 +719,8 @@ export class ModuleRegistry implements ModuleResolver {
 
   resolveClassSymbol(className: string, modulePath: string,
                      importingModule: string): ClassSymbol | null {
-    const external = this.externalExportClasses.get(modulePath);
+    // This lookup follows an already checked type's provider, not an import.
+    const external = this.externalDeclaredClasses.get(modulePath);
     if (external !== undefined) {
       const symbol = external.get(className);
       return symbol === undefined ? null : symbol;
@@ -702,7 +747,7 @@ export class ModuleRegistry implements ModuleResolver {
   resolveClassSymbolByIdentity(className: string, declaringModule: CanonicalModuleIdentity,
                                importingModule: string): ClassSymbol | null {
     if (declaringModule instanceof ModuleIdentityExternal) {
-      const classes = this.externalExportClasses.get((declaringModule as ModuleIdentityExternal).rawImportSpecifier);
+      const classes = this.externalDeclaredClasses.get((declaringModule as ModuleIdentityExternal).rawImportSpecifier);
       const symbol = classes === undefined ? undefined : classes.get(className);
       return symbol === undefined ? null : symbol;
     }
