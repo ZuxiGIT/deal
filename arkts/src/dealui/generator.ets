@@ -124,16 +124,16 @@ export class UiDealGenerator {
   }
 
   generateSession(): GeneratedOutput {
-    return this.generate(true, null, new Map<string, string>());
+    return this.generate(true, null, new Map<string, string>(), null);
   }
 
   generateCheckedSession(checkedSource: UiCheckedSource,
-                         nominalSpecifiers: Map<string, string>): GeneratedOutput {
-    return this.generate(true, checkedSource, nominalSpecifiers);
+                         nominalSpecifiers: Map<string, string>, schemaDigest: string | null): GeneratedOutput {
+    return this.generate(true, checkedSource, nominalSpecifiers, schemaDigest);
   }
 
   private generate(sessionExports: boolean, checkedSource: UiCheckedSource | null,
-                   nominalSpecifiers: Map<string, string>): GeneratedOutput {
+                   nominalSpecifiers: Map<string, string>, schemaDigest: string | null): GeneratedOutput {
     const app = UiDealGenerator.moduleName(this.program.dealSource);
     this.validateEffectPolicyTypes();
     const checkImports = new Map<string, string>();
@@ -168,6 +168,9 @@ export class UiDealGenerator {
     if (sessionExports) {
       if (checkedSource !== null) {
         out += this.generateCheckActions(checkedSource, nominalSpecifiers, checkImports);
+        if (schemaDigest !== null) {
+          out += 'export function bridgeSchemaDigest(): string { return ' + UiDealGenerator.quote(schemaDigest) + '; }\n';
+        }
       }
       out += 'export function bridgeSessionStatus(): SessionStatus '
         + '{ return {inFlight: 0, version: 1, fault: ""}; }\n'

@@ -1,6 +1,7 @@
 import { ClassDeclaration, ExportDeclaration, FunctionDeclaration, IdentifierExpr, ImportDeclaration,
   ProgramNode, Span } from '../ast/nodes';
 import { ClassSymbol, FunctionSymbol, ModuleSymbol } from '../checker/symbols';
+import { bridgeSchemaDigest } from './bridge-schema';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
@@ -142,6 +143,11 @@ export class UiCheckedSource {
       }
     }
     return new UiCheckedSourceResult(new UiCheckedSource(registry), diagnostics);
+  }
+
+  schemaDigest(module: string, rootStateType: string, declarations: Map<string, string>,
+               packDigests: Map<string, string>): string {
+    return bridgeSchemaDigest(this.registry.programOf(module), rootStateType, declarations, packDigests);
   }
 
   imports(module: string): UiCheckedImport[] {

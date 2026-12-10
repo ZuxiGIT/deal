@@ -51,10 +51,11 @@ export function parseUiAnnotation(source: string, file: string): UiAnnotationSyn
   for (const diagnostic of diagnostics) {
     if (diagnostic.severity === 'error') return new UiAnnotationSyntaxResult(null, diagnostics);
   }
-  return new UiAnnotationSyntaxResult(project(type), diagnostics);
+  return new UiAnnotationSyntaxResult(projectUiAnnotation(type), diagnostics);
 }
 
-function project(type: TypeNode): UiAnnotationType {
+// Project an already validated annotation without reparsing its spelling.
+export function projectUiAnnotation(type: TypeNode, qualifier: ((name: string) => string) | null = null): UiAnnotationType {
   const readonlyLayers: boolean[] = [];
   const nulls: boolean[] = [];
   const missing: boolean[] = [];
@@ -98,6 +99,6 @@ function project(type: TypeNode): UiAnnotationType {
     nulls.push(nullable);
     missing.push(undefinedMember);
   }
-  return new UiAnnotationType(spellType(current), outerNull, outerUndefined,
+  return new UiAnnotationType(spellType(current, qualifier), outerNull, outerUndefined,
     readonlyLayers.reverse(), nulls.reverse(), missing.reverse());
 }

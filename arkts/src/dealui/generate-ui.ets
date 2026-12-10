@@ -71,14 +71,18 @@ export function generateUi(viewPath: string, viewSource: string, dealPath: strin
 // For a declaration constructed by the entry, supply its import spelling
 // from that entry (source id -> specifier), not from the originating module.
 // Use the same external specifiers when compiling the generated source.
+// A complete specifier -> source ID declaration inventory opts into the JVM
+// bridge digest. It may include declarations the generated entry never imports.
 export class UiGenerationSources {
   readonly sources: Map<string, string>;
   readonly importTargets: Map<string, Map<string, string>>;
   readonly frameworkModules: Map<string, string>;
   readonly entryDeclarationSpecifiers: Map<string, string>;
+  private readonly declarationFiles: Map<string, string> | null;
 
   constructor(sources: Map<string, string>, importTargets: Map<string, Map<string, string>>,
-              frameworkModules: Map<string, string>, entryDeclarationSpecifiers: Map<string, string>) {
+              frameworkModules: Map<string, string>, entryDeclarationSpecifiers: Map<string, string>,
+              declarationFiles: Map<string, string> | null = null) {
     this.sources = new Map<string, string>(sources);
     this.importTargets = new Map<string, Map<string, string>>();
     importTargets.forEach((targets: Map<string, string>, path: string) => {
@@ -86,6 +90,7 @@ export class UiGenerationSources {
     });
     this.frameworkModules = new Map<string, string>(frameworkModules);
     this.entryDeclarationSpecifiers = new Map<string, string>(entryDeclarationSpecifiers);
+    this.declarationFiles = declarationFiles === null ? null : new Map<string, string>(declarationFiles);
     const specifiers = new Set<string>();
     this.entryDeclarationSpecifiers.forEach((specifier: string, id: string) => {
       if (!id.endsWith('.d.deal') || !this.sources.has(id) || specifier.length === 0
@@ -94,6 +99,49 @@ export class UiGenerationSources {
       }
       specifiers.add(specifier);
     });
+    if (this.declarationFiles !== null) {
+      const seen = new Set<string>();
+      this.declarationFiles.forEach((file: string, specifier: string) => {
+        if (specifier.length === 0 || !file.endsWith('.d.deal') || !this.sources.has(file) || seen.has(file)) {
+          throw new Error('Invalid supplied schema declaration: ' + specifier);
+        }
+        seen.add(file);
+      });
+      this.sources.forEach((source: string, file: string) => {
+        if (file.endsWith('.d.deal') && !seen.has(file)) {
+          throw new Error('Missing supplied schema declaration: ' + file);
+        }
+      });
+      this.entryDeclarationSpecifiers.forEach((specifier: string, file: string) => {
+        if (this.declarationFiles?.get(specifier) !== file) {
+          throw new Error('Inconsistent supplied schema declaration: ' + specifier);
+        }
+      });
+    }
+  }
+
+  schemaDeclarations(checked: UiCheckedSource): Map<string, string> | null {
+    const files = this.declarationFiles;
+    if (files === null) return null;
+    // An exact external key must name the same provider in the digest and in
+    // the checked closure. Ordinary relative edges still use caller resolution.
+    if (files.size !== 0) {
+      for (const importer of this.sources.keys()) {
+        for (const imported of checked.imports(importer)) {
+          const expected = files.get(imported.specifier);
+          if (expected !== undefined && expected !== imported.target) {
+            throw new Error('Inconsistent schema declaration import: ' + importer + ' -> ' + imported.specifier);
+          }
+        }
+      }
+    }
+    const declarations = new Map<string, string>();
+    files.forEach((file: string, specifier: string) => {
+      const source = this.sources.get(file);
+      if (source === undefined) throw new Error('Missing supplied schema declaration: ' + file);
+      declarations.set(specifier, source);
+    });
+    return declarations;
   }
 }
 
@@ -124,8 +172,11 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
   const result = UiCheckedSource.check(parserSources, context.importTargets);
   if (result.context === null) return new CheckedGenerationResult(null, result.diagnostics);
   UiDealGenerator.validateFrameworkImports(framework, context.frameworkModules, result.context);
+  const declarations = context.schemaDeclarations(result.context);
+  const schemaDigest = declarations === null ? null : result.context.schemaDigest(dealPath,
+    checked.rootStateType, declarations, checked.metadata.packDigests);
   const generated = new UiDealGenerator(checked, framework).generateCheckedSession(result.context,
-    context.entryDeclarationSpecifiers);
+    context.entryDeclarationSpecifiers, schemaDigest);
   return new CheckedGenerationResult(new GeneratedResult(generated.source,
     generated.appAugmentation, checked), result.diagnostics);
 }
