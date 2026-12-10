@@ -102,6 +102,16 @@ export class TypeAnnotationParseResult {
   }
 }
 
+export class ExpressionFragmentParseResult {
+  readonly expression: ExpressionNode | null;
+  readonly diagnostics: CompilerDiagnostic[];
+
+  constructor(expression: ExpressionNode | null, diagnostics: CompilerDiagnostic[]) {
+    this.expression = expression;
+    this.diagnostics = diagnostics.slice();
+  }
+}
+
 class FunctionSuffix {
   readonly params: Parameter[];
   readonly returnType: TypeNode;
@@ -237,6 +247,24 @@ export class Parser {
       return new TypeAnnotationParseResult(null, lexed.diagnostics.concat(parser.diagnostics));
     }
     return new TypeAnnotationParseResult(type, diagnostics);
+  }
+
+  // A fragment is one complete expression, not a recovered statement list.
+  static parseExpressionFragment(source: string, file: string): ExpressionFragmentParseResult {
+    const lexed = new Lexer(source, file, false, true).tokenize();
+    if (lexed.hasErrors()) return new ExpressionFragmentParseResult(null, lexed.diagnostics);
+    const parser = new Parser(lexed.tokens, file, lexed.directiveEvents, true);
+    const expression = parser.parseExpression();
+    const diagnostics = lexed.diagnostics.concat(parser.diagnostics);
+    for (const diagnostic of diagnostics) {
+      if (diagnostic.severity === 'error') return new ExpressionFragmentParseResult(null, diagnostics);
+    }
+    if (expression === null) throw new Error('Expression parser failed without a diagnostic');
+    if (!parser.isAtEnd()) {
+      parser.expectedToken(DiagnosticCode.E1037, 'Expected end of expression', TokenType.EOF);
+      return new ExpressionFragmentParseResult(null, lexed.diagnostics.concat(parser.diagnostics));
+    }
+    return new ExpressionFragmentParseResult(expression, diagnostics);
   }
 
   parse(): ParseResult {

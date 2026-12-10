@@ -1,6 +1,6 @@
-import { ClassDeclaration, ExportDeclaration, FunctionDeclaration, IdentifierExpr, ImportDeclaration,
-  ProgramNode, Span } from '../ast/nodes';
-import { ClassSymbol, FunctionSymbol, ModuleSymbol } from '../checker/symbols';
+import { ClassDeclaration, ClassField, ExportDeclaration, FunctionDeclaration, IdentifierExpr, ImportDeclaration,
+  MemberAccessExpr, ProgramNode, ReturnStatement, Span } from '../ast/nodes';
+import { ClassSymbol, FunctionSymbol, ModuleSymbol, VariableSymbol } from '../checker/symbols';
 import { bridgeSchemaDigest } from './bridge-schema';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { Lexer } from '../lexer/lexer';
@@ -9,7 +9,9 @@ import { ModuleDependencyOrder } from '../project/dependency-order';
 import { ModuleShapeValidator } from '../project/module-shape';
 import { ModuleRegistry, ProjectModuleInput } from '../project/registry';
 import { CanonicalClassIdentity, ModuleIdentityProject, ProjectModuleIdentity } from '../identity/identity';
-import { DealType, TypeArray, TypeClass, TypeFunc, TypeNullable, Types } from '../types/types';
+import { DealType, TypeArray, TypeBoolean, TypeClass, TypeErrorType, TypeFunc, TypeNever,
+  TypeNull, TypeNullable, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown,
+  TypeVoid, Types } from '../types/types';
 
 // Keep checker-owned mutable parameter and identity arrays inside the context.
 function copyClass(type: TypeClass): TypeClass {
@@ -34,6 +36,17 @@ function copyType(type: DealType): DealType {
     return new TypeNullable(copyType(type.inner), type.admitsNull, type.admitsUndefined);
   }
   return type;
+}
+
+// A copied expression fact, without publishing the checker-owned occurrence.
+export class UiCheckedExpressionFact {
+  readonly type: DealType;
+  readonly selectedFieldOptional: boolean | null;
+
+  constructor(type: DealType, selectedFieldOptional: boolean | null) {
+    this.type = copyType(type);
+    this.selectedFieldOptional = selectedFieldOptional;
+  }
 }
 
 export class UiCheckedField {
@@ -200,6 +213,94 @@ export class UiCheckedSource {
       }
     }
     return null;
+  }
+
+  // Render checked types in this module's lexical namespace, never by short
+  // class name or inferred import path. Like SourceAnalysis.typeText, this is
+  // source spelling, not diagnostic display or a descriptor encoding.
+  typeSpelling(module: string, type: DealType, shadowed: Set<string> = new Set<string>()): string {
+    if (type instanceof TypeClass) {
+      const symbols = this.registry.checkedResultOf(module).symbolTable.symbols();
+      for (const name of Array.from(symbols.keys()).sort()) {
+        const symbol = symbols.get(name);
+        // The builtin Error annotation is resolved independently of value bindings.
+        if (symbol instanceof ClassSymbol && Types.equals(type, symbol.classType())
+            && (!shadowed.has(name) || type.providerModule === null)) return name;
+      }
+      for (const name of Array.from(symbols.keys()).sort()) {
+        const symbol = symbols.get(name);
+        if (!(symbol instanceof ModuleSymbol) || shadowed.has(name)) continue;
+        for (const member of Array.from(symbol.classSymbols.keys()).sort()) {
+          const cls = symbol.classSymbols.get(member);
+          if (cls !== undefined && Types.equals(type, cls.classType())) return name + '.' + member;
+        }
+      }
+      throw new Error('Type has no accessible source spelling: ' + type.name);
+    }
+    if (type instanceof TypeArray) {
+      return (type.readonly ? 'readonly ' : '') + '(' + this.typeSpelling(module, type.element, shadowed) + ')[]';
+    }
+    if (type instanceof TypeNullable) {
+      return '(' + this.typeSpelling(module, type.inner, shadowed) + ')' + (type.admitsNull ? ' | null' : '')
+        + (type.admitsUndefined ? ' | undefined' : '');
+    }
+    if (type instanceof TypeFunc) {
+      const params: string[] = [];
+      for (let i: number = 0; i < type.paramTypes.length; i++) {
+        params.push('p' + i + ': ' + this.typeSpelling(module, type.paramTypes[i], shadowed));
+      }
+      const result = this.typeSpelling(module, type.returnType, shadowed);
+      return '(' + params.join(', ') + ') => ' + (type.isAsync ? 'Promise<' + result + '>' : result);
+    }
+    if (type instanceof TypeNull) return 'null';
+    if (type instanceof TypeUndefined) return 'undefined';
+    if (type instanceof TypeUnknown) return 'unknown';
+    if (type instanceof TypeVoid) return 'void';
+    if (type instanceof TypeNever) return 'never';
+    if (type instanceof TypeBoolean) return 'boolean';
+    if (type instanceof TypeNumber) return 'number';
+    if (type instanceof TypeString) return 'string';
+    if (type instanceof TypeTable) {
+      return type.valueType instanceof TypeString ? 'Record<string, string>' : 'Record<string, unknown>';
+    }
+    throw new Error('Type has no source spelling');
+  }
+
+  // Select the exact return operand, not the probe's unknown signature result
+  // or a child expression. Check both the hoisted signature and parameter
+  // bindings: a parameter can affect lexical resolution of later annotations.
+  expressionProbe(module: string, name: string, variables: Map<string, DealType>): UiCheckedExpressionFact {
+    const checked = this.registry.checkedResultOf(module);
+    const statements = this.registry.programOf(module).statements;
+    const declaration = statements[statements.length - 1];
+    if (!(declaration instanceof FunctionDeclaration) || declaration.name !== name
+        || declaration.params.length !== variables.size || declaration.body.statements.length !== 1) {
+      throw new Error('Missing checked expression probe: ' + module);
+    }
+    const symbol = checked.selections.declarations.get(declaration);
+    if (!(symbol instanceof FunctionSymbol) || symbol.funcType.paramTypes.length !== variables.size) {
+      throw new Error('Missing checked probe signature: ' + module);
+    }
+    for (let i: number = 0; i < declaration.params.length; i++) {
+      const param = declaration.params[i];
+      const requested = variables.get(param.name);
+      const binding = checked.selections.declarations.get(param);
+      if (requested === undefined || !(binding instanceof VariableSymbol)
+          || !Types.equals(requested, symbol.funcType.paramTypes[i]) || !Types.equals(requested, binding.type)) {
+        throw new Error('Checked expression probe scope differs: ' + param.name);
+      }
+    }
+    const statement = declaration.body.statements[0];
+    if (!(statement instanceof ReturnStatement) || statement.expr === null) {
+      throw new Error('Missing checked expression operand: ' + module);
+    }
+    const expression = statement.expr;
+    const type = checked.typeMap.get(expression);
+    if (type === undefined || type instanceof TypeErrorType) {
+      throw new Error('Missing checked expression type: ' + module);
+    }
+    const member = expression instanceof MemberAccessExpr ? checked.selections.members.get(expression) : undefined;
+    return new UiCheckedExpressionFact(type, member instanceof ClassField ? member.optional : null);
   }
 
   declaration(type: TypeClass): UiCheckedClass | null {
