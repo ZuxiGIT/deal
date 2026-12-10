@@ -133,6 +133,8 @@ export class StdlibFunctionCatalog {
       [StdlibFunctionCatalog.UNKNOWN], StdlibFunctionCatalog.BOOLEAN),
     new StdlibCatalogEntry(StdlibFunctionId.NUMBER_IS_NAN, 'builtin.number', 'isNaN',
       [StdlibFunctionCatalog.UNKNOWN], StdlibFunctionCatalog.BOOLEAN),
+    new StdlibCatalogEntry(StdlibFunctionId.NUMBER_TO_FIXED, 'builtin.number', 'toFixed',
+      [StdlibFunctionCatalog.NUMBER, StdlibFunctionCatalog.NUMBER], StdlibFunctionCatalog.STRING),
     new StdlibCatalogEntry(StdlibFunctionId.TIME_NOW_MILLIS, 'std.time', 'nowMillis',
       [], StdlibFunctionCatalog.NUMBER)
   ];

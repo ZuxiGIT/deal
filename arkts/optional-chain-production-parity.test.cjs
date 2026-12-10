@@ -243,21 +243,16 @@ export function main(): void { observe("a"); }` });
   assert.deepEqual(actual, expected);
 });
 
-for (const [name, [type, selector, parameter, value]] of Object.entries({
-  toFixed: ['number', 'toFixed(2)', '1', '1.00'],
-})) test(`independent unsupported operation: ${name}`, () => {
-  const p = project(`unsupported-${name}`, { 'main.deal': `function observe(x: ${type}): void {
-  console.log(x.${selector});
+test('independent supported operation: toFixed', () => {
+  const p = project('supported-toFixed', { 'main.deal': `function observe(x: number): void {
+  console.log(x.toFixed(2));
 }
-export function main(): void { observe(${parameter}); }` });
+export function main(): void { observe(1); }` });
   const expected = p.collect('jvm', runEntry);
   const actual = p.collect('arkts', runEntry);
-  assert.deepEqual(expected.execution, { status: 0, stdout: value + '\n', stderr: '' });
-  assert.equal(actual.status, 1);
-  assert.equal(actual.files, null);
-  assert.deepEqual(JSON.parse(actual.diagnostics).diagnostics.map(d => [d.code, d.message]), [
-    ['E3003', `Member '${name}' is unavailable on ${type}; choose a supported member`],
-  ]);
+  assert.equal(expected.status, 0, expected.diagnostics);
+  assert.deepEqual(expected.execution, { status: 0, stdout: '1.00\n', stderr: '' });
+  assert.deepEqual(actual, expected);
 });
 
 for (const [name, source] of Object.entries({

@@ -2398,6 +2398,9 @@ export class JsEmitterSession {
         || payload.function === StdlibFunctionId.CONSOLE_ERROR) {
       this.emitLine('console.' + row.exportName + '(' + callArguments[0] + ');');
       this.emitLine(this.slotOf(op) + ' = undefined;');
+    } else if (payload.function === StdlibFunctionId.NUMBER_TO_FIXED) {
+      this.emitLine(this.slotOf(op) + ' = $rt.numberToFixed(' + callArguments[0]
+        + ', ' + callArguments[1] + ', ' + JsEmitterSession.spanArgs(op) + ');');
     } else if (payload.function === StdlibFunctionId.NUMBER_IS_FINITE
         || payload.function === StdlibFunctionId.NUMBER_IS_NAN) {
       this.emitLine(this.slotOf(op) + ' = Number.' + row.exportName + '('

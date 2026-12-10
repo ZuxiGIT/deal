@@ -3486,6 +3486,13 @@ export class ModuleLowerer {
             FailurePolicyId.ARRAY_ELEMENT_DESCRIPTOR, slot);
         }
       }
+      if (selected === IntrinsicOperation.NUMBER_TO_FIXED) {
+        const entry = StdlibFunctionCatalog.forFunction(StdlibFunctionId.NUMBER_TO_FIXED);
+        if (entry === null) { throw new Error('missing number toFixed algorithm (producer defect)'); }
+        const fixedArgs: ValueId[] = [this.lowerOperand(access.obj, null),
+          this.lowerOperand(call.args[0], null)];
+        return this.emitStdlibAlgorithm(entry, fixedArgs, call.span, slot);
+      }
       if (selected === IntrinsicOperation.STRING_SUBSTRING || selected === IntrinsicOperation.STRING_SLICE
           || selected === IntrinsicOperation.STRING_SPLIT || selected === IntrinsicOperation.STRING_TRIM
           || selected === IntrinsicOperation.STRING_REPLACE
@@ -4692,6 +4699,9 @@ export class ModuleLowerer {
     }
     if (functionId === StdlibFunctionId.JSON_STRINGIFY) {
       return FailurePolicyId.JSON_TO_ERROR;
+    }
+    if (functionId === StdlibFunctionId.NUMBER_TO_FIXED) {
+      return FailurePolicyId.NUMBER_FIXED_DIGITS;
     }
     return FailurePolicyId.NO_DEAL_FAILURE;
   }

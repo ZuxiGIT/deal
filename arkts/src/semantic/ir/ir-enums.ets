@@ -163,6 +163,7 @@ export class FailurePolicyId {
   static readonly SQRT_NEGATIVE: FailurePolicyId = new FailurePolicyId('SQRT_NEGATIVE');
   static readonly THROW_TRANSFER: FailurePolicyId = new FailurePolicyId('THROW_TRANSFER');
   static readonly INFRASTRUCTURE_ONLY: FailurePolicyId = new FailurePolicyId('INFRASTRUCTURE_ONLY');
+  static readonly NUMBER_FIXED_DIGITS: FailurePolicyId = new FailurePolicyId('NUMBER_FIXED_DIGITS');
 
   static readonly RESERVED_NAMES: string[] = [
     'EXTERNAL_PARAMETER',

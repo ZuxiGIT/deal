@@ -3001,6 +3001,14 @@ export class TypeChecker {
 
     const field = mae.field;
 
+    if (objType instanceof TypeNumber && field === 'toFixed') {
+      if (this.directBuiltinCall === null || mae !== this.directBuiltinCall.callee) {
+        this.receiverDirectOnlyError(mae.span, 'Number.toFixed');
+        return TypeErrorType.INSTANCE;
+      }
+      this.selectedIntrinsics.set(this.directBuiltinCall, IntrinsicOperation.NUMBER_TO_FIXED);
+      return new TypeFunc([TypeNumber.INSTANCE], TypeString.INSTANCE, false);
+    }
     if (objType instanceof TypeString) {
       const intrinsic = StringIntrinsic.forMember(field);
       if (intrinsic !== null) {
@@ -4529,6 +4537,8 @@ export class TypeChecker {
       if (objectType instanceof TypeArray && member.field !== 'concat') {
         // Frozen diagnostic naming excludes toSorted even though selection admits it.
         callee = member.field === 'toSorted' ? '' : 'Array.' + member.field;
+      } else if (objectType instanceof TypeNumber && member.field === 'toFixed') {
+        callee = 'Number.toFixed';
       } else if (objectType instanceof TypeString) {
         callee = 'String.' + member.field;
       } else if (member.obj instanceof IdentifierExpr && objectType instanceof TypeTable) {
