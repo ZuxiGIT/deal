@@ -145,6 +145,11 @@ export class UiCheckedSource {
     return new UiCheckedSourceResult(new UiCheckedSource(registry), diagnostics);
   }
 
+  // Return exactly the parser input, not the original UI directive text.
+  parserSourceOf(module: string): string {
+    return this.registry.sourceOf(module);
+  }
+
   schemaDigest(module: string, rootStateType: string, declarations: Map<string, string>,
                packDigests: Map<string, string>): string {
     return bridgeSchemaDigest(this.registry.programOf(module), rootStateType, declarations, packDigests);

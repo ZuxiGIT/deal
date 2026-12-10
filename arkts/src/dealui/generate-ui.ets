@@ -73,16 +73,19 @@ export function generateUi(viewPath: string, viewSource: string, dealPath: strin
 // Use the same external specifiers when compiling the generated source.
 // A complete specifier -> source ID declaration inventory opts into the JVM
 // bridge digest. It may include declarations the generated entry never imports.
+// Session bridges are a separate default-off opt-in.
 export class UiGenerationSources {
   readonly sources: Map<string, string>;
   readonly importTargets: Map<string, Map<string, string>>;
   readonly frameworkModules: Map<string, string>;
   readonly entryDeclarationSpecifiers: Map<string, string>;
+  readonly sessionBridges: boolean;
   private readonly declarationFiles: Map<string, string> | null;
 
   constructor(sources: Map<string, string>, importTargets: Map<string, Map<string, string>>,
               frameworkModules: Map<string, string>, entryDeclarationSpecifiers: Map<string, string>,
-              declarationFiles: Map<string, string> | null = null) {
+              declarationFiles: Map<string, string> | null = null, sessionBridges: boolean = false) {
+    this.sessionBridges = sessionBridges;
     this.sources = new Map<string, string>(sources);
     this.importTargets = new Map<string, Map<string, string>>();
     importTargets.forEach((targets: Map<string, string>, path: string) => {
@@ -164,19 +167,35 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
     throw new Error('Missing supplied application source: ' + dealPath);
   }
   const checked = checkUi(viewPath, viewSource, dealPath, dealSource, packSpecifier, packSource);
-  const framework = UiDealGenerator.frameworkFromSources(sources, context.frameworkModules);
+  const rawFramework = UiDealGenerator.frameworkFromSources(sources, context.frameworkModules);
+  // The raw inventory remains authoritative for the UI parser and digest;
+  // core checking sees the standard directive-masked text.
   const parserSources = new Map<string, string>();
   sources.forEach((source: string, path: string) => {
     parserSources.set(path, UiChecker.parserSource(source));
   });
+  if (context.sessionBridges) {
+    // The legacy directive mask is textual: it can also match template text.
+    // Require exact raw/parser equality for every selected framework unit.
+    context.frameworkModules.forEach((id: string, name: string) => {
+      const raw = rawFramework.get(name);
+      if (raw !== undefined && raw !== parserSources.get(id)) {
+        throw new Error('Unsupported masked framework source: ' + id);
+      }
+    });
+  }
   const result = UiCheckedSource.check(parserSources, context.importTargets);
   if (result.context === null) return new CheckedGenerationResult(null, result.diagnostics);
-  UiDealGenerator.validateFrameworkImports(framework, context.frameworkModules, result.context);
+  const framework = context.sessionBridges
+    ? UiDealGenerator.frameworkFromCheckedSource(result.context, context.frameworkModules) : rawFramework;
+  if (!context.sessionBridges) {
+    UiDealGenerator.validateFrameworkImports(framework, context.frameworkModules, result.context);
+  }
   const declarations = context.schemaDeclarations(result.context);
   const schemaDigest = declarations === null ? null : result.context.schemaDigest(dealPath,
     checked.rootStateType, declarations, checked.metadata.packDigests);
   const generated = new UiDealGenerator(checked, framework).generateCheckedSession(result.context,
-    context.entryDeclarationSpecifiers, schemaDigest);
+    context.entryDeclarationSpecifiers, schemaDigest, context.sessionBridges ? context.frameworkModules : null);
   return new CheckedGenerationResult(new GeneratedResult(generated.source,
     generated.appAugmentation, checked), result.diagnostics);
 }

@@ -15,7 +15,7 @@ import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
 import { Token as DealToken } from '../lexer/token';
 import { UiCheckedSource } from './checked-source';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNull, TypeNullable,
-  TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
+  TypeFunc, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 
 export class GeneratedAction {
   readonly action: Action;
@@ -81,12 +81,30 @@ export class UiDealGenerator {
     return framework;
   }
 
+  static frameworkFromCheckedSource(checkedSource: UiCheckedSource, modules: Map<string, string>): Map<string, string> {
+    const framework = new Map<string, string>();
+    for (const name of FRAMEWORK_MODULES) {
+      const id: string | undefined = modules.get(name);
+      if (id === undefined || id.endsWith('.d.deal')) {
+        throw new Error('Missing supplied UI framework module: ' + name);
+      }
+      framework.set(name, checkedSource.parserSourceOf(id));
+    }
+    return framework;
+  }
+
   // The legacy flattener only removes the canonical core namespace import.
   // Validate every checked framework import against that exact layout before
   // discarding any namespace boundary. Source IDs, not names or bytes, identify
   // the provider selected by the checked closure.
   static validateFrameworkImports(framework: Map<string, string>, modules: Map<string, string>,
                                   checkedSource: UiCheckedSource): void {
+    UiDealGenerator.frameworkCoreReferences(framework, modules, checkedSource, false);
+  }
+
+  private static frameworkCoreReferences(framework: Map<string, string>, modules: Map<string, string>,
+                                         checkedSource: UiCheckedSource, strict: boolean): Map<string, Set<number>> {
+    const references = new Map<string, Set<number>>();
     const core = modules.get('core');
     const seen = new Set<string>();
     for (const name of FRAMEWORK_MODULES) {
@@ -96,6 +114,12 @@ export class UiDealGenerator {
         throw new Error('Inconsistent flattened framework module: ' + name);
       }
       seen.add(id);
+      if (strict && (id.endsWith('.d.deal') || source !== checkedSource.parserSourceOf(id))) {
+        throw new Error('Inconsistent checked framework source: ' + id);
+      }
+      const coreReferences = new Set<number>();
+      const qualifiedMembers = new Set<number>();
+      const memberNames = new Set<string>();
       for (const imported of checkedSource.imports(id)) {
         if (imported.alias !== 'core' || imported.specifier !== './core'
             || !UiDealGenerator.removesCoreImport(source, imported.startOffset)) {
@@ -118,7 +142,43 @@ export class UiDealGenerator {
             throw new Error('Unsupported flattened framework namespace reference: ' + id
               + ':' + reference.startLine + ':' + reference.startColumn + ' (' + imported.alias + ')');
           }
+          if (strict) {
+            coreReferences.add(reference.startScalarOffset);
+            qualifiedMembers.add(reference.startScalarOffset + tokens[2].startScalarOffset);
+            memberNames.add(tokens[2].lexeme);
+          }
         }
+      }
+      if (strict) {
+        if (memberNames.size !== 0) {
+          UiDealGenerator.rejectPotentialMemberShadowing(source, id, memberNames, qualifiedMembers, 0);
+        }
+        references.set(name, coreReferences);
+      }
+    }
+    return references;
+  }
+
+  // Deliberately scope-independent: any matching identifier outside a proven
+  // namespace occurrence could be a binding. Include interpolation code but
+  // leave template text, string literals and comments out of the scan.
+  private static rejectPotentialMemberShadowing(source: string, id: string, memberNames: Set<string>,
+                                                qualifiedMembers: Set<number>, baseOffset: number): void {
+    const tokens = new Lexer(source, id, false, true).tokenize().tokens;
+    for (const token of tokens) {
+      const start = token.startScalarOffset;
+      if (token.type === TokenType.TEMPLATE_LITERAL) {
+        const raw = source.substring(start, token.endScalarOffset());
+        const scan = TemplateScanner.scan(raw, 1, true);
+        for (const segment of scan.segments) {
+          if (!segment.interpolation || segment.unterminated) continue;
+          const expression = segment.start + 2;
+          UiDealGenerator.rejectPotentialMemberShadowing(raw.substring(expression, segment.end), id,
+            memberNames, qualifiedMembers, baseOffset + start + expression);
+        }
+      } else if (memberNames.has(source.substring(start, token.endScalarOffset()))
+          && !qualifiedMembers.has(baseOffset + start)) {
+        throw new Error('Potential shadowing of flattened framework member: ' + id + ' -> ' + token.lexeme);
       }
     }
   }
@@ -127,13 +187,28 @@ export class UiDealGenerator {
     return this.generate(true, null, new Map<string, string>(), null);
   }
 
-  generateCheckedSession(checkedSource: UiCheckedSource,
-                         nominalSpecifiers: Map<string, string>, schemaDigest: string | null): GeneratedOutput {
-    return this.generate(true, checkedSource, nominalSpecifiers, schemaDigest);
+  // Passing the selected framework inventory opts into the additional session
+  // bridges. This is independent of the schema digest opt-in.
+  generateCheckedSession(checkedSource: UiCheckedSource, nominalSpecifiers: Map<string, string>,
+                         schemaDigest: string | null,
+                         sessionBridgeModules: Map<string, string> | null = null): GeneratedOutput {
+    let bridges: string = '';
+    let frameworkReferences: Map<string, Set<number>> | null = null;
+    if (sessionBridgeModules !== null) {
+      frameworkReferences = UiDealGenerator.frameworkCoreReferences(this.framework, sessionBridgeModules, checkedSource, true);
+      this.validateViewBindings();
+      const session: string | undefined = sessionBridgeModules.get('session');
+      if (session === undefined || session.endsWith('.d.deal')) {
+        throw new Error('Missing supplied UI framework module: session');
+      }
+      bridges = UiDealGenerator.sessionBridges(checkedSource, session);
+    }
+    return this.generate(true, checkedSource, nominalSpecifiers, schemaDigest, bridges, frameworkReferences);
   }
 
   private generate(sessionExports: boolean, checkedSource: UiCheckedSource | null,
-                   nominalSpecifiers: Map<string, string>, schemaDigest: string | null): GeneratedOutput {
+                   nominalSpecifiers: Map<string, string>, schemaDigest: string | null,
+                   sessionBridges: string = '', frameworkReferences: Map<string, Set<number>> | null = null): GeneratedOutput {
     const app = UiDealGenerator.moduleName(this.program.dealSource);
     this.validateEffectPolicyTypes();
     const checkImports = new Map<string, string>();
@@ -172,6 +247,7 @@ export class UiDealGenerator {
           out += 'export function bridgeSchemaDigest(): string { return ' + UiDealGenerator.quote(schemaDigest) + '; }\n';
         }
       }
+      out += sessionBridges;
       out += 'export function bridgeSessionStatus(): SessionStatus '
         + '{ return {inFlight: 0, version: 1, fault: ""}; }\n'
         + 'export function bridgeSessionCommitted(current: SessionStatus): SessionStatus '
@@ -241,8 +317,31 @@ export class UiDealGenerator {
     checkImports.forEach((specifier: string, alias: string) => {
       imports += 'import * as ' + alias + ' from ' + UiDealGenerator.quote(specifier) + ';\n';
     });
-    const flattened = this.flattenFramework(out);
+    const flattened = this.flattenFramework(out, frameworkReferences);
     return new GeneratedOutput(imports + flattened, augmentation);
+  }
+
+  private static sessionBridges(checkedSource: UiCheckedSource, session: string): string {
+    const visibility = checkedSource.handlerSignature(session, 'frameVisibility');
+    const clock = visibility?.returnType;
+    if (!(clock instanceof TypeClass) || clock.providerModule !== session || clock.name !== 'FrameClock'
+        || checkedSource.declaration(clock)?.exported !== true
+        || !Types.equals(visibility, new TypeFunc([TypeBoolean.INSTANCE], clock, false))) {
+      throw new Error('Invalid checked session bridge target: ' + session + ' -> frameVisibility');
+    }
+    const sample = checkedSource.handlerSignature(session, 'frameSample');
+    if (!Types.equals(sample, new TypeFunc([clock, TypeNumber.INSTANCE], clock, false))) {
+      throw new Error('Invalid checked session bridge target: ' + session + ' -> frameSample');
+    }
+    const payload = checkedSource.handlerSignature(session, 'payloadNumber');
+    if (!Types.equals(payload, new TypeFunc([TypeString.INSTANCE], TypeNumber.INSTANCE, false))) {
+      throw new Error('Invalid checked session bridge target: ' + session + ' -> payloadNumber');
+    }
+    // Like the SessionStatus bridges, reference the selected module's names in
+    // their flattened form. Keep the behavior in the supplied session source.
+    return 'export function bridgePayloadNumber(text: string): number { return payloadNumber(text); }\n'
+      + 'export function bridgeFrameVisibility(visible: boolean): FrameClock { return frameVisibility(visible); }\n'
+      + 'export function bridgeFrameSample(current: FrameClock, now: number): FrameClock { return frameSample(current,now); }\n';
   }
 
   private generateCheckActions(checkedSource: UiCheckedSource, nominalSpecifiers: Map<string, string>,
@@ -318,13 +417,47 @@ export class UiDealGenerator {
     return '{' + fields.join(', ') + '}';
   }
 
-  private flattenFramework(generatedSource: string): string {
+  // Generated view code uses these namespace aliases before flattening. A
+  // user binding of the same name cannot safely share that lexical layout.
+  private validateViewBindings(): void {
+    this.program.views.forEach((view: View) => {
+      for (const parameter of view.parameters) UiDealGenerator.validateViewBinding(parameter.name);
+      UiDealGenerator.validateNodeBindings(view.nodes);
+    });
+  }
+
+  private static validateViewBinding(name: string): void {
+    if (name === 'core' || name === 'store' || name === 'actions' || name === 'effects' || name === 'reconcile') {
+      throw new Error('Unsupported flattened view binding: ' + name);
+    }
+  }
+
+  private static validateNodeBindings(nodes: Node[]): void {
+    for (const node of nodes) {
+      if (node instanceof ForEach) {
+        UiDealGenerator.validateViewBinding(node.item.name);
+        UiDealGenerator.validateNodeBindings(node.children);
+      } else if (node instanceof Call) {
+        UiDealGenerator.validateNodeBindings(node.children);
+      } else if (node instanceof When) {
+        UiDealGenerator.validateNodeBindings(node.thenNodes);
+        UiDealGenerator.validateNodeBindings(node.elseNodes);
+      }
+    }
+  }
+
+  private flattenFramework(generatedSource: string, frameworkReferences: Map<string, Set<number>> | null): string {
     let source = 'import * as app from "./' + UiDealGenerator.moduleName(this.program.dealSource)
       + '";\n\n';
     for (let m = 0; m < FRAMEWORK_MODULES.length; m++) {
       const module = FRAMEWORK_MODULES[m];
       const value = this.framework.get(module) as string;
-      source += UiDealGenerator.flattenCode(value, module) + '\n';
+      const references = frameworkReferences === null ? null : frameworkReferences.get(module);
+      if (references === undefined) throw new Error('Missing checked framework references: ' + module);
+      source += UiDealGenerator.flattenCode(value, module, references) + '\n';
+      if (references !== null && references.size !== 0) {
+        throw new Error('Unsupported flattened framework namespace references: ' + module);
+      }
     }
     const body: string = generatedSource.substring(generatedSource.indexOf('\n') + 1);
     return source + UiDealGenerator.flattenCode(body, null);
@@ -350,7 +483,8 @@ export class UiDealGenerator {
   // Edit only the token ranges needed by the legacy flattened layout. Keep
   // the source between edits verbatim, including decoded-and-reserialized UI
   // values, framework literals, comments and significant line breaks.
-  private static flattenCode(source: string, frameworkModule: string | null): string {
+  private static flattenCode(source: string, frameworkModule: string | null,
+                             checkedReferences: Set<number> | null = null, baseOffset: number = 0): string {
     const tokens: DealToken[] = new Lexer(source, frameworkModule ?? '<generated>', false, true).tokenize().tokens;
     const output: string[] = [];
     let copied: number = 0;
@@ -365,7 +499,7 @@ export class UiDealGenerator {
         end = start + FLATTENED_CORE_IMPORT.length;
       } else if (token.type === TokenType.TEMPLATE_LITERAL) {
         const raw: string = source.substring(start, token.endScalarOffset());
-        replacement = UiDealGenerator.flattenTemplate(raw, frameworkModule);
+        replacement = UiDealGenerator.flattenTemplate(raw, frameworkModule, checkedReferences, baseOffset + start);
         end = token.endScalarOffset();
       } else if (frameworkModule !== null && token.type === TokenType.EXPORT
           && source.charAt(token.endScalarOffset()) === ' '
@@ -384,6 +518,12 @@ export class UiDealGenerator {
           && (i === 0 || tokens[i - 1].type !== TokenType.DOT)
           && (token.lexeme === 'core' || (frameworkModule === null && (token.lexeme === 'store'
             || token.lexeme === 'actions' || token.lexeme === 'effects' || token.lexeme === 'reconcile')))) {
+        // The opt-in framework path may erase only proven namespace references.
+        // Offsets include each enclosing template's raw interpolation origin.
+        if (checkedReferences !== null && !checkedReferences.delete(baseOffset + start)) {
+          throw new Error('Unsupported flattened framework core reference: ' + frameworkModule
+            + ' at offset ' + (baseOffset + start));
+        }
         end = next.endScalarOffset();
         const member: DealToken = tokens[i + 2];
         const name: string = UiDealGenerator.flattenedName(token.lexeme, member.lexeme);
@@ -401,7 +541,8 @@ export class UiDealGenerator {
     return output.join('');
   }
 
-  private static flattenTemplate(raw: string, frameworkModule: string | null): string {
+  private static flattenTemplate(raw: string, frameworkModule: string | null,
+                                 checkedReferences: Set<number> | null, baseOffset: number): string {
     const scan = TemplateScanner.scan(raw, 1, true);
     if (scan.status !== ScanStatus.TERMINATED || scan.endIndex !== raw.length) return raw;
     const output: string[] = [];
@@ -410,7 +551,8 @@ export class UiDealGenerator {
       if (!segment.interpolation || segment.unterminated) continue;
       const start: number = segment.start + 2;
       output.push(raw.substring(copied, start),
-        UiDealGenerator.flattenCode(raw.substring(start, segment.end), frameworkModule));
+        UiDealGenerator.flattenCode(raw.substring(start, segment.end), frameworkModule,
+          checkedReferences, baseOffset + start));
       copied = segment.end;
     }
     output.push(raw.substring(copied));
