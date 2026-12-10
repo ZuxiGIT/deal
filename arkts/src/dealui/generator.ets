@@ -14,6 +14,7 @@ import { Lexer } from '../lexer/lexer';
 import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
 import { Token as DealToken } from '../lexer/token';
 import { UiCheckedSource } from './checked-source';
+import { UiRendererProps } from './renderer-props';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNull, TypeNullable,
   TypeFunc, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 
@@ -191,24 +192,29 @@ export class UiDealGenerator {
   // bridges. This is independent of the schema digest opt-in.
   generateCheckedSession(checkedSource: UiCheckedSource, nominalSpecifiers: Map<string, string>,
                          schemaDigest: string | null,
-                         sessionBridgeModules: Map<string, string> | null = null): GeneratedOutput {
+                         sessionBridgeModules: Map<string, string> | null = null,
+                         renderer: UiRendererProps | null = null): GeneratedOutput {
     let bridges: string = '';
     let frameworkReferences: Map<string, Set<number>> | null = null;
-    if (sessionBridgeModules !== null) {
-      frameworkReferences = UiDealGenerator.frameworkCoreReferences(this.framework, sessionBridgeModules, checkedSource, true);
+    const strictModules = sessionBridgeModules ?? renderer?.frameworkModules;
+    if (strictModules !== undefined) {
+      frameworkReferences = UiDealGenerator.frameworkCoreReferences(this.framework, strictModules, checkedSource, true);
       this.validateViewBindings();
+    }
+    if (sessionBridgeModules !== null) {
       const session: string | undefined = sessionBridgeModules.get('session');
       if (session === undefined || session.endsWith('.d.deal')) {
         throw new Error('Missing supplied UI framework module: session');
       }
       bridges = UiDealGenerator.sessionBridges(checkedSource, session);
     }
-    return this.generate(true, checkedSource, nominalSpecifiers, schemaDigest, bridges, frameworkReferences);
+    return this.generate(true, checkedSource, nominalSpecifiers, schemaDigest, bridges, frameworkReferences, renderer);
   }
 
   private generate(sessionExports: boolean, checkedSource: UiCheckedSource | null,
                    nominalSpecifiers: Map<string, string>, schemaDigest: string | null,
-                   sessionBridges: string = '', frameworkReferences: Map<string, Set<number>> | null = null): GeneratedOutput {
+                   sessionBridges: string = '', frameworkReferences: Map<string, Set<number>> | null = null,
+                   renderer: UiRendererProps | null = null): GeneratedOutput {
     const app = UiDealGenerator.moduleName(this.program.dealSource);
     this.validateEffectPolicyTypes();
     const checkImports = new Map<string, string>();
@@ -228,12 +234,12 @@ export class UiDealGenerator {
     this.program.views.forEach((view: View) => {
       this.generateView(view, app, (text: string) => {
         out += text;
-      });
+      }, renderer, checkImports);
     });
     out += this.viewHelpers;
     this.generateActionFactories(app, (text: string) => {
       out += text;
-    });
+    }, renderer);
     this.generatePayloadTypes((text: string) => {
       out += text;
     });
@@ -559,12 +565,14 @@ export class UiDealGenerator {
     return output.join('');
   }
 
-  private generateView(view: View, app: string, out: (text: string) => void): void {
+  private generateView(view: View, app: string, out: (text: string) => void,
+                       renderer: UiRendererProps | null, imports: Map<string, string>): void {
     let text = 'export function view_' + view.name + '(identityPrefix: string';
     for (let i = 0; i < view.parameters.length; i++) {
       text += ', ';
       const parameter = view.parameters[i];
-      text += parameter.name + ': ' + this.qualifiedType(parameter.type, app);
+      text += parameter.name + ': ' + (renderer === null ? this.qualifiedType(parameter.type, app)
+        : renderer.stateTypeText);
     }
     text += '): core.ViewNode {\n  let nodes: core.ViewNode[] = [];\n';
     out(text);
@@ -573,13 +581,14 @@ export class UiDealGenerator {
       scope.set(view.parameters[i].name, view.parameters[i].type);
     }
     this.emitNodes(view.nodes, 'nodes', '" + identityPrefix + "', 'core.noKey()', app, 1,
-      scope, out);
+      scope, out, renderer, imports);
     out('  return nodes[0];\n}\n\n');
   }
 
   private emitNodes(nodes: Node[], target: string, identity: string, key: string,
                     app: string, indent: number, scope: Map<string, TypeRef>,
-                    out: (text: string) => void): void {
+                    out: (text: string) => void, renderer: UiRendererProps | null,
+                    imports: Map<string, string>): void {
     let index = 0;
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
@@ -630,6 +639,10 @@ export class UiDealGenerator {
             });
             value = 'core.boundActionProp("' + name + '", ' + slot + ', {'
               + names.join(', ') + '})';
+          } else if (renderer !== null) {
+            const rendered = renderer.emit(call, name, argument, local, this.expr(argument, app, true), imports);
+            this.viewHelpers += rendered.helper;
+            value = rendered.value;
           } else {
             const type = this.expressionType(argument, scope);
             let factory: string;
@@ -666,13 +679,13 @@ export class UiDealGenerator {
           this.emitNodes(call.children, 'nodes', '" + identityPrefix + "', 'parentKey',
             app, 1, scope, (t: string) => {
               body += t;
-            });
+            }, renderer, imports);
           body += '  return nodes;\n}\n\n';
           this.viewHelpers += body;
         } else {
           out(pad + 'let ' + children + ': core.ViewNode[] = [];\n');
           this.emitNodes(call.children, children, structural, key, app, indent, scope,
-            out);
+            out, renderer, imports);
         }
         out(pad + target + '[' + target + '.length] = core.node("' + call.name + '", "'
           + structural + '", ' + key + ', ' + props + ', ' + children + ');\n');
@@ -680,10 +693,10 @@ export class UiDealGenerator {
         const when = node as When;
         out(pad + 'if (' + this.expr(when.condition, app) + ') {\n');
         this.emitNodes(when.thenNodes, target, structural + '/then', key, app, indent + 1,
-          scope, out);
+          scope, out, renderer, imports);
         out(pad + '} else {\n');
         this.emitNodes(when.elseNodes, target, structural + '/else', key, app, indent + 1,
-          scope, out);
+          scope, out, renderer, imports);
         out(pad + '}\n');
       } else {
         const each = node as ForEach;
@@ -696,7 +709,7 @@ export class UiDealGenerator {
         const nested = new Map<string, TypeRef>(scope);
         nested.set(each.item.name, each.item.type);
         this.emitNodes(each.children, target, structural + '/item', keyExpr, app,
-          indent + 1, nested, out);
+          indent + 1, nested, out, renderer, imports);
         out(pad + '}\n');
       }
     }
@@ -712,7 +725,8 @@ export class UiDealGenerator {
     out('\n');
   }
 
-  private generateActionFactories(app: string, out: (text: string) => void): void {
+  private generateActionFactories(app: string, out: (text: string) => void,
+                                  renderer: UiRendererProps | null): void {
     this.actions.forEach((generated: GeneratedAction, slot: number) => {
       const action = generated.action;
       const id = this.actionIds.get(UiDealGenerator.simple(action.name)) as number;
@@ -723,10 +737,12 @@ export class UiDealGenerator {
       }
       text += '): UiAction {\n';
       generated.captures.forEach((type: TypeRef, key: string) => {
-        text += '  let ' + key + ': ' + this.qualifiedType(type,
-          UiDealGenerator.moduleName(this.program.dealSource)) + ' = bindings.' + key
-          + ' as ' + this.qualifiedType(type,
-            UiDealGenerator.moduleName(this.program.dealSource)) + ';\n';
+        // The structured path only permits one state binding, already resolved
+        // to its exported application class. Do not reuse its authored view alias.
+        const captureType = renderer === null ? this.qualifiedType(type,
+          UiDealGenerator.moduleName(this.program.dealSource)) : renderer.stateTypeText;
+        text += '  let ' + key + ': ' + captureType + ' = bindings.' + key
+          + ' as ' + captureType + ';\n';
       });
       text += '  return { slot: ' + slot + ', nominal' + id + ': {';
       const declaration = this.program.deal.classes.get(
@@ -950,11 +966,14 @@ export class UiDealGenerator {
     return current;
   }
 
-  private expr(expression: Expr, app: string): string {
+  private expr(expression: Expr, app: string, checkedRenderer: boolean = false): string {
     if (expression instanceof Literal) {
       const literal = expression as Literal;
       if (literal.value === null) {
         return 'null';
+      }
+      if (checkedRenderer && typeof literal.value === 'boolean') {
+        return literal.value ? 'true' : 'false';
       }
       if (typeof literal.value === 'string') {
         return UiDealGenerator.quote(literal.value as string);
@@ -971,12 +990,12 @@ export class UiDealGenerator {
     }
     if (expression instanceof Unary) {
       const unary = expression as Unary;
-      return unary.operator + '(' + this.expr(unary.operand, app) + ')';
+      return unary.operator + '(' + this.expr(unary.operand, app, checkedRenderer) + ')';
     }
     if (expression instanceof Binary) {
       const binary = expression as Binary;
-      return '(' + this.expr(binary.left, app) + ' ' + binary.operator + ' '
-        + this.expr(binary.right, app) + ')';
+      return '(' + this.expr(binary.left, app, checkedRenderer) + ' ' + binary.operator + ' '
+        + this.expr(binary.right, app, checkedRenderer) + ')';
     }
     throw new Error('Action expression is not a value expression');
   }
