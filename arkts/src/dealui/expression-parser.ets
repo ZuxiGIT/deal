@@ -2,6 +2,7 @@
 // their original tokens, diagnostic ordering and numeric semantics; the isolated
 // syntax lane supplies compiler-projected tokens and strict grammar checks.
 import { UiSpan, UiImport, Expr, Literal, PathExpr, Unary, Binary, Has, Action } from './model';
+import { DiagnosticFacts, SyntaxContext } from '../diagnostics/diagnostic-facts';
 import { UiDiagnostic } from './diagnostic';
 
 export enum TokenKind { ID, STRING, NUMBER, SYMBOL, EOF, TEMPLATE }
@@ -191,8 +192,32 @@ export class UiExpressionParser {
   }
 
   protected unsupported(code: string, message: string, token: TokenT): void {
+    const expected: string = 'supported declarative view syntax';
+    let context: string = 'ui.expression';
+    switch (code) {
+      case 'UI1020': context = 'ui.import'; break;
+      case 'UI1021': context = 'ui.node'; break;
+      case 'UI1022': context = 'ui.foreach'; break;
+      case 'UI1023': context = 'ui.invocation'; break;
+    }
+    const syntax = new SyntaxContext(context, ['declarative expression/node'],
+      this.kindName(token.kind), token.text, token.text.length, false);
+    const facts = new DiagnosticFacts(code, 'ui.parse', expected, token.text,
+      ['Compute application values in DEAL; bind declared fields or use When/ForEach in the view.'])
+      .withSyntax(syntax);
     throw new UiDiagnostic(code, message, this.file, token.line, token.column,
-      'supported declarative view syntax', token.text, token.endLine, token.endColumn);
+      expected, token.text, token.endLine, token.endColumn).withFacts(facts);
+  }
+
+  private kindName(kind: TokenKind): string {
+    switch (kind) {
+      case TokenKind.ID: return 'ID';
+      case TokenKind.STRING: return 'STRING';
+      case TokenKind.NUMBER: return 'NUMBER';
+      case TokenKind.SYMBOL: return 'SYMBOL';
+      case TokenKind.EOF: return 'EOF';
+      case TokenKind.TEMPLATE: return 'TEMPLATE';
+    }
   }
 
   protected path(): PathExpr {

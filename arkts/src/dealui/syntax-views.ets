@@ -2,6 +2,7 @@ import { UiSpan, UiImport, Expr, PathExpr } from './model';
 import { UiExpressionParser, TokenKind, TokenT } from './expression-parser';
 import { lexUiSyntax, UiSyntaxToken, UiSyntaxTokenKind } from './syntax-tokens';
 import { parseUiSyntaxParameters, parseUiSyntaxType, UiSyntaxParameter } from './syntax-parameters';
+import { UiDiagnostic } from './diagnostic';
 
 // These syntax-only nodes retain authored type and delimiter facts. They are
 // deliberately not production Node/ViewModule instances and cannot be passed
@@ -222,5 +223,12 @@ class UiSyntaxViewParser extends UiExpressionParser {
 // Complete nonnumeric syntax only: lexer/prerequisite failure or a single
 // authored parse failure throws before any module can escape.
 export function parseUiSyntaxViews(file: string, source: string): UiSyntaxViewModule {
-  return new UiSyntaxViewParser(file, lexUiSyntax(file, source)).views();
+  try {
+    return new UiSyntaxViewParser(file, lexUiSyntax(file, source)).views();
+  } catch (error) {
+    if (error instanceof UiDiagnostic) {
+      throw error.withSources(new Map<string, string>([[file, source]]));
+    }
+    throw error as Error;
+  }
 }
