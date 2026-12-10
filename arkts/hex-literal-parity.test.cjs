@@ -82,6 +82,23 @@ for (const [index, value] of valid.entries()) {
   });
 }
 
+const binaryValid = ['0b0', '0B0', '0b1', '0B101', '0b10_01', '0b1_0_1',
+  '0b1' + '0'.repeat(53), '0b1' + '0'.repeat(53) + '1',
+  '0b1' + '0'.repeat(54) + '1', '0b' + '1'.repeat(256),
+  '0b1' + '0'.repeat(1024)];
+for (const [index, value] of binaryValid.entries()) {
+  test(`binary parser ${index} retains canonical values, raw AST spans and diagnostics`, () => {
+    assertParserDump(`const n: number = ${value};`);
+  });
+}
+
+for (const [index, value] of ['0b102', '0b', '0b1__0', '0b1_', '0b1n',
+  '0B1_0n'].entries()) {
+  test(`rejected binary literal ${index} retains canonical tokens and exact diagnostics`, () => {
+    assertParserDump(`const n: number = ${value};`);
+  });
+}
+
 for (const value of ['10000000', '999999999999999', '1e15', '0.0001', '5e-324']) {
   test(`parser dump keeps its own canonical small-integral branch for ${value}`, () => {
     assertParserDump(`const n: number = ${value};`);
@@ -172,6 +189,16 @@ test('hex binary64 values retain unnormalized JVM diagnostics, JS/maps and runti
   assert.ok(Object.keys(actual.files).some(file => file.endsWith('.map.json')));
 });
 
+test('binary radix binary64 values retain unnormalized JVM diagnostics, JS/maps and runtime bytes', () => {
+  const source = 'export function main(): void {\n' + binaryValid.map(value =>
+    `  console.log(String(${value}));`).join('\n') + '\n  console.log(String(1 / -0b0));\n}\n';
+  const directory = project('binary-values', source);
+  const expected = compile('jvm', directory);
+  assert.equal(expected.status, 0);
+  assert.equal(expected.runtime.status, 0);
+  assert.deepEqual(compile('arkts', directory), expected);
+});
+
 test('decimal emission preserves canonical edge values and source maps with the shared formatter', () => {
   const values = ['0', '-0', '0.1', '0.001', '0.0001', '9999999', '10000000', '1e23',
     '5e-324', '1e-323', '2.225073858507201e-308', '2.2250738585072014e-308',
@@ -208,15 +235,35 @@ for (const [index, value] of malformed.entries()) {
   });
 }
 
-test('default lexer stays legacy; hex admission does not broaden other radices or decimal separators', () => {
+for (const [index, value] of ['0b102', '0b', '0b1__0', '0b1_', '0b10n', '0B1_0n'].entries()) {
+  test(`binary compile rejection ${index} retains unnormalized JVM diagnostics and no artifacts`, () => {
+    const directory = project('invalid-binary-' + index,
+      `/*😀*/\r\nexport function main(): void {\r\n\tconsole.log(${value});\r\n}\r\n`);
+    const expected = compile('jvm', directory);
+    assert.equal(expected.status, 1, value);
+    const actual = compile('arkts', directory);
+    assert.deepEqual(actual, expected, value);
+    assert.deepEqual(actual.files, {});
+  });
+}
+
+test('default lexer stays legacy; hex and binary admission does not broaden other radices or decimal separators', () => {
   for (const source of ['0x2000', '0XFF', '0x1_2']) {
     const result = new Lexer(source, 'legacy.deal').tokenize();
     assert.deepEqual(result.tokens.slice(0, -1).map(token => token.lexeme), ['0', source.slice(1)]);
     assert.equal(result.diagnostics.length, 0);
   }
-  for (const source of ['0b101', '0o777', '1_000']) {
+  for (const source of ['0o777', '1_000']) {
     const legacy = new Lexer(source, 'legacy.deal').tokenize();
     const modern = new Lexer(source, 'legacy.deal', false, true).tokenize();
     assert.deepEqual(modern.tokens, legacy.tokens);
+  }
+  for (const source of ['0b101', '0B1_010']) {
+    const legacy = new Lexer(source, 'legacy.deal').tokenize();
+    assert.deepEqual(legacy.tokens.slice(0, -1).map(token => token.lexeme), ['0', source.slice(1)]);
+    assert.equal(legacy.diagnostics.length, 0);
+    const modern = new Lexer(source, 'legacy.deal', false, true).tokenize();
+    assert.deepEqual(modern.tokens.slice(0, -1).map(token => token.lexeme), [source]);
+    assert.equal(modern.diagnostics.length, 0);
   }
 });

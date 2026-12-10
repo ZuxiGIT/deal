@@ -568,10 +568,16 @@ export class Lexer {
 
   private readNumber(): Token {
     if (this.v16Syntax && this.source.charCodeAt(this.pos) === 0x30
-        && this.pos + 1 < this.source.length
-        && (this.source.charCodeAt(this.pos + 1) === 0x78
-          || this.source.charCodeAt(this.pos + 1) === 0x58)) {
-      return this.readRadixNumber(this.pos, 16);
+        && this.pos + 1 < this.source.length) {
+      const prefix: number = this.source.charCodeAt(this.pos + 1);
+      if (prefix === 0x78 || prefix === 0x58) {
+        return this.readRadixNumber(this.pos, 16);
+      }
+      // Binary is the only additional executable radix; octal literals and
+      // decimal separators remain outside this admission.
+      if (prefix === 0x62 || prefix === 0x42) {
+        return this.readRadixNumber(this.pos, 2);
+      }
     }
     const startPos: number = this.pos;
     const firstDigit = this.currentComponentRange();

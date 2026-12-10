@@ -1897,8 +1897,10 @@ export class Parser {
       const raw: string = this.previous().lexeme;
       // Number performs whole-string binary64 conversion (one ties-to-even
       // rounding), unlike parseFloat's decimal prefix or repeated accumulation.
-      const hex: boolean = this.v16Syntax && /^0[xX]/.test(raw);
-      let value: number = hex ? Number(raw.replace(/_/g, '')) : parseFloat(raw);
+      // Binary and hexadecimal radix spellings use that path; octal is not
+      // admitted by executable tokenization.
+      const radixPrefixed: boolean = this.v16Syntax && /^0[bBxX]/.test(raw);
+      let value: number = radixPrefixed ? Number(raw.replace(/_/g, '')) : parseFloat(raw);
       if (Number.isNaN(value)) {
         this.error(DiagnosticCode.E1002, 'Invalid number literal: ' + this.previous().lexeme, this.previous());
         value = 0.0;

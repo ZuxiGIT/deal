@@ -77,6 +77,7 @@ const expressions = {
   'nested templates, CRLF, astral': '(`🛰️ ${ ( /*a*/ `nested\r\n${((missing /*b*/))}` ) }\r\nend`)',
   'string spelling and line continuation': '("a\\u0041🛰️\\\r\nb")',
   'line comment and CRLF': '(missing // 🛰️\r\n + (other))',
+  'binary integer literal': '0b101',
 };
 for (const [name, expression] of Object.entries(expressions)) test(name, () => {
   const source = `// 🛰️ before\r\nlet value: Unresolved = /* outside */ ${expression} /* outside */;`;
@@ -140,6 +141,9 @@ for (const [name, source] of Object.entries({
   'invalid union': 'let field: A | B;',
   'invalid lexical escape': 'let field = "\\q";',
   'template empty interpolation': 'let field = `head${ }tail`;',
+  'malformed binary radix': 'let field = 0b102;',
+  'malformed binary separator': 'let field = 0b1__0;',
+  'rejected binary BigInt': 'let field = 0b10n;',
 })) test(`negative: ${name}`, () => {
   const parsed = SyntaxSource.parse(source, file);
   const diagnostics = parsed.diagnostics();
@@ -147,17 +151,6 @@ for (const [name, source] of Object.entries({
   assert.equal(DiagnosticStructuredOutput.toV3Json(diagnostics, null, null, null), oracle(source, 'diagnostics'));
   diagnostics.length = 0;
   parsed.parsed.diagnostics.length = 0;
-  assert.throws(() => parsed.initializerSource(parsed.parsed.program.statements[0]?.initializer), /successful syntax parse/);
-});
-
-// Explicit valid JVM cases outside the bounded parser prerequisite. Assert the
-// exact current failure; do not rewrite valid source into accepted substitutes.
-for (const [name, source, expected, failures] of [
-  ['binary radix', 'let field = 0b101;', '0b101', [['E1053', 13, 17]]],
-]) test(`BLOCKED inherited grammar: ${name}`, () => {
-  assert.deepEqual(JSON.parse(oracle(source))[1], [expected]);
-  const parsed = SyntaxSource.parse(source, file);
-  assert.deepEqual(parsed.diagnostics().map(d => [d.code, d.range.startScalarOffset, d.range.endScalarOffset]), failures);
   assert.throws(() => parsed.initializerSource(parsed.parsed.program.statements[0]?.initializer), /successful syntax parse/);
 });
 

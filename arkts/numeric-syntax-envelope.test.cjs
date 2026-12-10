@@ -134,8 +134,8 @@ for (const [label, spelling, reasons] of [
 
 // No shared mode state; exercise real production admission after scanning each input.
 for (const [expression, codes] of [
-  ['0b101', ['E1053']], ['0o17', ['E1053']], ['1_000', ['E1053']], ['1.', ['E1034']],
-  ['1.e2', ['E3003']], ['`a ${0b1}`', ['E1042']], ['0xF_F', []], ['1e2', []],
+  ['0b101', []], ['0B1_010', []], ['0o17', ['E1053']], ['1_000', ['E1053']], ['1.', ['E1034']],
+  ['1.e2', ['E3003']], ['`a ${0b1}`', []], ['0xF_F', []], ['1e2', []],
 ]) test(`envelope scan leaves executable compilation unchanged: ${expression}`, () => {
   const source = `export function main(): void { let n = ${expression}; }`;
   const descriptor = JSON.stringify({ languageVersion: '1.6', entryModule: 'main', moduleRootText: 'src',
