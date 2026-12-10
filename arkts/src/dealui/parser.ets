@@ -156,13 +156,17 @@ export class UiParser extends UiExpressionParser {
             } else if (this.matchText('event')) {
               const prop = this.id();
               let payload: TypeRef | null = null;
+              let payloadAnnotation: string | null = null;
               if (this.matchText('(')) {
                 this.requireText('payload');
                 this.requireText(':');
+                const startOffset: number = this.peek().startOffset;
                 payload = this.type();
+                const endOffset: number = this.previous().endOffset;
                 this.requireText(')');
+                payloadAnnotation = source.substring(startOffset, endOffset);
               }
-              contracts.push(new EventContract(prop, payload));
+              contracts.push(new EventContract(prop, payload, payloadAnnotation));
             } else if (this.matchText('accessibility')) {
               contracts.push(new AccessibilityContract(this.id()));
             } else if (this.matchText('token')) {
@@ -406,7 +410,8 @@ export class UiParser extends UiExpressionParser {
         }
         const comment: string = source.substring(i, cursor.index()).trim();
         if (comment === '// @ui-root') {
-          result.push(new TokenT(TokenKind.ID, '@ui-root', line, column, line, cursor.column() - 1));
+          result.push(new TokenT(TokenKind.ID, '@ui-root', line, column, line, cursor.column() - 1,
+            i, cursor.index()));
         }
         continue;
       }
@@ -435,7 +440,7 @@ export class UiParser extends UiExpressionParser {
           cursor.advance();
         }
         result.push(new TokenT(TokenKind.ID, source.substring(i, cursor.index()), line,
-          column, cursor.line(), cursor.column() - 1));
+          column, cursor.line(), cursor.column() - 1, i, cursor.index()));
         continue;
       }
       if (UiParser.isDigit(c)) {
@@ -450,7 +455,7 @@ export class UiParser extends UiExpressionParser {
           }
         }
         result.push(new TokenT(TokenKind.NUMBER, source.substring(i, cursor.index()), line,
-          column, cursor.line(), cursor.column() - 1));
+          column, cursor.line(), cursor.column() - 1, i, cursor.index()));
         continue;
       }
       if (c === '"' || c === "'") {
@@ -464,7 +469,7 @@ export class UiParser extends UiExpressionParser {
           cursor.advance();
         }
         result.push(new TokenT(TokenKind.STRING, Parser.unescapeString(scan.token.lexeme), line,
-          column, cursor.line(), cursor.column() - 1));
+          column, cursor.line(), cursor.column() - 1, i, cursor.index()));
         continue;
       }
       const two: string = source.substring(i, i + 2);
@@ -474,22 +479,24 @@ export class UiParser extends UiExpressionParser {
       const optionalChain: boolean = two === '?.' && !UiParser.isDigit(source.charAt(i + 2));
       if (optionalChain || TWO_OPS.indexOf(two) >= 0 || three === '===' || three === '!==') {
         const op: string = (three === '===' || three === '!==') ? three : two;
-        result.push(new TokenT(TokenKind.SYMBOL, op, line, column, line, column + op.length - 1));
         for (let j: number = 0; j < op.length; j++) {
           cursor.advance();
         }
+        result.push(new TokenT(TokenKind.SYMBOL, op, line, column, line, column + op.length - 1,
+          i, cursor.index()));
         continue;
       }
       if (SYMBOL_CHARS.indexOf(c) >= 0) {
-        result.push(new TokenT(TokenKind.SYMBOL, c, line, column, line, column));
         cursor.advance();
+        result.push(new TokenT(TokenKind.SYMBOL, c, line, column, line, column, i, cursor.index()));
         continue;
       }
       throw new UiDiagnostic('UI1013', 'Unexpected character \'' + c + '\'', file, line, column);
     }
     const line: number = cursor.line();
     const column: number = cursor.column();
-    result.push(new TokenT(TokenKind.EOF, '', line, column, line, column));
+    const end: number = cursor.index();
+    result.push(new TokenT(TokenKind.EOF, '', line, column, line, column, end, end));
     return result.slice();
   }
 

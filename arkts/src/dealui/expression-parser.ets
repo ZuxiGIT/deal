@@ -14,15 +14,22 @@ export class TokenT {
   readonly column: number;
   readonly endLine: number;
   readonly endColumn: number;
+  // Half-open UTF-16 source offsets on tokens from the legacy UI lexer.
+  // The isolated syntax projection does not require these offsets.
+  readonly startOffset: number;
+  readonly endOffset: number;
 
   constructor(kind: TokenKind, text: string, line: number, column: number,
-              endLine: number, endColumn: number) {
+              endLine: number, endColumn: number, startOffset: number = -1,
+              endOffset: number = -1) {
     this.kind = kind;
     this.text = text;
     this.line = line;
     this.column = column;
     this.endLine = endLine;
     this.endColumn = endColumn;
+    this.startOffset = startOffset;
+    this.endOffset = endOffset;
   }
 }
 

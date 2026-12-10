@@ -271,11 +271,14 @@ export class ParentContract extends Contract {
 export class EventContract extends Contract {
   readonly prop: string;
   readonly payload: TypeRef | null;
+  // Authored type text from the first through the last annotation token.
+  readonly payloadAnnotation: string | null;
 
-  constructor(prop: string, payload: TypeRef | null) {
+  constructor(prop: string, payload: TypeRef | null, payloadAnnotation: string | null = null) {
     super();
     this.prop = prop;
     this.payload = payload;
+    this.payloadAnnotation = payloadAnnotation;
   }
 }
 
