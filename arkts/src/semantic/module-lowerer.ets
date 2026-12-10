@@ -2892,6 +2892,9 @@ export class ModuleLowerer {
       if (binding instanceof AdapterBinding) {
         throw new Error('adapter-over-async await not ported yet');
       }
+      if (binding instanceof LoweredBodyBinding && this.valueCarriedClosure(binding)) {
+        return this.lowerAsyncStart(call, slot, awaitSpan, binding, calleeValue);
+      }
       return this.lowerAsyncStart(call, slot, awaitSpan, binding);
     }
     if (call.callee instanceof MemberAccessExpr) {
@@ -3523,7 +3526,7 @@ export class ModuleLowerer {
         && !(registration instanceof LoweredBodyBinding)
         && !(registration instanceof DynamicFunctionValueBinding)) {
       return this.lowerIndirectCall(call, slot, registration, dynamicCallee,
-        ModuleLowerer.describeDynamicCallee(call.callee));
+        ModuleLowerer.describeDynamicCallee(call.callee), false);
     }
     return this.lowerDynamicCall(call, slot,
       ModuleLowerer.describeDynamicCallee(call.callee), dynamicCallee);
@@ -3564,7 +3567,8 @@ export class ModuleLowerer {
     if (binding instanceof DynamicFunctionValueBinding) {
       return this.lowerDynamicCall(call, slot, identifier.name, calleeValue);
     }
-    return this.lowerIndirectCall(call, slot, binding, calleeValue, identifier.name);
+    return this.lowerIndirectCall(call, slot, binding, calleeValue, identifier.name,
+      this.valueCarriedClosure(binding));
   }
 
   private static describeDynamicCallee(callee: ExpressionNode): string {
@@ -3709,7 +3713,7 @@ export class ModuleLowerer {
 
   private lowerIndirectCall(call: CallExpr, slot: ValueId | null,
                             binding: FunctionExecutionBinding, calleeValue: ValueId,
-                            calleeName: string): ValueId {
+                            calleeName: string, valueCarried: boolean): ValueId {
     const signature = ContainerPayloadDescriptors.resultDescriptorOf(
       this.checkedType(call.callee)) as DescFunc;
     if (signature.isAsync) {
@@ -3846,7 +3850,9 @@ export class ModuleLowerer {
       }
     }
     this.emit(this.buildOpWith(callOpId, SemanticOpKind.CALL,
-      new CallPayload(CallMode.INDIRECT, new CallCalleeIndirect(calleeValue), signature,
+      new CallPayload(CallMode.INDIRECT,
+        valueCarried ? new CallCalleeIndirect(calleeValue) : new CallCalleeStatic(binding),
+        signature,
         parameterBoundaryIds, returnBoundaryOpId, null, bodyBlock, externalEntryRef),
       result, resultType, args, argTypes, FailurePolicyId.NO_DEAL_FAILURE, origin));
     for (let i = 0; i < parameterBoundaryOps.length; i++) {
@@ -3880,6 +3886,18 @@ export class ModuleLowerer {
     if (!context.generatedHelper) {
       context.assignShape(InvocationShape.SOURCE_CALL, context.callSiteOpId);
     }
+  }
+
+  private valueCarriedClosure(binding: FunctionExecutionBinding): boolean {
+    if (!(binding instanceof LoweredBodyBinding)) {
+      return false;
+    }
+    const body = binding as LoweredBodyBinding;
+    const loweredFn = this.functions.get(body.functionId);
+    if (loweredFn === undefined) {
+      return this.bodiesPendingCaptures.has(body.functionId);
+    }
+    return loweredFn.captures.length > 0;
   }
 
   private captureCarriedInvocation(binding: BindingId, context: FunctionContext): boolean {
