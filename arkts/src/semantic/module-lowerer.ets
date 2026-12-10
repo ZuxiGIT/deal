@@ -3488,6 +3488,7 @@ export class ModuleLowerer {
       }
       if (selected === IntrinsicOperation.STRING_SUBSTRING || selected === IntrinsicOperation.STRING_SLICE
           || selected === IntrinsicOperation.STRING_SPLIT || selected === IntrinsicOperation.STRING_TRIM
+          || selected === IntrinsicOperation.STRING_REPLACE
           || selected === IntrinsicOperation.STRING_INDEX_OF || selected === IntrinsicOperation.STRING_LAST_INDEX_OF
           || selected === IntrinsicOperation.STRING_TO_LOWER_CASE || selected === IntrinsicOperation.STRING_TO_UPPER_CASE) {
         const functionId = selected === IntrinsicOperation.STRING_SUBSTRING ? StdlibFunctionId.STRING_SUBSTRING
@@ -3496,7 +3497,9 @@ export class ModuleLowerer {
           : selected === IntrinsicOperation.STRING_LAST_INDEX_OF ? StdlibFunctionId.STRING_LAST_INDEX_OF
           : selected === IntrinsicOperation.STRING_TO_LOWER_CASE ? StdlibFunctionId.STRING_TO_LOWER_CASE
           : selected === IntrinsicOperation.STRING_TO_UPPER_CASE ? StdlibFunctionId.STRING_TO_UPPER_CASE
-          : selected === IntrinsicOperation.STRING_SPLIT ? StdlibFunctionId.STRING_SPLIT : StdlibFunctionId.STRING_TRIM;
+          : selected === IntrinsicOperation.STRING_SPLIT ? StdlibFunctionId.STRING_SPLIT
+          : selected === IntrinsicOperation.STRING_REPLACE ? StdlibFunctionId.STRING_REPLACE
+          : StdlibFunctionId.STRING_TRIM;
         const entry = StdlibFunctionCatalog.forFunction(functionId);
         if (entry === null) { throw new Error('missing string algorithm (producer defect)'); }
         const args: ValueId[] = [this.lowerOperand(access.obj, null)];

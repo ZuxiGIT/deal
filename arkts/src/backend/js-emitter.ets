@@ -2432,6 +2432,7 @@ export class JsEmitterSession {
         + callArguments[1] + ', ' + callArguments[2] + ');');
     } else if (payload.function === StdlibFunctionId.STRING_SUBSTRING
         || payload.function === StdlibFunctionId.STRING_SPLIT
+        || payload.function === StdlibFunctionId.STRING_REPLACE
         || payload.function === StdlibFunctionId.STRING_TRIM) {
       let expression = callArguments[0] + '.' + row.exportName + '('
         + callArguments.slice(1, parameterBoundaries.length).join(', ') + ')';

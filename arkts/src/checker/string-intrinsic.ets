@@ -16,6 +16,7 @@ export class StringIntrinsic {
   static readonly INCLUDES: StringIntrinsic = new StringIntrinsic('includes');
   static readonly STARTS_WITH: StringIntrinsic = new StringIntrinsic('startsWith');
   static readonly ENDS_WITH: StringIntrinsic = new StringIntrinsic('endsWith');
+  static readonly REPLACE: StringIntrinsic = new StringIntrinsic('replace');
 
   operation(): IntrinsicOperation {
     if (this === StringIntrinsic.INDEX_OF) return IntrinsicOperation.STRING_INDEX_OF;
@@ -24,12 +25,16 @@ export class StringIntrinsic {
     if (this === StringIntrinsic.TO_UPPER_CASE) return IntrinsicOperation.STRING_TO_UPPER_CASE;
     if (this === StringIntrinsic.INCLUDES) return IntrinsicOperation.STRING_INCLUDES;
     if (this === StringIntrinsic.STARTS_WITH) return IntrinsicOperation.STRING_STARTS_WITH;
+    if (this === StringIntrinsic.REPLACE) return IntrinsicOperation.STRING_REPLACE;
     return IntrinsicOperation.STRING_ENDS_WITH;
   }
 
   signature(arity: number): TypeFunc {
     if (this === StringIntrinsic.TO_LOWER_CASE || this === StringIntrinsic.TO_UPPER_CASE) {
       return new TypeFunc([], TypeString.INSTANCE, false);
+    }
+    if (this === StringIntrinsic.REPLACE) {
+      return new TypeFunc([TypeString.INSTANCE, TypeString.INSTANCE], TypeString.INSTANCE, false);
     }
     const result = this === StringIntrinsic.INDEX_OF || this === StringIntrinsic.LAST_INDEX_OF
       ? TypeNumber.INSTANCE : TypeBoolean.INSTANCE;
@@ -45,6 +50,7 @@ export class StringIntrinsic {
     if (member === 'includes') return StringIntrinsic.INCLUDES;
     if (member === 'startsWith') return StringIntrinsic.STARTS_WITH;
     if (member === 'endsWith') return StringIntrinsic.ENDS_WITH;
+    if (member === 'replace') return StringIntrinsic.REPLACE;
     return null;
   }
 }

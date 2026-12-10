@@ -231,8 +231,19 @@ export function main(): void { observe([1]); }` });
   assert.deepEqual(actual, expected);
 });
 
+test('independent supported operation: replace', () => {
+  const p = project('supported-replace', { 'main.deal': `function observe(x: string): void {
+  console.log(x.replace("a", "b"));
+}
+export function main(): void { observe("a"); }` });
+  const expected = p.collect('jvm', runEntry);
+  const actual = p.collect('arkts', runEntry);
+  assert.equal(expected.status, 0, expected.diagnostics);
+  assert.deepEqual(expected.execution, { status: 0, stdout: 'b\n', stderr: '' });
+  assert.deepEqual(actual, expected);
+});
+
 for (const [name, [type, selector, parameter, value]] of Object.entries({
-  replace: ['string', 'replace("a", "b")', '"a"', 'b'],
   toFixed: ['number', 'toFixed(2)', '1', '1.00'],
 })) test(`independent unsupported operation: ${name}`, () => {
   const p = project(`unsupported-${name}`, { 'main.deal': `function observe(x: ${type}): void {
