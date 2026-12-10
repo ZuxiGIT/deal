@@ -74,9 +74,9 @@ export function generateUi(viewPath: string, viewSource: string, dealPath: strin
 // Use the same external specifiers when compiling the generated source.
 // A complete specifier -> source ID declaration inventory opts into the JVM
 // bridge digest. It may include declarations the generated entry never imports.
-// Session bridges and structured renderer props are independent default-off opt-ins.
-// Structured props use the sibling application import and the exact
-// declaration keys above as pack import targets.
+// Session bridges, structured renderer props and typed events are independent,
+// default-off opt-ins. The latter two use the sibling application import and
+// the exact declaration keys above as pack import targets.
 export class UiGenerationSources {
   readonly sources: Map<string, string>;
   readonly importTargets: Map<string, Map<string, string>>;
@@ -84,14 +84,16 @@ export class UiGenerationSources {
   readonly entryDeclarationSpecifiers: Map<string, string>;
   readonly sessionBridges: boolean;
   readonly structuredRendererProps: boolean;
+  readonly typedEvents: boolean;
   private readonly declarationFiles: Map<string, string> | null;
 
   constructor(sources: Map<string, string>, importTargets: Map<string, Map<string, string>>,
               frameworkModules: Map<string, string>, entryDeclarationSpecifiers: Map<string, string>,
               declarationFiles: Map<string, string> | null = null, sessionBridges: boolean = false,
-              structuredRendererProps: boolean = false) {
+              structuredRendererProps: boolean = false, typedEvents: boolean = false) {
     this.sessionBridges = sessionBridges;
     this.structuredRendererProps = structuredRendererProps;
+    this.typedEvents = typedEvents;
     this.sources = new Map<string, string>(sources);
     this.importTargets = new Map<string, Map<string, string>>();
     importTargets.forEach((targets: Map<string, string>, path: string) => {
@@ -174,8 +176,8 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
   }
   const views = UiParser.parseViews(viewPath, viewSource);
   const pack = UiParser.parsePack(dealPath + '.pack', packSource);
-  if (context.structuredRendererProps) UiRendererProps.validatePackFields(pack);
-  const checked = checkUiModules(viewPath, views, dealPath, dealSource, packSpecifier, pack);
+  if (context.structuredRendererProps || context.typedEvents) UiRendererProps.validatePackFields(pack);
+  const checked = checkUiModules(viewPath, views, dealPath, dealSource, packSpecifier, pack, context.typedEvents);
   const rawFramework = UiDealGenerator.frameworkFromSources(sources, context.frameworkModules);
   // The raw inventory remains authoritative for the UI parser and digest;
   // core checking sees the standard directive-masked text.
@@ -183,7 +185,8 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
   sources.forEach((source: string, path: string) => {
     parserSources.set(path, UiChecker.parserSource(source));
   });
-  if (context.sessionBridges || context.structuredRendererProps) {
+  const strictFramework = context.sessionBridges || context.structuredRendererProps || context.typedEvents;
+  if (strictFramework) {
     // The legacy directive mask is textual: it can also match template text.
     // Require exact raw/parser equality for every selected framework unit.
     context.frameworkModules.forEach((id: string, name: string) => {
@@ -195,7 +198,6 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
   }
   const result = UiCheckedSource.check(parserSources, context.importTargets);
   if (result.context === null) return new CheckedGenerationResult(null, result.diagnostics);
-  const strictFramework = context.sessionBridges || context.structuredRendererProps;
   const framework = strictFramework
     ? UiDealGenerator.frameworkFromCheckedSource(result.context, context.frameworkModules) : rawFramework;
   if (!strictFramework) {
@@ -204,9 +206,9 @@ export function generateUiChecked(viewPath: string, viewSource: string, dealPath
   const declarations = context.schemaDeclarations(result.context);
   const schemaDigest = declarations === null ? null : result.context.schemaDigest(dealPath,
     checked.rootStateType, declarations, checked.metadata.packDigests);
-  const renderer = context.structuredRendererProps ? new UiRendererProps(checked, views, pack, result.context,
+  const renderer = context.structuredRendererProps || context.typedEvents ? new UiRendererProps(checked, views, pack, result.context,
     parserSources, context.importTargets, context.frameworkModules, context.entryDeclarationSpecifiers,
-    './' + UiDealGenerator.moduleName(dealPath)) : null;
+    './' + UiDealGenerator.moduleName(dealPath), context.typedEvents, context.structuredRendererProps) : null;
   const generated = new UiDealGenerator(checked, framework).generateCheckedSession(result.context,
     context.entryDeclarationSpecifiers, schemaDigest, context.sessionBridges ? context.frameworkModules : null, renderer);
   return new CheckedGenerationResult(new GeneratedResult(generated.source,
@@ -221,10 +223,11 @@ function checkUi(viewPath: string, viewSource: string, dealPath: string,
 }
 
 function checkUiModules(viewPath: string, views: ViewModule, dealPath: string,
-                        dealSource: string, packSpecifier: string, pack: PackModule): CheckedProgram {
+                        dealSource: string, packSpecifier: string, pack: PackModule,
+                        typedEvents: boolean = false): CheckedProgram {
   const packs = new Map<string, PackModule>();
   packs.set(packSpecifier, pack);
-  const checker = new UiChecker();
+  const checker = new UiChecker(typedEvents);
   return checker.check(viewPath, views, dealPath,
     checker.parseDeal(dealPath, dealSource), packs);
 }

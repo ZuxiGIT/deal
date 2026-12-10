@@ -6,6 +6,7 @@ import { DealType, TypeArray, TypeBoolean, TypeClass, TypeFunc, TypeNull, TypeNu
   TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 import { checkUiAnnotation } from './checked-annotation';
 import { checkUiExpression, UiCheckedExpressionResult } from './checked-expression';
+import { checkUiEventPayload } from './checked-event-payload';
 import { UiCheckedSource } from './checked-source';
 import { UiDiagnostic } from './diagnostic';
 import { Action, Binary, Call, CheckedProgram, EventContract, Expr, Has, Node, PackModule,
@@ -63,11 +64,41 @@ function scalarFactory(type: DealType): string | null {
   return null;
 }
 
-// Bounded to a single application state scope and ordinary component calls.
-// This neither establishes UI admission nor derives any event payload decoder.
+// One exact signature is shared by the action factory and the JSON decoder.
+export class UiRendererEvent {
+  readonly kind: string;
+  readonly typeText: string | null;
+
+  constructor(kind: string, typeText: string | null) {
+    this.kind = kind;
+    this.typeText = typeText;
+  }
+}
+
+class UiEventProbe {
+  readonly module: string;
+  readonly sources: Map<string, string>;
+  readonly targets: Map<string, Map<string, string>>;
+  readonly type: DealType | null;
+
+  constructor(module: string, sources: Map<string, string>, targets: Map<string, Map<string, string>>, type: DealType | null) {
+    this.module = module;
+    this.sources = sources;
+    this.targets = targets;
+    this.type = type;
+  }
+}
+
+// Checked renderer expressions and event factories share the pack's lexical
+// imports, application state scope and entry type spelling.
 export class UiRendererProps {
   readonly frameworkModules: Map<string, string>;
   readonly stateTypeText: string;
+  readonly typedEvents: boolean;
+  readonly structuredProps: boolean;
+  private readonly appSpecifier: string;
+  private readonly viewImports: UiImport[];
+  private readonly stateType: TypeClass;
   private readonly program: CheckedProgram;
   private readonly checked: UiCheckedSource;
   private readonly sources: Map<string, string>;
@@ -98,7 +129,12 @@ export class UiRendererProps {
 
   constructor(program: CheckedProgram, views: ViewModule, pack: PackModule, checked: UiCheckedSource,
               sources: Map<string, string>, targets: Map<string, Map<string, string>>,
-              frameworkModules: Map<string, string>, entrySpecifiers: Map<string, string>, appSpecifier: string) {
+              frameworkModules: Map<string, string>, entrySpecifiers: Map<string, string>, appSpecifier: string,
+              typedEvents: boolean = false, structuredProps: boolean = true) {
+    this.typedEvents = typedEvents;
+    this.structuredProps = structuredProps;
+    this.appSpecifier = appSpecifier;
+    this.viewImports = views.imports.slice();
     this.program = program;
     this.checked = checked;
     this.pack = pack;
@@ -127,6 +163,10 @@ export class UiRendererProps {
       refuse('Structured renderer props require an exported application state class', root.span);
     }
     this.variables.set(state.name, stateType);
+    this.stateType = stateType;
+    if (typedEvents && /^(payload|bindings|JSON|Object|UiModule_.*)$/.test(state.name)) {
+      refuse('Unsupported typed event state binding: ' + state.name, root.span);
+    }
     this.stateTypeText = 'app.' + stateType.name;
     this.validateNodes(root.nodes);
 
@@ -180,7 +220,7 @@ export class UiRendererProps {
       const component = this.program.components.get(node.name);
       if (component === undefined) throw new Error('Missing checked component: ' + node.name);
       node.arguments_.forEach((value: Expr, name: string) => {
-        if (value instanceof Action) {
+        if (value instanceof Action && !this.typedEvents) {
           for (const contract of component.contracts) {
             if (!(contract instanceof EventContract) || contract.prop !== name || contract.payload === null) continue;
             const payload = contract.payload;
@@ -189,7 +229,7 @@ export class UiRendererProps {
             }
           }
         }
-        this.validateTokens(value);
+        if (this.structuredProps || value instanceof Action) this.validateTokens(value);
       });
       this.validateNodes(node.children);
     }
@@ -210,6 +250,131 @@ export class UiRendererProps {
     } else if (expression instanceof Action) {
       expression.fields.forEach((field: Expr) => this.validateTokens(field));
     }
+  }
+
+  bindEvent(call: Call, name: string, action: Action, expression: (value: Expr) => string,
+            imports: Map<string, string>): UiRendererEvent {
+    const component = this.program.components.get(call.name);
+    const selected = this.pack.components.get(call.name.substring(call.name.lastIndexOf('.') + 1));
+    if (component === undefined || component !== selected) refuse('Missing exact pack component for event', call.span);
+    let event: EventContract | null = null;
+    for (const contract of component.contracts) {
+      if (!(contract instanceof EventContract) || contract.prop !== name) continue;
+      if (event !== null) refuse('Duplicate event contract: ' + name, action.span);
+      event = contract;
+    }
+    if (event === null || (event.payload === null) !== (event.payloadAnnotation === null)) {
+      refuse('Missing authored event payload annotation: ' + name, action.span);
+    }
+    const result = checkUiEventPayload(component.span.file, event.payloadAnnotation, this.packContext, this.sources, this.targets);
+    const payload = result.payload;
+    if (payload === null) {
+      const diagnostic = result.diagnostics.find(d => d.severity === 'error');
+      refuse('Unsupported event payload annotation: ' + (diagnostic === undefined ? name : diagnostic.message), action.span);
+    }
+
+    const dot = action.name.lastIndexOf('.');
+    if (dot >= 0) {
+      const alias = action.name.substring(0, dot);
+      const bindings = this.viewImports.filter((imported: UiImport) => imported.alias === alias);
+      if (bindings.length !== 1 || (bindings[0].specifier !== this.appSpecifier
+          && bindings[0].specifier !== this.appSpecifier + '.deal')) {
+        refuse('Event action must name the exact application declaration: ' + action.name, action.span);
+      }
+    }
+    const actionName = action.name.substring(dot + 1);
+    const update = this.program.updates.get(actionName);
+    const signature = update === undefined ? null : this.checked.handlerSignature(this.program.dealSource, update.name);
+    const actionType = signature?.paramTypes[1];
+    if (signature === null || !(actionType instanceof TypeClass) || actionType.providerModule !== this.program.dealSource
+        || actionType.name !== actionName || !Types.equals(signature, new TypeFunc([this.stateType, actionType], this.stateType, false))) {
+      refuse('Missing exact checked event update signature: ' + actionName, action.span);
+    }
+    const declaration = this.checked.declaration(actionType);
+    if (declaration === null || !declaration.exported) refuse('Missing exact checked event action: ' + actionName, action.span);
+
+    const entryImports = new Map<string, string>();
+    const payloadType = payload.type;
+    const typeText = payloadType === null ? null : this.typeText(payloadType, action.span, entryImports);
+    const probe = this.eventProbe(typeText, payload.kind, entryImports, action.span);
+    if (!Types.equals(probe.type, payloadType)) refuse('Event entry type differs from checked payload', action.span);
+    const variables = new Map<string, DealType>(this.variables);
+    if (payloadType !== null) variables.set('payload', payloadType);
+    action.fields.forEach((value: Expr, field: string) => {
+      const expected = declaration.fields.find(candidate => candidate.name === field);
+      if (expected === undefined) refuse('Missing checked event action field: ' + field, value.span);
+      this.validateEventExpression(value, variables, probe);
+      const fact = this.eventExpression(expression(value), value.span, variables, probe);
+      if (fact.type === null || !Types.isAssignable(fact.type, expected.type)) {
+        throw new UiDiagnostic('UI2031', 'Event expression does not match the checked action field: ' + field,
+          value.span.file, value.span.line, value.span.column, '', '', value.span.endLine, value.span.endColumn);
+      }
+    });
+    entryImports.forEach((specifier: string, alias: string) => {
+      const previous = imports.get(alias);
+      if (previous !== undefined && previous !== specifier) throw new Error('Conflicting nominal alias');
+      imports.set(alias, specifier);
+    });
+    return new UiRendererEvent(payload.kind, typeText);
+  }
+
+  // Check in the same lexical imports as the emitted entry, not in the app's
+  // namespace (which need not import the payload at all). The existing core
+  // checker validates the contextual JSON decoding schema.
+  private eventProbe(typeText: string | null, kind: string, entryImports: Map<string, string>, at: UiSpan): UiEventProbe {
+    let module = this.packContext.substring(0, this.packContext.length - 5) + '-event.deal';
+    while (this.sources.has(module)) module = module.substring(0, module.length - 5) + '_.deal';
+    let source = 'import * as app from ' + quote(this.appSpecifier) + ';\n';
+    const edges = new Map<string, string>([[this.appSpecifier, this.program.dealSource]]);
+    this.entrySpecifiers.forEach((specifier: string, provider: string) => {
+      edges.set(specifier, provider);
+    });
+    entryImports.forEach((specifier: string, alias: string) => {
+      source += 'import * as ' + alias + ' from ' + quote(specifier) + ';\n';
+    });
+    if (typeText !== null) {
+      source += kind === 'json' ? 'export function uiEventType(text: string): ' + typeText + ' { return JSON.parse(text); }\n'
+        : 'export function uiEventType(value: ' + typeText + '): ' + typeText + ' { return value; }\n';
+    }
+    const sources = new Map<string, string>(this.sources);
+    sources.set(module, source);
+    const targets = new Map<string, Map<string, string>>(this.targets);
+    targets.set(module, edges);
+    const result = UiCheckedSource.check(sources, targets);
+    const context = result.context;
+    if (context === null) {
+      const diagnostic = result.diagnostics.find(d => d.severity === 'error');
+      refuse('Unsupported checked event entry: ' + (diagnostic === undefined ? '' : diagnostic.message), at);
+    }
+    const checkedType = context.handlerSignature(module, 'uiEventType')?.returnType ?? null;
+    return new UiEventProbe(module, sources, targets, checkedType);
+  }
+
+  private validateEventExpression(value: Expr, variables: Map<string, DealType>, probe: UiEventProbe): void {
+    if (value instanceof PathExpr) {
+      if (!variables.has(value.parts[0])) refuse('Unknown event expression binding: ' + value.parts[0], value.span);
+    } else if (value instanceof Has) {
+      this.validateEventExpression(value.path, variables, probe);
+      if (this.eventExpression(value.path.parts.join('.'), value.span, variables, probe).selectedFieldOptional !== true) {
+        throw new UiDiagnostic('UI2017', 'has requires an optional final field', value.span.file, value.span.line, value.span.column);
+      }
+    } else if (value instanceof Unary) {
+      this.validateEventExpression(value.operand, variables, probe);
+    } else if (value instanceof Binary) {
+      this.validateEventExpression(value.left, variables, probe);
+      this.validateEventExpression(value.right, variables, probe);
+    } else if (value instanceof Action) {
+      refuse('Nested action is not an event field expression', value.span);
+    }
+  }
+
+  private eventExpression(text: string, at: UiSpan, variables: Map<string, DealType>, probe: UiEventProbe): UiCheckedExpressionResult {
+    const result = checkUiExpression(at.file, text, probe.module, probe.sources, probe.targets, variables);
+    if (result.type === null) {
+      const diagnostic = result.diagnostics.find(d => d.severity === 'error');
+      refuse('Unsupported event expression: ' + (diagnostic === undefined ? text : diagnostic.message), at);
+    }
+    return result;
   }
 
   emit(call: Call, name: string, argument: Expr, local: number, expression: string,

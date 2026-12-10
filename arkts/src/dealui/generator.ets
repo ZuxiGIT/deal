@@ -14,7 +14,7 @@ import { Lexer } from '../lexer/lexer';
 import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
 import { Token as DealToken } from '../lexer/token';
 import { UiCheckedSource } from './checked-source';
-import { UiRendererProps } from './renderer-props';
+import { UiRendererEvent, UiRendererProps } from './renderer-props';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNull, TypeNullable,
   TypeFunc, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 
@@ -22,9 +22,11 @@ export class GeneratedAction {
   readonly action: Action;
   readonly payloadType: TypeRef | null;
   readonly captures: Map<string, TypeRef>;
+  readonly typedEvent: UiRendererEvent | null;
 
   constructor(action: Action, payloadType: TypeRef | null,
-              captures: Map<string, TypeRef>) {
+              captures: Map<string, TypeRef>, typedEvent: UiRendererEvent | null = null) {
+    this.typedEvent = typedEvent;
     this.action = action;
     this.payloadType = payloadType;
     this.captures = new Map<string, TypeRef>(captures);
@@ -617,8 +619,10 @@ export class UiDealGenerator {
           if (argument instanceof Action) {
             const action = argument as Action;
             const slot = this.actionSlot++;
-            const event = this.event(this.program.components.get(call.name) as Component,
-              name);
+            const typedEvent = renderer !== null && renderer.typedEvents
+              ? renderer.bindEvent(call, name, action, (field: Expr) => this.expr(field, app, true), imports) : null;
+            const legacyPayload = typedEvent === null
+              ? this.event(this.program.components.get(call.name) as Component, name).payload : null;
             const captures = new Map<string, TypeRef>();
             scope.forEach((type: TypeRef, binding: string) => {
               let referenced = false;
@@ -631,15 +635,15 @@ export class UiDealGenerator {
                 captures.set(binding, type);
               }
             });
-            this.actions.set(slot, new GeneratedAction(action, event.payload,
-              new Map<string, TypeRef>(captures)));
+            this.actions.set(slot, new GeneratedAction(action, legacyPayload,
+              new Map<string, TypeRef>(captures), typedEvent));
             const names: string[] = [];
             captures.forEach((type: TypeRef, n: string) => {
               names.push(n + ': ' + n);
             });
             value = 'core.boundActionProp("' + name + '", ' + slot + ', {'
               + names.join(', ') + '})';
-          } else if (renderer !== null) {
+          } else if (renderer !== null && renderer.structuredProps) {
             const rendered = renderer.emit(call, name, argument, local, this.expr(argument, app, true), imports);
             this.viewHelpers += rendered.helper;
             value = rendered.value;
@@ -718,7 +722,11 @@ export class UiDealGenerator {
   private generatePayloadTypes(out: (text: string) => void): void {
     this.actions.forEach((generated: GeneratedAction, slot: number) => {
       const payloadType = generated.payloadType;
-      const kind = payloadType === null ? 'none' : UiDealGenerator.simple(payloadType.name);
+      const typed = generated.typedEvent;
+      const kind = typed === null ? (payloadType === null ? 'none' : UiDealGenerator.simple(payloadType.name)) : typed.kind;
+      if (typed !== null && kind === 'json') {
+        out('export function decodePayload_' + slot + '(text: string): ' + typed.typeText + ' { return JSON.parse(text); }\n');
+      }
       out('export function payloadType_' + slot + '(): string { return "' + kind
         + '"; }\n');
     });
@@ -732,7 +740,10 @@ export class UiDealGenerator {
       const id = this.actionIds.get(UiDealGenerator.simple(action.name)) as number;
       const payloadType = generated.payloadType;
       let text = 'export function action_' + slot + '(bindings: Record<string, unknown>';
-      if (payloadType !== null) {
+      const typed = generated.typedEvent;
+      if (typed !== null) {
+        if (typed.typeText !== null) text += ', payload: ' + typed.typeText;
+      } else if (payloadType !== null) {
         text += ', payload: ' + this.dealType(payloadType);
       }
       text += '): UiAction {\n';
@@ -754,7 +765,9 @@ export class UiDealGenerator {
         }
         first = false;
         text += field + ': ';
-        if (this.containsPayload(value)) {
+        if (typed !== null) {
+          text += this.expr(value, app, true);
+        } else if (this.containsPayload(value)) {
           text += this.payloadExpr(value);
         } else {
           text += this.expr(value, UiDealGenerator.moduleName(this.program.dealSource));

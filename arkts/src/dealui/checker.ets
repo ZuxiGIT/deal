@@ -30,6 +30,11 @@ export class UiChecker {
   private collectedDiagnostics: InspectionDiagnostics | null = null;
   private unavailableTypes: Set<string> = new Set<string>();
   private unavailableViews: Set<string> = new Set<string>();
+  private readonly typedEvents: boolean;
+
+  constructor(typedEvents: boolean = false) {
+    this.typedEvents = typedEvents;
+  }
 
   diagnose(viewFile: string, viewModule: ViewModule, dealFile: string,
            deal: DealModule, packs: Map<string, PackModule>,
@@ -811,11 +816,16 @@ export class UiChecker {
       if (event !== null && event.payload !== null) {
         actionScope.set('payload', event.payload);
       }
-      action.fields.forEach((value: Expr, field: string) => {
-        this.checkAssignable(this.typeOf(value, actionScope, deal, packClasses, tokens,
-          aliases, actions, null),
-          (declarationRef.fields.get(field) as UiField).type, value.span);
-      });
+      // Checked generation validates event fields against the exact payload,
+      // lexical scope and action declarations. The lossy UI types cannot
+      // traverse fields of a selected external declaration.
+      if (!this.typedEvents || event === null) {
+        action.fields.forEach((value: Expr, field: string) => {
+          this.checkAssignable(this.typeOf(value, actionScope, deal, packClasses, tokens,
+            aliases, actions, null),
+            (declarationRef.fields.get(field) as UiField).type, value.span);
+        });
+      }
       actions.add(name);
       return UiChecker.primitive('Action');
     }
