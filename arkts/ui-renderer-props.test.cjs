@@ -343,19 +343,192 @@ test('undefined outer values and undefined array elements refuse rather than gue
   assert.throws(() => generate(wrongLayer, { viewSource, packSource }), /Renderer expression does not match the checked pack annotation/);
 });
 
-test('branch and token contexts are explicitly unsupported, even when legacy generation accepts them', () => {
+const embeddingRoot = process.env.DEAL_EMBEDDING_ROOT || path.resolve(__dirname, '../../embedding');
+const platformPack = fs.readFileSync(path.join(embeddingRoot, 'ui/platform.dealui-pack'), 'utf8');
+const platformGraphics = fs.readFileSync(path.join(embeddingRoot, 'api/graphics.d.deal'), 'utf8');
+const guardedApp = 'export class State { labels: string[]; selected: number; flag: boolean; }\n'
+  + 'export function initialState(): State { return {labels:["One","Two"],selected:1,flag:true}; }';
+const select = 'ui.Select(selected: state.selected, labels: state.labels)';
+const emptyColumn = 'ui.Column()';
+function guardedView(condition, yes = select, no = emptyColumn) {
+  return 'import * as app from "./app"; import * as ui from "./surface.dealui-pack";\n'
+    + '// @ui-root\nexport view Main(state: app.State): View {\n'
+    + `  ui.Column() { When(${condition}) { ${yes} } Else { ${no} } }\n}`;
+}
+function platformInputs(application) {
+  const inventory = inputs(application);
+  inventory.targets.get('app.deal').clear();
+  inventory.sources.set('provider/graphics.d.deal', platformGraphics);
+  return inventory;
+}
+
+for (const [name, condition, nullable, selectInElse] of [
+  ['boolean guard', 'state.flag', false, false],
+  ['non-null then arm', 'state.labels !== null', true, false],
+  ['non-null else arm', 'state.labels === null', true, true],
+]) test(`guarded Select labels: ${name} agrees with the frozen JVM`, t => {
+  const application = nullable ? guardedApp.replace('labels: string[]', 'labels: string[] | null') : guardedApp;
+  const viewSource = selectInElse ? guardedView(condition, emptyColumn, select) : guardedView(condition);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-renderer-when-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const fixture = path.join(scratch, 'jvm');
+  fs.mkdirSync(fixture);
+  for (const [file, text] of [['app.deal', application], ['app.dealui', viewSource],
+    ['surface.dealui-pack', platformPack], ['graphics.d.deal', platformGraphics]]) {
+    fs.writeFileSync(path.join(fixture, file), text);
+  }
+  const jvm = compileOracle(scratch);
+  execFileSync('java', ['-cp', jvm, 'UiRendererPropsOracle', fixture, frameworkRoot, 'embedding/graphics', 'graphics.d.deal']);
+  const jvmSource = fs.readFileSync(path.join(fixture, 'generated.deal'), 'utf8');
+  const generated = generate(platformInputs(application), { viewSource, packSource: platformPack, session: true });
+  assert.deepEqual(helperLines(generated.source), helperLines(jvmSource).map(text => text.replaceAll('core.', '')));
+  assert.match(generated.source, /function viewProp\d+_labels\(value: string\[\]\)/);
+  fs.mkdirSync(path.join(fixture, 'ui'));
+  for (const [module, text] of framework) fs.writeFileSync(path.join(fixture, 'ui', module + '.deal'), text);
+  fs.writeFileSync(path.join(fixture, 'deal.json'), JSON.stringify({ languageVersion: '1.6', moduleRoots: ['.'],
+    externals: { 'embedding/graphics': { declaration: 'graphics.d.deal' } } }));
+  const output = path.join(fixture, 'out');
+  execFileSync('java', ['-Ddeal.home=' + path.resolve(__dirname, '..'), '-cp', core, 'deal.Main', 'compile',
+    path.join(fixture, 'generated.deal'), '--backend', 'js', '--output', output], { timeout: 60000 });
+  const externals = { 'embedding/graphics': platformGraphics };
+  installGraphics(output, externals);
+  const entries = [require(path.join(output, 'generated.js')),
+    compileNative(generated, path.join(scratch, 'native'), application, externals)];
+  for (const entry of entries) {
+    const state = entry.bridgeInitialState.$f();
+    const render = () => entry.initial.$f(state, entry.initialStore.$f()).tree.children[0];
+    const displayed = render();
+    assert.equal(displayed.component, 'ui.Select');
+    assert.equal(displayed.structural, `Main/0/0/${selectInElse ? 'else' : 'then'}/0`);
+    assert.deepEqual(Array.from(displayed.props, prop => [prop.name, prop.kind, prop.stringValue, prop.numberValue]), [
+      ['selected', 'number', '', 1], ['labels', 'json', '["One","Two"]', 0],
+    ]);
+    if (nullable) state.labels = null;
+    else state.flag = false;
+    assert.equal(render().component, 'ui.Column');
+  }
+});
+
+const guardedActionApp = guardedApp.replace('flag: boolean;', 'flag: boolean; extra: number | null;')
+  .replace('flag:true', 'flag:true,extra:2') + `
+export class Choose { index: number; }
+// @ui-update
+export function choose(state: State, action: Choose): State {
+  return {labels:state.labels, selected:action.index, flag:state.flag, extra:null};
+}
+`;
+const selectAction = select.replace(/\)$/, ', onChange: action app.Choose {index: payload + state.extra})');
+
+test('guarded Select event uses the checked capture in typed and scalar dispatch, like the frozen JVM', t => {
+  const viewSource = guardedView('state.extra !== null', selectAction);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'deal-renderer-when-action-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const fixture = path.join(scratch, 'jvm');
+  fs.mkdirSync(fixture);
+  for (const [file, text] of [['app.deal', guardedActionApp], ['app.dealui', viewSource],
+    ['surface.dealui-pack', platformPack], ['graphics.d.deal', platformGraphics]]) {
+    fs.writeFileSync(path.join(fixture, file), text);
+  }
+  const jvm = compileOracle(scratch);
+  execFileSync('java', ['-cp', jvm, 'UiRendererPropsOracle', fixture, frameworkRoot, 'embedding/graphics', 'graphics.d.deal']);
+  const capture = /index: \(payload \+ \(state\.extra as number\)\)/;
+  assert.match(fs.readFileSync(path.join(fixture, 'generated.deal'), 'utf8'), capture);
+  fs.mkdirSync(path.join(fixture, 'ui'));
+  for (const [name, text] of framework) fs.writeFileSync(path.join(fixture, 'ui', name + '.deal'), text);
+  fs.writeFileSync(path.join(fixture, 'deal.json'), JSON.stringify({ languageVersion: '1.6', moduleRoots: ['.'],
+    externals: { 'embedding/graphics': { declaration: 'graphics.d.deal' } } }));
+  const output = path.join(fixture, 'out');
+  execFileSync('java', ['-Ddeal.home=' + path.resolve(__dirname, '..'), '-cp', core, 'deal.Main', 'compile',
+    path.join(fixture, 'generated.deal'), '--backend', 'js', '--output', output], { timeout: 60000 });
+  const externals = { 'embedding/graphics': platformGraphics };
+  installGraphics(output, externals);
+
+  function dispatch(entry) {
+    const state = entry.bridgeInitialState.$f();
+    const initial = entry.initial.$f(state, entry.initialStore.$f());
+    const select = initial.tree.children[0];
+    const event = select.props.find(prop => prop.name === 'onChange');
+    assert.equal(event.kind, 'action');
+    const slot = event.actionSlot;
+    assert.equal(entry[`payloadType_${slot}`].$f(), 'number');
+    const action = entry[`action_${slot}`].$f(event.actionBindings, 3);
+    const next = entry.nextState.$f(state, action);
+    const after = entry.transitionFromCandidate.$f(next, initial.tree, initial.store, action);
+    return [select.structural, slot, action.nominal0.index, next.selected, after.tree.children[0].component];
+  }
+  const expected = dispatch(require(path.join(output, 'generated.js')));
+  assert.deepEqual(expected, ['Main/0/0/then/0', 0, 5, 5, 'ui.Column']);
+  for (const typedEvents of [true, false]) {
+    const generated = generate(platformInputs(guardedActionApp), {viewSource, packSource: platformPack, session: true, typedEvents});
+    assert.match(generated.source, capture);
+    assert.deepEqual(dispatch(compileNative(generated, path.join(scratch, typedEvents ? 'typed' : 'scalar'),
+      guardedActionApp, externals)), expected);
+  }
+});
+
+test('guarded Select event facts do not escape into a sibling or the opposite arm', () => {
+  const guarded = guardedView('state.extra !== null', selectAction);
+  const reversed = guardedView('state.extra === null', emptyColumn, selectAction);
+  for (const typedEvents of [true, false]) {
+    const opts = {packSource: platformPack, typedEvents};
+    const narrowed = generate(platformInputs(guardedActionApp), {...opts, viewSource: reversed});
+    assert.match(narrowed.source, /index: \(payload \+ \(state\.extra as number\)\)/);
+    for (const [body, operand] of [
+      [guarded.replace('Else { ui.Column() }', `Else { ${selectAction} }`), 'number and null'],
+      [guarded.replace('Else { ui.Column() }', `Else { ui.Column() } ${selectAction}`), 'number and number | null'],
+    ]) {
+      assert.throws(() => generate(platformInputs(guardedActionApp), {...opts, viewSource: body}),
+        error => error.code === 'UI2053' && error.file === 'app.dealui' && error.line === 4
+          && error.column === body.split('\n')[3].lastIndexOf('+ state.extra') + 1
+          && error.message.includes(operand));
+    }
+  }
+});
+
+test('When rejects boolean[] in UI checking instead of generating an invalid DEAL if', () => {
+  const application = guardedApp.replace('flag: boolean', 'flag: boolean[]').replace('flag:true', 'flag:[true]');
+  const viewSource = guardedView('state.flag');
+  for (const enabled of [false, true]) {
+    assert.throws(() => generate(platformInputs(application), { viewSource, packSource: platformPack, enabled }),
+      error => error.code === 'UI2032' && error.file === 'app.dealui' && error.line === 4
+        && error.column === 22 && error.expected === 'boolean' && error.actual === 'boolean[]');
+  }
+});
+
+test('When rejects nullable booleans and array-valued logical operands', () => {
+  const nullable = guardedApp.replace('flag: boolean', 'flag: boolean | null');
+  const array = guardedApp.replace('flag: boolean', 'flag: boolean[]').replace('flag:true', 'flag:[true]');
+  for (const [application, condition] of [[nullable, 'state.flag'], [array, '!state.flag'], [array, 'true && state.flag']]) {
+    for (const enabled of [false, true]) {
+      assert.throws(() => generate(platformInputs(application), { viewSource: guardedView(condition), packSource: platformPack, enabled }),
+        error => error.code === 'UI2032' && error.file === 'app.dealui' && error.line === 4);
+    }
+  }
+});
+
+test('loops, calls to other views and pack token references remain explicitly unsupported in structured renderer mode', () => {
   const appSource = 'export class State { values: number[]; flag: boolean; }';
   const inventory = inputs(appSource);
   inventory.targets.get('app.deal').clear();
-  const packSource = 'export class Props { values: number[]; } export component Surface(props: Props): View {}';
+  const packSource = 'export class Props { values: number[]; } export class BoxProps {}\n'
+    + 'export component Box(props: BoxProps): View { children optional; } '
+    + 'export component Surface(props: Props): View {}';
   const call = 'ui.Surface(values: state.values)';
-  const branch = view.replace(/ui.Surface\(.*\)/, `When(state.flag) { ${call} } Else { ${call} }`);
-  assert.ok(generate(inventory, { viewSource: branch, packSource, enabled: false }));
-  assert.throws(() => generate(inventory, { viewSource: branch, packSource }), /do not support branches, loops, or calls to other views/);
+  const loop = view.replace(/ui.Surface\(.*\)/,
+    `ui.Box() { ForEach(state.values, value: number, key: value) { ${call} } }`);
+  assert.ok(generate(inventory, { viewSource: loop, packSource, enabled: false }));
+  assert.throws(() => generate(inventory, { viewSource: loop, packSource }),
+    error => error.code === 'UI2053' && /do not support loops or calls to other views/.test(error.message));
+  const helper = view.replace(/ui.Surface\(.*\)/, 'Child(state: state)')
+    + `\nview Child(state: app.State): View { ${call} }`;
+  assert.ok(generate(inventory, { viewSource: helper, packSource, enabled: false }));
+  assert.throws(() => generate(inventory, { viewSource: helper, packSource }),
+    error => error.code === 'UI2053' && /require a single state view/.test(error.message));
   const tokenPack = 'export class Props { value: string; } export token label: string = "text"; export component Surface(props: Props): View {}';
   const tokenView = view.replace(/ui.Surface\(.*\)/, 'ui.Surface(value: ui.label)');
   assert.ok(generate(inventory, { viewSource: tokenView, packSource: tokenPack, enabled: false }));
-  assert.throws(() => generate(inventory, { viewSource: tokenView, packSource: tokenPack }), /do not support pack token references/);
+  assert.throws(() => generate(inventory, { viewSource: tokenView, packSource: tokenPack }),
+    /do not support pack token references/);
 });
 
 test('selected core must export the actual JSON prop factory', () => {

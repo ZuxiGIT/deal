@@ -15,6 +15,9 @@ import { DamagedUiNode } from './parser';
 import { InspectionDiagnostics } from './inspection-diagnostics';
 import { inspectDealSyntax } from './inspect-deal-syntax';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
+import { TypeChecker } from '../checker/type-checker';
+import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNullable, TypeNull } from '../types/types';
+import { UiCheckedExpressionResult, UiExpressionGuard, UiViewFlow, uiExpressionText } from './checked-expression';
 import { Lexer } from '../lexer/lexer';
 import { Parser } from '../parser/parser';
 import {
@@ -31,9 +34,11 @@ export class UiChecker {
   private unavailableTypes: Set<string> = new Set<string>();
   private unavailableViews: Set<string> = new Set<string>();
   private readonly typedEvents: boolean;
+  private readonly flow: UiViewFlow | null;
 
-  constructor(typedEvents: boolean = false) {
+  constructor(typedEvents: boolean = false, flow: UiViewFlow | null = null) {
     this.typedEvents = typedEvents;
+    this.flow = flow;
   }
 
   diagnose(viewFile: string, viewModule: ViewModule, dealFile: string,
@@ -154,6 +159,10 @@ export class UiChecker {
     scope.set(rootRef.parameters[0].name, new TypeRef(stateType, false, false));
     if (this.collectedDiagnostics !== null && this.unavailableViews.has(rootRef.name)) {
       throw new InspectionBlocked();
+    }
+    if (this.flow !== null) {
+      if (views.size !== 1) this.error('UI2053', 'Structured renderer props require a single state view', rootRef.span);
+      this.flow.bind(rootRef.parameters[0].name, stateType);
     }
     const nodes = this.lower(rootRef.nodes, rootRef.name, scope, views, components,
       packClasses, tokens, deal, aliases, reachableActions, new Set<string>(), effects);
@@ -504,7 +513,7 @@ export class UiChecker {
                 packClasses: Map<string, PackClass>, tokens: Map<string, Token>,
                 deal: DealModule, aliases: Map<string, string>,
                 actions: Set<string>, viewStack: Set<string>,
-                effects: Map<string, Handler>): RenderNode[] {
+                effects: Map<string, Handler>, guards: UiExpressionGuard[] = []): RenderNode[] {
     const result: RenderNode[] = [];
     let index = 0;
     for (let i = 0; i < source.length; i++) {
@@ -519,6 +528,7 @@ export class UiChecker {
         const call = node as Call;
         const view = views.get(UiChecker.simple(call.name));
         if (view !== undefined && !components.has(call.name)) {
+          if (this.flow !== null) this.error('UI2053', 'Structured renderer props do not support loops or calls to other views', call.span);
           if (this.collectedDiagnostics !== null && this.unavailableViews.has(view.name)) {
             throw new InspectionBlocked();
           }
@@ -604,8 +614,8 @@ export class UiChecker {
           if (contract instanceof AccessibilityContract) {
             const accessibility = contract as AccessibilityContract;
             if (call.arguments_.has(accessibility.prop)) {
-              this.requireType(this.typeOf(call.arguments_.get(accessibility.prop) as Expr,
-                scope, deal, packClasses, tokens, aliases, actions, null), 'string',
+              this.requireType(this.valueType(call.arguments_.get(accessibility.prop) as Expr,
+                scope, deal, packClasses, tokens, aliases, actions, null, guards), 'string',
                 call.span);
             }
           }
@@ -671,8 +681,8 @@ export class UiChecker {
             this.error('UI2029', 'Unknown prop \'' + key + '\'', argument.span);
           }
           const event = events.get(key);
-          this.checkAssignable(this.typeOf(argument, scope, deal, packClasses, tokens,
-            aliases, actions, event === undefined ? null : event), (field as UiField).type,
+          this.checkAssignable(this.valueType(argument, scope, deal, packClasses, tokens,
+            aliases, actions, event === undefined ? null : event, guards), (field as UiField).type,
             argument.span);
           if (event !== undefined && argument instanceof Action) {
             const boundAction = argument as Action;
@@ -715,7 +725,7 @@ export class UiChecker {
           }
         });
         const loweredChildren = this.lower(call.children, nodeIdentity, scope, views,
-          components, packClasses, tokens, deal, aliases, actions, viewStack, effects);
+          components, packClasses, tokens, deal, aliases, actions, viewStack, effects, guards);
         let childPolicy: ChildrenContract | null = null;
         for (let j = 0; j < componentRef.contracts.length; j++) {
           if (componentRef.contracts[j] instanceof ChildrenContract) {
@@ -730,16 +740,28 @@ export class UiChecker {
           nodeIdentity, call.span));
       } else if (node instanceof When) {
         const when = node as When;
-        this.requireType(this.typeOf(when.condition, scope, deal, packClasses, tokens,
-          aliases, actions, null), 'boolean', when.condition.span);
+        const flow = this.flow;
+        if (flow === null) {
+          this.requireType(this.typeOf(when.condition, scope, deal, packClasses, tokens,
+            aliases, actions, null), 'boolean', when.condition.span);
+        } else {
+          const type = this.checkedValue(when.condition, guards, scope, tokens);
+          if (!(type instanceof TypeBoolean)) {
+            this.booleanMismatch(TypeChecker.typeName(type), when.condition.span);
+          }
+        }
+        const condition = flow === null ? '' : uiExpressionText(when.condition, true);
+        const yes = flow === null ? guards : guards.concat(new UiExpressionGuard(condition, true));
+        const no = flow === null ? guards : guards.concat(new UiExpressionGuard(condition, false));
         result.push(new RenderWhen(when.condition,
           this.lower(when.thenNodes, nodeIdentity + '/then', scope, views, components,
-            packClasses, tokens, deal, aliases, actions, viewStack, effects),
+            packClasses, tokens, deal, aliases, actions, viewStack, effects, yes),
           this.lower(when.elseNodes, nodeIdentity + '/else', scope, views, components,
-            packClasses, tokens, deal, aliases, actions, viewStack, effects),
+            packClasses, tokens, deal, aliases, actions, viewStack, effects, no),
           nodeIdentity, when.span));
       } else {
         const each = node as ForEach;
+        if (this.flow !== null) this.error('UI2053', 'Structured renderer props do not support loops or calls to other views', each.span);
         const array = this.typeOf(each.source, scope, deal, packClasses, tokens,
           aliases, actions, null);
         if (!array.array() || !UiChecker.sameName(array.name, each.item.type.name)) {
@@ -780,10 +802,98 @@ export class UiChecker {
     return result.slice();
   }
 
+  private booleanMismatch(actual: string, span: UiSpan): never {
+    throw new UiDiagnostic('UI2032', 'Operand requires a nonnullable boolean (no implicit coercion): expected boolean, got ' + actual,
+      span.file, span.line, span.column, 'boolean', actual, span.endLine, span.endColumn);
+  }
+
+  private validateFlowBindings(expression: Expr, guards: UiExpressionGuard[],
+                               scope: Map<string, TypeRef>, tokens: Map<string, Token>): void {
+    if (expression instanceof PathExpr) {
+      if (tokens.has(expression.parts.join('.'))) {
+        this.error('UI2053', 'Structured renderer props do not support pack token references', expression.span);
+      }
+      if (!scope.has(expression.parts[0])) this.error('UI2021', 'Unknown path root ' + expression.parts[0], expression.span);
+    } else if (expression instanceof Has) {
+      const fact = this.checkedFact(expression.path, guards, scope, tokens);
+      if (fact.selectedFieldOptional !== true) {
+        this.error('UI2017', 'has requires an optional final field', expression.span);
+      }
+    } else if (expression instanceof Unary) {
+      this.validateFlowBindings(expression.operand, guards, scope, tokens);
+    } else if (expression instanceof Binary) {
+      this.validateFlowBindings(expression.left, guards, scope, tokens);
+      this.validateFlowBindings(expression.right, guards, scope, tokens);
+    } else if (expression instanceof Action) {
+      this.booleanMismatch('Action', expression.span);
+    }
+  }
+
+  private checkedValue(expression: Expr, guards: UiExpressionGuard[], scope: Map<string, TypeRef>,
+                       tokens: Map<string, Token>): DealType {
+    const type = this.checkedFact(expression, guards, scope, tokens).type;
+    if (type === null) throw new Error('Missing checked expression type');
+    return type;
+  }
+
+  private checkedFact(expression: Expr, guards: UiExpressionGuard[], scope: Map<string, TypeRef>,
+                      tokens: Map<string, Token>): UiCheckedExpressionResult {
+    this.validateFlowBindings(expression, guards, scope, tokens);
+    const flow = this.flow;
+    if (flow === null) throw new Error('Missing checked view flow');
+    const fact = flow.check(expression, guards);
+    if (fact.type === null) {
+      const diagnostic = fact.diagnostics.find(d => d.severity === 'error');
+      if (diagnostic === undefined) throw new Error('Missing checked expression diagnostic');
+      let code = 'UI2053';
+      switch (diagnostic.code) {
+        case 'E3006': case 'E3010': code = 'UI2020'; break;
+        case 'E3007': code = 'UI2032'; break;
+        case 'E3003': code = diagnostic.facts.reason === 'access.unsupported-member' ? 'UI2023' : 'UI2022'; break;
+        case 'E3004': code = 'UI2025'; break;
+        case 'E2004': case 'E4002': code = 'UI2024'; break;
+      }
+      const at = expression.span;
+      throw new UiDiagnostic(code, diagnostic.message, at.file, at.line, at.column,
+        diagnostic.facts.expected, diagnostic.facts.actual, at.endLine, at.endColumn);
+    }
+    return fact;
+  }
+
+  private valueType(expression: Expr, scope: Map<string, TypeRef>, deal: DealModule,
+                    packClasses: Map<string, PackClass>, tokens: Map<string, Token>,
+                    aliases: Map<string, string>, actions: Set<string>, event: EventContract | null,
+                    guards: UiExpressionGuard[]): TypeRef {
+    if (this.flow === null || expression instanceof Action) {
+      return this.typeOf(expression, scope, deal, packClasses, tokens, aliases, actions, event, guards);
+    }
+    // Outside branches preserve legacy UI contract checks, while recording the
+    // exact core facts that the renderer will consume.
+    if (guards.length === 0) {
+      const type = this.typeOf(expression, scope, deal, packClasses, tokens, aliases, actions, event);
+      this.validateFlowBindings(expression, guards, scope, tokens);
+      this.flow.check(expression, guards);
+      return type;
+    }
+    return UiChecker.projectType(this.checkedValue(expression, guards, scope, tokens));
+  }
+
+  private static projectType(type: DealType): TypeRef {
+    if (type instanceof TypeNullable) {
+      const inner = UiChecker.projectType(type.inner);
+      return TypeRef.of(inner.name, true, inner.dimensions);
+    }
+    if (type instanceof TypeArray) {
+      const inner = UiChecker.projectType(type.element);
+      return TypeRef.of(inner.name, inner.optional, inner.dimensions + 1);
+    }
+    return new TypeRef(type instanceof TypeClass ? type.name : TypeChecker.typeName(type), type instanceof TypeNull, false);
+  }
+
   private typeOf(expression: Expr, scope: Map<string, TypeRef>, deal: DealModule,
                  packClasses: Map<string, PackClass>, tokens: Map<string, Token>,
                  aliases: Map<string, string>, actions: Set<string>,
-                 event: EventContract | null): TypeRef {
+                 event: EventContract | null, guards: UiExpressionGuard[] = []): TypeRef {
     if (expression instanceof Literal) {
       const literal = expression as Literal;
       return new TypeRef(literal.type, literal.value === null, false);
@@ -816,10 +926,14 @@ export class UiChecker {
       if (event !== null && event.payload !== null) {
         actionScope.set('payload', event.payload);
       }
-      // Checked generation validates event fields against the exact payload,
-      // lexical scope and action declarations. The lossy UI types cannot
-      // traverse fields of a selected external declaration.
-      if (!this.typedEvents || event === null) {
+      // Checked renderer events use the exact event-entry scope, including
+      // the guard facts at each action field occurrence.
+      if (event !== null && (this.typedEvents || this.flow !== null)) {
+        const flow = this.flow;
+        if (flow !== null) {
+          action.fields.forEach((value: Expr) => flow.bindActionField(value, guards));
+        }
+      } else {
         action.fields.forEach((value: Expr, field: string) => {
           this.checkAssignable(this.typeOf(value, actionScope, deal, packClasses, tokens,
             aliases, actions, null),
@@ -1235,9 +1349,10 @@ export class UiChecker {
   }
 
   private requireType(actual: TypeRef, expected: string, span: UiSpan): void {
-    if (actual.name !== expected) {
-      this.error('UI2032', 'Expected ' + expected, span);
+    if (expected === 'boolean' && (actual.array() || actual.optional)) {
+      this.booleanMismatch(actual.name + (actual.array() ? '[]' : '') + (actual.optional ? ' | null' : ''), span);
     }
+    if (actual.name !== expected) this.error('UI2032', 'Expected ' + expected, span);
   }
 
   private static primitive(name: string): TypeRef {

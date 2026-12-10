@@ -5,12 +5,12 @@ import { CanonicalJson } from '../semantic/ir/canonical-json';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeFunc, TypeNull, TypeNullable,
   TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 import { checkUiAnnotation } from './checked-annotation';
-import { checkUiExpression, UiCheckedExpressionResult } from './checked-expression';
+import { checkUiExpression, UiCheckedExpressionResult, UiExpressionGuard, UiViewFlow, uiExpressionText } from './checked-expression';
 import { checkUiEventPayload } from './checked-event-payload';
-import { UiCheckedSource } from './checked-source';
+import { UiCheckedRefinedRead, UiCheckedSource } from './checked-source';
 import { UiDiagnostic } from './diagnostic';
 import { Action, Binary, Call, CheckedProgram, EventContract, Expr, Has, Node, PackModule,
-  PathExpr, UiField, UiImport, UiSpan, Unary, ViewModule } from './model';
+  PathExpr, UiField, UiImport, UiSpan, Unary, ViewModule, When } from './model';
 
 export class UiRendererProp {
   readonly value: string;
@@ -68,10 +68,12 @@ function scalarFactory(type: DealType): string | null {
 export class UiRendererEvent {
   readonly kind: string;
   readonly typeText: string | null;
+  readonly fields: Map<Expr, string>;
 
-  constructor(kind: string, typeText: string | null) {
+  constructor(kind: string, typeText: string | null, fields: Map<Expr, string>) {
     this.kind = kind;
     this.typeText = typeText;
+    this.fields = new Map<Expr, string>(fields);
   }
 }
 
@@ -80,8 +82,11 @@ class UiEventProbe {
   readonly sources: Map<string, string>;
   readonly targets: Map<string, Map<string, string>>;
   readonly type: DealType | null;
+  readonly checked: UiCheckedSource;
 
-  constructor(module: string, sources: Map<string, string>, targets: Map<string, Map<string, string>>, type: DealType | null) {
+  constructor(module: string, sources: Map<string, string>, targets: Map<string, Map<string, string>>,
+              type: DealType | null, checked: UiCheckedSource) {
+    this.checked = checked;
     this.module = module;
     this.sources = sources;
     this.targets = targets;
@@ -108,7 +113,7 @@ export class UiRendererProps {
   private readonly packTokens: DealToken[];
   private readonly entrySpecifiers: Map<string, string>;
   private readonly variables = new Map<string, DealType>();
-  private readonly expressions = new Map<string, UiCheckedExpressionResult>();
+  private readonly flow: UiViewFlow | null;
   private readonly annotations = new Map<UiField, DealType>();
 
   // The legacy parser retains duplicate fields. Reject them before the UI
@@ -130,7 +135,8 @@ export class UiRendererProps {
   constructor(program: CheckedProgram, views: ViewModule, pack: PackModule, checked: UiCheckedSource,
               sources: Map<string, string>, targets: Map<string, Map<string, string>>,
               frameworkModules: Map<string, string>, entrySpecifiers: Map<string, string>, appSpecifier: string,
-              typedEvents: boolean = false, structuredProps: boolean = true) {
+              typedEvents: boolean = false, structuredProps: boolean = true, flow: UiViewFlow | null = null) {
+    this.flow = flow;
     this.typedEvents = typedEvents;
     this.structuredProps = structuredProps;
     this.appSpecifier = appSpecifier;
@@ -214,8 +220,14 @@ export class UiRendererProps {
 
   private validateNodes(nodes: Node[]): void {
     for (const node of nodes) {
+      if (this.structuredProps && node instanceof When) {
+        this.validateNodes(node.thenNodes);
+        this.validateNodes(node.elseNodes);
+        continue;
+      }
       if (!(node instanceof Call) || !this.program.components.has(node.name)) {
-        refuse('Structured renderer props do not support branches, loops, or calls to other views', node.span);
+        refuse(this.structuredProps ? 'Structured renderer props do not support loops or calls to other views'
+          : 'Structured renderer props do not support branches, loops, or calls to other views', node.span);
       }
       const component = this.program.components.get(node.name);
       if (component === undefined) throw new Error('Missing checked component: ' + node.name);
@@ -252,8 +264,7 @@ export class UiRendererProps {
     }
   }
 
-  bindEvent(call: Call, name: string, action: Action, expression: (value: Expr) => string,
-            imports: Map<string, string>): UiRendererEvent {
+  bindEvent(call: Call, name: string, action: Action, imports: Map<string, string>): UiRendererEvent {
     const component = this.program.components.get(call.name);
     const selected = this.pack.components.get(call.name.substring(call.name.lastIndexOf('.') + 1));
     if (component === undefined || component !== selected) refuse('Missing exact pack component for event', call.span);
@@ -293,29 +304,42 @@ export class UiRendererProps {
     const declaration = this.checked.declaration(actionType);
     if (declaration === null || !declaration.exported) refuse('Missing exact checked event action: ' + actionName, action.span);
 
+    if (!this.typedEvents && payload.kind === 'json') {
+      refuse('Structured renderer props do not support this event payload', action.span);
+    }
     const entryImports = new Map<string, string>();
     const payloadType = payload.type;
     const typeText = payloadType === null ? null : this.typeText(payloadType, action.span, entryImports);
     const probe = this.eventProbe(typeText, payload.kind, entryImports, action.span);
     if (!Types.equals(probe.type, payloadType)) refuse('Event entry type differs from checked payload', action.span);
     const variables = new Map<string, DealType>(this.variables);
+    if (variables.has('payload') || variables.has('bindings')) {
+      refuse('Unsupported event state binding', action.span);
+    }
     if (payloadType !== null) variables.set('payload', payloadType);
+    const fields = new Map<Expr, string>();
+    const flow = this.flow;
     action.fields.forEach((value: Expr, field: string) => {
       const expected = declaration.fields.find(candidate => candidate.name === field);
       if (expected === undefined) refuse('Missing checked event action field: ' + field, value.span);
-      this.validateEventExpression(value, variables, probe);
-      const fact = this.eventExpression(expression(value), value.span, variables, probe);
-      if (fact.type === null || !Types.isAssignable(fact.type, expected.type)) {
+      const guards = flow === null ? [] : flow.actionFieldGuards(value);
+      this.validateEventExpression(value, variables, probe, guards);
+      const text = uiExpressionText(value, true);
+      const fact = flow === null ? this.eventExpression(text, value.span, variables, probe, guards)
+        : flow.checkActionField(value, probe.module, probe.sources, probe.targets, variables, probe.checked);
+      if (fact.type === null) this.refuseEventExpression(fact, text, value.span);
+      if (!Types.isAssignable(fact.type, expected.type)) {
         throw new UiDiagnostic('UI2031', 'Event expression does not match the checked action field: ' + field,
           value.span.file, value.span.line, value.span.column, '', '', value.span.endLine, value.span.endColumn);
       }
+      fields.set(value, flow === null ? text : this.renderReads(text, value.span, fact, imports));
     });
     entryImports.forEach((specifier: string, alias: string) => {
       const previous = imports.get(alias);
       if (previous !== undefined && previous !== specifier) throw new Error('Conflicting nominal alias');
       imports.set(alias, specifier);
     });
-    return new UiRendererEvent(payload.kind, typeText);
+    return new UiRendererEvent(payload.kind, typeText, fields);
   }
 
   // Check in the same lexical imports as the emitted entry, not in the app's
@@ -347,44 +371,44 @@ export class UiRendererProps {
       refuse('Unsupported checked event entry: ' + (diagnostic === undefined ? '' : diagnostic.message), at);
     }
     const checkedType = context.handlerSignature(module, 'uiEventType')?.returnType ?? null;
-    return new UiEventProbe(module, sources, targets, checkedType);
+    return new UiEventProbe(module, sources, targets, checkedType, context);
   }
 
-  private validateEventExpression(value: Expr, variables: Map<string, DealType>, probe: UiEventProbe): void {
+  private validateEventExpression(value: Expr, variables: Map<string, DealType>, probe: UiEventProbe,
+                                  guards: UiExpressionGuard[]): void {
     if (value instanceof PathExpr) {
       if (!variables.has(value.parts[0])) refuse('Unknown event expression binding: ' + value.parts[0], value.span);
     } else if (value instanceof Has) {
-      this.validateEventExpression(value.path, variables, probe);
-      if (this.eventExpression(value.path.parts.join('.'), value.span, variables, probe).selectedFieldOptional !== true) {
+      this.validateEventExpression(value.path, variables, probe, guards);
+      if (this.eventExpression(value.path.parts.join('.'), value.span, variables, probe, guards).selectedFieldOptional !== true) {
         throw new UiDiagnostic('UI2017', 'has requires an optional final field', value.span.file, value.span.line, value.span.column);
       }
     } else if (value instanceof Unary) {
-      this.validateEventExpression(value.operand, variables, probe);
+      this.validateEventExpression(value.operand, variables, probe, guards);
     } else if (value instanceof Binary) {
-      this.validateEventExpression(value.left, variables, probe);
-      this.validateEventExpression(value.right, variables, probe);
+      this.validateEventExpression(value.left, variables, probe, guards);
+      this.validateEventExpression(value.right, variables, probe, guards);
     } else if (value instanceof Action) {
       refuse('Nested action is not an event field expression', value.span);
     }
   }
 
-  private eventExpression(text: string, at: UiSpan, variables: Map<string, DealType>, probe: UiEventProbe): UiCheckedExpressionResult {
-    const result = checkUiExpression(at.file, text, probe.module, probe.sources, probe.targets, variables);
-    if (result.type === null) {
-      const diagnostic = result.diagnostics.find(d => d.severity === 'error');
-      refuse('Unsupported event expression: ' + (diagnostic === undefined ? text : diagnostic.message), at);
-    }
-    return result;
+  private eventExpression(text: string, at: UiSpan, variables: Map<string, DealType>, probe: UiEventProbe,
+                          guards: UiExpressionGuard[]): UiCheckedExpressionResult {
+    const fact = checkUiExpression(at.file, text, probe.module, probe.sources, probe.targets, variables, guards);
+    if (fact.type === null) this.refuseEventExpression(fact, text, at);
+    return fact;
+  }
+
+  private refuseEventExpression(fact: UiCheckedExpressionResult, text: string, at: UiSpan): never {
+    const diagnostic = fact.diagnostics.find(d => d.severity === 'error');
+    return refuse('Unsupported event expression: ' + (diagnostic === undefined ? text : diagnostic.message), at);
   }
 
   emit(call: Call, name: string, argument: Expr, local: number, expression: string,
        imports: Map<string, string>): UiRendererProp {
-    let fact = this.expressions.get(expression);
-    if (fact === undefined) {
-      fact = checkUiExpression(argument.span.file, expression, this.program.dealSource,
-        this.sources, this.targets, this.variables);
-      this.expressions.set(expression, fact);
-    }
+    const fact = this.flow?.recorded(argument);
+    if (fact === undefined) throw new Error('Missing checked renderer expression occurrence');
     const type = fact.type;
     if (type === null) {
       const diagnostic = fact.diagnostics.find(d => d.severity === 'error');
@@ -398,15 +422,41 @@ export class UiRendererProps {
       throw new UiDiagnostic('UI2031', 'Renderer expression does not match the checked pack annotation',
         argument.span.file, argument.span.line, argument.span.column, '', '', argument.span.endLine, argument.span.endColumn);
     }
+    const rendered = this.renderReads(expression, argument.span, fact, imports);
     const factory = scalarFactory(type);
-    if (factory !== null) return new UiRendererProp('core.' + factory + '(' + quote(name) + ', ' + expression + ')');
+    if (factory !== null) return new UiRendererProp('core.' + factory + '(' + quote(name) + ', ' + rendered + ')');
     this.requireJsonProp(argument.span);
     const helper = 'viewProp' + local + '_' + name;
     const signature = 'function ' + helper + '(value: ' + this.typeText(type, argument.span, imports) + '): core.Prop {\n';
     const guard = type instanceof TypeUnknown
       ? '  if (value === undefined) { throw {name: "UI3005", message: "Renderer props cannot encode undefined"}; }\n' : '';
-    return new UiRendererProp(helper + '(' + expression + ')', signature + guard
+    return new UiRendererProp(helper + '(' + rendered + ')', signature + guard
       + '  return core.jsonProp(' + quote(name) + ', JSON.stringify(value) as string);\n}\n');
+  }
+
+  condition(expression: Expr, text: string, imports: Map<string, string>): string {
+    if (!this.structuredProps) return text;
+    const fact = this.flow?.recorded(expression);
+    if (fact === undefined || !(fact.type instanceof TypeBoolean)) {
+      throw new Error('Missing checked renderer condition occurrence');
+    }
+    return this.renderReads(text, expression.span, fact, imports);
+  }
+
+  private renderReads(text: string, at: UiSpan, fact: UiCheckedExpressionResult,
+                      imports: Map<string, string>): string {
+    let rendered = text;
+    let boundary = text.length;
+    const reads = fact.refinedReads.slice().sort((a: UiCheckedRefinedRead, b: UiCheckedRefinedRead) => b.start - a.start);
+    for (const read of reads) {
+      if (read.start < 0 || read.end > boundary || read.start >= read.end) {
+        throw new Error('Invalid checked renderer read range');
+      }
+      rendered = rendered.substring(0, read.start) + '(' + rendered.substring(read.start, read.end)
+        + ' as ' + this.typeText(read.type, at, imports) + ')' + rendered.substring(read.end);
+      boundary = read.start;
+    }
+    return rendered;
   }
 
   private requireJsonProp(at: UiSpan): void {
@@ -451,7 +501,11 @@ export class UiRendererProps {
       return (type.element instanceof TypeNullable || (type.element instanceof TypeArray && type.element.readonly)
         ? '(' + element + ')' : element) + '[]';
     }
-    if (type instanceof TypeNullable) return this.typeText(type.inner, at, imports) + ' | null';
+    if (type instanceof TypeNullable) {
+      return this.typeText(type.inner, at, imports) + (type.admitsNull ? ' | null' : '')
+        + (type.admitsUndefined ? ' | undefined' : '');
+    }
+    if (type instanceof TypeUndefined) return 'undefined';
     if (type instanceof TypeClass) {
       const provider = type.providerModule;
       if (provider === null && type.name === 'Error') return 'Error';

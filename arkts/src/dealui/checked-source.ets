@@ -1,5 +1,5 @@
 import { ClassDeclaration, ClassField, ExportDeclaration, FunctionDeclaration, IdentifierExpr, ImportDeclaration,
-  MemberAccessExpr, ProgramNode, ReturnStatement, Span } from '../ast/nodes';
+  ElseBlockBranch, IfStatement, MemberAccessExpr, ProgramNode, ReturnStatement, Span } from '../ast/nodes';
 import { ClassSymbol, FunctionSymbol, ModuleSymbol, VariableSymbol } from '../checker/symbols';
 import { bridgeSchemaDigest } from './bridge-schema';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
@@ -38,14 +38,29 @@ function copyType(type: DealType): DealType {
   return type;
 }
 
+// A copied read fact at an offset within the translated expression.
+export class UiCheckedRefinedRead {
+  readonly start: number;
+  readonly end: number;
+  readonly type: DealType;
+
+  constructor(start: number, end: number, type: DealType) {
+    this.start = start;
+    this.end = end;
+    this.type = copyType(type);
+  }
+}
+
 // A copied expression fact, without publishing the checker-owned occurrence.
 export class UiCheckedExpressionFact {
   readonly type: DealType;
   readonly selectedFieldOptional: boolean | null;
+  readonly refinedReads: UiCheckedRefinedRead[];
 
-  constructor(type: DealType, selectedFieldOptional: boolean | null) {
+  constructor(type: DealType, selectedFieldOptional: boolean | null, refinedReads: UiCheckedRefinedRead[]) {
     this.type = copyType(type);
     this.selectedFieldOptional = selectedFieldOptional;
+    this.refinedReads = refinedReads.slice();
   }
 }
 
@@ -269,7 +284,8 @@ export class UiCheckedSource {
   // Select the exact return operand, not the probe's unknown signature result
   // or a child expression. Check both the hoisted signature and parameter
   // bindings: a parameter can affect lexical resolution of later annotations.
-  expressionProbe(module: string, name: string, variables: Map<string, DealType>): UiCheckedExpressionFact {
+  expressionProbe(module: string, name: string, variables: Map<string, DealType>,
+                  branches: boolean[], start: number, end: number): UiCheckedExpressionFact {
     const checked = this.registry.checkedResultOf(module);
     const statements = this.registry.programOf(module).statements;
     const declaration = statements[statements.length - 1];
@@ -290,8 +306,17 @@ export class UiCheckedSource {
         throw new Error('Checked expression probe scope differs: ' + param.name);
       }
     }
-    const statement = declaration.body.statements[0];
-    if (!(statement instanceof ReturnStatement) || statement.expr === null) {
+    let body = declaration.body;
+    for (const matching of branches) {
+      const branch = body.statements[0];
+      if (body.statements.length !== 1 || !(branch instanceof IfStatement)
+          || !(branch.elseBranch instanceof ElseBlockBranch)) {
+        throw new Error('Missing checked expression branch: ' + module);
+      }
+      body = matching ? branch.thenBlock : branch.elseBranch.value;
+    }
+    const statement = body.statements[0];
+    if (body.statements.length !== 1 || !(statement instanceof ReturnStatement) || statement.expr === null) {
       throw new Error('Missing checked expression operand: ' + module);
     }
     const expression = statement.expr;
@@ -300,7 +325,20 @@ export class UiCheckedSource {
       throw new Error('Missing checked expression type: ' + module);
     }
     const member = expression instanceof MemberAccessExpr ? checked.selections.members.get(expression) : undefined;
-    return new UiCheckedExpressionFact(type, member instanceof ClassField ? member.optional : null);
+    const reads: UiCheckedRefinedRead[] = [];
+    for (const read of checked.narrowedReads) {
+      const span = read.span;
+      if (span.startScalarOffset < start || span.endScalarOffset > end) continue;
+      const refined = checked.typeMap.get(read);
+      if (refined === undefined) throw new Error('Missing checked refined read');
+      reads.push(new UiCheckedRefinedRead(span.startScalarOffset - start, span.endScalarOffset - start, refined));
+    }
+    return new UiCheckedExpressionFact(type, member instanceof ClassField ? member.optional : null, reads);
+  }
+
+  localClass(module: string, name: string): TypeClass | null {
+    const symbol = this.registry.checkedResultOf(module).symbolTable.resolveLocal(name);
+    return symbol instanceof ClassSymbol ? copyClass(symbol.classType()) : null;
   }
 
   declaration(type: TypeClass): UiCheckedClass | null {

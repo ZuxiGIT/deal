@@ -15,6 +15,7 @@ import { ScanStatus, TemplateScanner } from '../lexer/template-scanner';
 import { Token as DealToken } from '../lexer/token';
 import { UiCheckedSource } from './checked-source';
 import { UiRendererEvent, UiRendererProps } from './renderer-props';
+import { uiExpressionText } from './checked-expression';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeNull, TypeNullable,
   TypeFunc, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown, Types } from '../types/types';
 
@@ -619,8 +620,8 @@ export class UiDealGenerator {
           if (argument instanceof Action) {
             const action = argument as Action;
             const slot = this.actionSlot++;
-            const typedEvent = renderer !== null && renderer.typedEvents
-              ? renderer.bindEvent(call, name, action, (field: Expr) => this.expr(field, app, true), imports) : null;
+            const typedEvent = renderer !== null && (renderer.typedEvents || renderer.structuredProps)
+              ? renderer.bindEvent(call, name, action, imports) : null;
             const legacyPayload = typedEvent === null
               ? this.event(this.program.components.get(call.name) as Component, name).payload : null;
             const captures = new Map<string, TypeRef>();
@@ -695,7 +696,9 @@ export class UiDealGenerator {
           + structural + '", ' + key + ', ' + props + ', ' + children + ');\n');
       } else if (node instanceof When) {
         const when = node as When;
-        out(pad + 'if (' + this.expr(when.condition, app) + ') {\n');
+        const condition = this.expr(when.condition, app, renderer !== null && renderer.structuredProps);
+        const rendered = renderer === null ? condition : renderer.condition(when.condition, condition, imports);
+        out(pad + 'if (' + rendered + ') {\n');
         this.emitNodes(when.thenNodes, target, structural + '/then', key, app, indent + 1,
           scope, out, renderer, imports);
         out(pad + '} else {\n');
@@ -766,7 +769,9 @@ export class UiDealGenerator {
         first = false;
         text += field + ': ';
         if (typed !== null) {
-          text += this.expr(value, app, true);
+          const checked = typed.fields.get(value);
+          if (checked === undefined) throw new Error('Missing checked action field emission');
+          text += checked;
         } else if (this.containsPayload(value)) {
           text += this.payloadExpr(value);
         } else {
@@ -980,37 +985,7 @@ export class UiDealGenerator {
   }
 
   private expr(expression: Expr, app: string, checkedRenderer: boolean = false): string {
-    if (expression instanceof Literal) {
-      const literal = expression as Literal;
-      if (literal.value === null) {
-        return 'null';
-      }
-      if (checkedRenderer && typeof literal.value === 'boolean') {
-        return literal.value ? 'true' : 'false';
-      }
-      if (typeof literal.value === 'string') {
-        return UiDealGenerator.quote(literal.value as string);
-      }
-      return UiDealGenerator.doubleText(literal.value as number);
-    }
-    if (expression instanceof PathExpr) {
-      return (expression as PathExpr).parts.join('.');
-    }
-    if (expression instanceof Has) {
-      const parts = (expression as Has).path.parts;
-      return 'Object.hasOwn(' + parts.slice(0, parts.length - 1).join('.')
-        + ', ' + UiDealGenerator.quote(parts[parts.length - 1]) + ')';
-    }
-    if (expression instanceof Unary) {
-      const unary = expression as Unary;
-      return unary.operator + '(' + this.expr(unary.operand, app, checkedRenderer) + ')';
-    }
-    if (expression instanceof Binary) {
-      const binary = expression as Binary;
-      return '(' + this.expr(binary.left, app, checkedRenderer) + ' ' + binary.operator + ' '
-        + this.expr(binary.right, app, checkedRenderer) + ')';
-    }
-    throw new Error('Action expression is not a value expression');
+    return uiExpressionText(expression, checkedRenderer);
   }
 
   private event(component: Component, prop: string): EventContract {
@@ -1126,13 +1101,6 @@ export class UiDealGenerator {
     // Canonical JSON string spellings are valid DEAL string literals and retain
     // the decoded UTF-16 units (including lone surrogates) on reparse.
     return CanonicalJson.serializeText(CanonicalJson.str(value));
-  }
-
-  static doubleText(value: number): string {
-    if (Number.isInteger(value)) {
-      return value + '.0';
-    }
-    return String(value);
   }
 
   static repeat(text: string, count: number): string {
