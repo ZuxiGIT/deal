@@ -2126,6 +2126,19 @@ export class ModuleLowerer {
       decl.span, FailurePolicyId.NO_DEAL_FAILURE);
   }
 
+  private static extendsFunctionArity(source: DescFunc, target: DescFunc): boolean {
+    if (source.isAsync !== target.isAsync || source.paramTypes.length >= target.paramTypes.length
+        || source.returnType.canonicalSpecText() !== target.returnType.canonicalSpecText()) {
+      return false;
+    }
+    for (let i = 0; i < source.paramTypes.length; i++) {
+      if (source.paramTypes[i].canonicalSpecText() !== target.paramTypes[i].canonicalSpecText()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private emitFunctionAdapt(source: AdaptValueRef, sourceSignature: DescFunc,
                             targetSignature: DescFunc, span: Span): ValueId {
     const result = this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
@@ -2419,11 +2432,22 @@ export class ModuleLowerer {
     }
     const providedFields: ProvidedField[] = [];
     const providedValues = new Map<string, ValueId>();
-    for (let i = 0; i < literal.properties.length; i++) {
-      const property = literal.properties[i];
-      const value = this.lowerExpressionCore(property.value, null);
-      providedFields.push(new ProvidedField(property.name as string, value));
-      providedValues.set(property.name as string, value);
+    const fieldDescriptors = new Map<string, RuntimeDescriptor>();
+    for (const field of layout.fields) {
+      fieldDescriptors.set(field.name, field.descriptor);
+    }
+    for (const property of literal.properties) {
+      const name = property.name as string;
+      const target = fieldDescriptors.get(name);
+      let value = this.lowerExpressionCore(property.value, null);
+      if ((this.shapeMapAnalysis || this.fullProgram) && target instanceof DescFunc) {
+        const source = ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(property.value));
+        if (source instanceof DescFunc && ModuleLowerer.extendsFunctionArity(source, target)) {
+          value = this.emitFunctionAdapt(new AdaptValueRef(value), source, target, property.value.span);
+        }
+      }
+      providedFields.push(new ProvidedField(name, value));
+      providedValues.set(name, value);
     }
     const result = slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0);
     const anchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
