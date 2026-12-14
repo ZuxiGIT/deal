@@ -3469,6 +3469,21 @@ export class ModuleLowerer {
 
   private lowerParameterArgument(call: CallExpr, index: number, asCallArgument: boolean): ValueId {
     const argument = call.args[index];
+    const calleeType = this.checkedType(call.callee);
+    if ((this.shapeMapAnalysis || this.fullProgram) && calleeType instanceof TypeFunc) {
+      const signature = ContainerPayloadDescriptors.resultDescriptorOf(calleeType) as DescFunc;
+      const target = signature.paramTypes[index];
+      const sourceType = this.checkedType(argument);
+      const targetType = calleeType.paramTypes[index];
+      if (target !== undefined && target instanceof DescFunc && targetType instanceof TypeFunc
+          && sourceType instanceof TypeFunc && !Types.equals(sourceType, targetType)
+          && Types.isAssignableFunc(sourceType, targetType)) {
+        const source = ContainerPayloadDescriptors.resultDescriptorOf(sourceType) as DescFunc;
+        const original = asCallArgument ? this.lowerCallArgument(argument)
+          : this.lowerExpressionCore(argument, null);
+        return this.emitFunctionAdapt(new AdaptValueRef(original), source, target, argument.span);
+      }
+    }
     return asCallArgument ? this.lowerCallArgument(argument) : this.lowerExpressionCore(argument, null);
   }
 
@@ -4313,7 +4328,8 @@ export class ModuleLowerer {
       new BindingAllocPayload(saved, this.currentBlock(), true, BindingCellKind.DIRECT, 0),
       call.span, FailurePolicyId.NO_DEAL_FAILURE);
     const expression = call.args[0];
-    let value = this.lowerParameterArgument(call, 0, true);
+    // The element boundary below owns the adapter, not general call lowering.
+    let value = this.lowerCallArgument(expression);
     const sourceSignature = this.valueDescriptorOf(this.checkedType(expression));
     if (sourceSignature instanceof DescFunc && descriptor.element instanceof DescFunc
         && sourceSignature.canonicalSpecText() !== descriptor.element.canonicalSpecText()) {
@@ -5099,10 +5115,27 @@ export class ModuleLowerer {
     let containerOp: OpId;
     let valueOp: OpId;
     let commitOp: OpId;
+    let originalRhs: ValueId;
+    let rhsOp: OpId | null = null;
+    let adapterOp: OpId | null = null;
     try {
       const container = this.lowerOperand(access.obj, null);
       containerOp = this.chainChildOp(container);
-      value = this.lowerExpressionCore(assignment.value, slot);
+      originalRhs = this.lowerExpressionCore(assignment.value, slot);
+      const sourceType = this.checkedType(assignment.value);
+      const targetType = this.checkedType(access);
+      if (this.classCore && (this.shapeMapAnalysis || this.fullProgram)
+          && declaredDescriptor instanceof DescFunc && sourceType instanceof TypeFunc
+          && targetType instanceof TypeFunc && !Types.equals(sourceType, targetType)
+          && Types.isAssignableFunc(sourceType, targetType)) {
+        const source = ContainerPayloadDescriptors.resultDescriptorOf(sourceType) as DescFunc;
+        value = this.emitFunctionAdapt(new AdaptValueRef(originalRhs), source,
+          declaredDescriptor, assignment.value.span);
+        adapterOp = this.chainChildOp(value);
+        rhsOp = this.chainChildOp(originalRhs);
+      } else {
+        value = originalRhs;
+      }
       valueOp = this.chainChildOp(value);
       commitOp = this.emitNullOp(SemanticOpKind.FIELD_WRITE,
         new FieldWritePayload(container, classId, access.field, value, null),
@@ -5126,10 +5159,11 @@ export class ModuleLowerer {
     const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
       SourceOriginKind.USER, anchor, this.currentParent());
     this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
-      new AssignPayload(AssignTargetKind.CLASS_FIELD, [containerOp, valueOp, commitOp]),
-      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      new AssignPayload(AssignTargetKind.CLASS_FIELD, adapterOp !== null && rhsOp !== null
+        ? [containerOp, rhsOp, adapterOp, commitOp] : [containerOp, valueOp, commitOp]),
+      originalRhs, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
       FailurePolicyId.NO_DEAL_FAILURE, origin));
-    return value;
+    return originalRhs;
   }
 
   private lowerArrayIndexAssign(assignment: AssignmentExpr, index: IndexExpr,
@@ -5145,12 +5179,29 @@ export class ModuleLowerer {
     let normalizeOp: OpId;
     let boundaryOp: OpId;
     let commitOp: OpId;
+    let originalRhs: ValueId;
+    let rhsOp: OpId | null = null;
+    let adapterOp: OpId | null = null;
     try {
       const container = this.lowerOperand(index.array, null);
       containerOp = this.chainChildOp(container);
       const key = this.lowerOperand(index.index, null);
       keyOp = this.chainChildOp(key);
-      value = this.lowerExpressionCore(assignment.value, slot);
+      originalRhs = this.lowerExpressionCore(assignment.value, slot);
+      const sourceType = this.checkedType(assignment.value);
+      const targetType = arrayType.element;
+      if ((this.shapeMapAnalysis || this.fullProgram) && elementDescriptor instanceof DescFunc
+          && sourceType instanceof TypeFunc && targetType instanceof TypeFunc
+          && !Types.equals(sourceType, targetType)
+          && Types.isAssignableFunc(sourceType, targetType)) {
+        const source = ContainerPayloadDescriptors.resultDescriptorOf(sourceType) as DescFunc;
+        value = this.emitFunctionAdapt(new AdaptValueRef(originalRhs), source,
+          elementDescriptor, assignment.value.span);
+        adapterOp = this.chainChildOp(value);
+        rhsOp = this.chainChildOp(originalRhs);
+      } else {
+        value = originalRhs;
+      }
       valueOp = this.chainChildOp(value);
       const length = this.emitChainChildOp(SemanticOpKind.ARRAY_LENGTH,
         new ArrayLengthPayload(container), index.span,
@@ -5178,11 +5229,12 @@ export class ModuleLowerer {
     const origin = new SourceOrigin(this.sourceId, this.toSourceSpan(assignment.span),
       SourceOriginKind.USER, anchor, this.currentParent());
     this.emit(this.buildOpWith(chainOpId, SemanticOpKind.ASSIGN,
-      new AssignPayload(AssignTargetKind.ARRAY_SLOT,
-        [containerOp, keyOp, valueOp, lengthOp, normalizeOp, boundaryOp, commitOp]),
-      value, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
+      new AssignPayload(AssignTargetKind.ARRAY_SLOT, adapterOp !== null && rhsOp !== null
+        ? [containerOp, keyOp, rhsOp, adapterOp, lengthOp, normalizeOp, boundaryOp, commitOp]
+        : [containerOp, keyOp, valueOp, lengthOp, normalizeOp, boundaryOp, commitOp]),
+      originalRhs, this.valueDescriptorOf(this.checkedType(assignment)), [], [],
       FailurePolicyId.NO_DEAL_FAILURE, origin));
-    return value;
+    return originalRhs;
   }
 
   private lowerTableMemberAssign(assignment: AssignmentExpr, access: MemberAccessExpr,

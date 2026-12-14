@@ -46,6 +46,15 @@ export function main(): void { console.log(String(double(3))); }`,
 export function main(): void {
   console.log(String(apply(function(x: number): number { return x + 1; })));
 }`,
+  'inline-higher-order-arity-adapter': `function apply(f: (x: number, y: number) => number): number { return f(1, 99); }
+export function main(): void {
+  console.log(String(apply(function(x: number): number { return x + 1; })));
+}`,
+  'nested-array-store-arity-adapter': `export function main(): void {
+  const callbacks: ((x: number, y: number) => number)[] = [];
+  callbacks[0] = function(x: number): number { return x + 1; };
+  console.log(String(callbacks[0](2, 99)));
+}`,
   'recursive-initializer': `export function main(): void {
   const factorial: (n: number) => number = function(n: number): number {
     if (n === 0) { return 1; }
