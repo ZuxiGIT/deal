@@ -99,6 +99,26 @@ function strictUtf8Decode(bytes) {
   return { text: text, malformedOffset: -1, malformedLength: 0, malformed: false };
 }
 
+// Files.readString uses OpenJDK's UTF-8 String decoder, not the manifest's
+// REPORT-mode CharsetDecoder. Both stop at the same invalid candidate, but
+// the String decoder counts full three- and four-byte candidates by width.
+function sourceUtf8MalformedLength(bytes, offset) {
+  const lead = bytes[offset];
+  const remaining = bytes.length - offset;
+  if (lead >= 0xe0 && lead <= 0xef) {
+    if (remaining >= 3) return 3;
+    if (remaining === 2) {
+      const second = bytes[offset + 1];
+      // A bad second byte in a short three-byte candidate is reported as 2;
+      // a valid second byte followed by EOF is reported as 1 instead.
+      if ((second & 0xc0) !== 0x80 || (lead === 0xe0 && second < 0xa0)) return 2;
+    }
+  }
+  // The decoder enters its four-byte branch even for reserved leads F5–F7.
+  if (lead >= 0xf0 && lead <= 0xf7 && remaining >= 4) return 4;
+  return 1;
+}
+
 function positionAfter(text) {
   let line = 1, column = 1, offset = 0;
   for (let i = 0; i < text.length;) {
@@ -386,11 +406,13 @@ function discoverProject(entry, roots, externals, projectRoot) {
     if (canonicalSeen.has(canonical)) continue;
     canonicalSeen.add(canonical);
     visited.add(file);
-    const decoded = strictUtf8Decode(fs.readFileSync(file));
+    const bytes = fs.readFileSync(file);
+    const decoded = strictUtf8Decode(bytes);
     if (decoded.malformedOffset >= 0) {
+      const length = sourceUtf8MalformedLength(bytes, decoded.malformedOffset);
       failedDiscovery = true;
       diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2003,
-        'Cannot read module: ' + file + ' (Input length = ' + decoded.malformedLength + ')',
+        'Cannot read module: ' + file + ' (Input length = ' + length + ')',
         DiagnosticRange.synthetic(file)).withNote(
         "missing anchor: unreadable module path '" + file + "'", null));
       continue;
