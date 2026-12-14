@@ -15,7 +15,7 @@ import {
 } from '../ast/nodes';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { DiagnosticCode } from '../diagnostics/diagnostic-code';
-import { DiagnosticFacts, ExportContext, LanguageDifference } from '../diagnostics/diagnostic-facts';
+import { DiagnosticFacts, LanguageDifference } from '../diagnostics/diagnostic-facts';
 import {
   CanonicalClassIdentity, CanonicalModuleIdentity, ModuleIdentityBuiltin,
   ModuleIdentityProject, ProjectModuleIdentity
@@ -26,6 +26,7 @@ import {
 } from '../types/types';
 import { BuiltinErrorDeclaration } from './builtin-error';
 import { DeclarationNode } from './checked-selections';
+import { missingExportDiagnostic } from './missing-export-diagnostic';
 import { ClosedModuleResolver, ModuleNotFoundException, ModuleResolver } from './module-resolver';
 import {
   ClassSymbol, FunctionSymbol, IntrinsicResolverContract, IntrinsicSymbol, ModuleSymbol,
@@ -351,13 +352,22 @@ export class NameResolver {
     if (existing instanceof ModuleSymbol) {
       const importSpan = existing.importSpan;
       if (importSpan !== null && NameResolver.spanIsBefore(declSpan, importSpan)) {
-        this.error(DiagnosticCode.E2006,
-          "Import '" + name + "' shadows module-level declaration", importSpan);
+        const facts = new DiagnosticFacts('name.import-shadows-declaration', 'import.bind',
+          'distinct module-level binding', name, ['Choose a nonconflicting import alias.']);
+        this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2006,
+          "Import '" + name + "' shadows module-level declaration", importSpan.range())
+          .withFacts(facts).withNote('Shadowed module-level declaration', declSpan.range()));
         this.root.remove(name);
         return false;
       }
-      this.error(DiagnosticCode.E2007,
-        "Module-level declaration '" + name + "' shadows import", declSpan);
+      const facts = new DiagnosticFacts('name.declaration-shadows-import', 'declare.binding',
+        'distinct module-level binding', name, ['Choose a nonconflicting declaration name or import alias.']);
+      let diagnostic = CompilerDiagnostic.error(DiagnosticCode.E2007,
+        "Module-level declaration '" + name + "' shadows import", declSpan.range()).withFacts(facts);
+      if (importSpan !== null) {
+        diagnostic = diagnostic.withNote('Shadowed import', importSpan.range());
+      }
+      this.diagnostics.push(diagnostic);
       return true;
     }
     return false;
@@ -943,22 +953,7 @@ export class NameResolver {
     }
     const exportType = moduleSym.exports.get(qt.typeName);
     if (exportType === undefined) {
-      const available: string[] = [];
-      moduleSym.exports.forEach((value, key) => {
-        available.push(key);
-      });
-      const message = "Export '" + qt.typeName + "' not found in module '"
-        + qt.moduleName + "'. Available: " + available.join(', ');
-      const listed = available.slice().sort().slice(0, 32);
-      const importRange = moduleSym.importSpan.range();
-      const facts = new DiagnosticFacts('module.export-missing', 'module.type',
-        'exported member of ' + qt.moduleName, qt.typeName, [
-          'Inspect the imported module and choose the intended existing export or revise its declaration; '
-            + 'listed names do not establish type, call or construction compatibility.'
-        ]).withExports(new ExportContext(qt.moduleName, qt.typeName, listed,
-          available.length, available.length > listed.length, importRange));
-      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E2004, message, qt.span.range())
-        .withFacts(facts).withNote('Module imported here', importRange));
+      this.diagnostics.push(missingExportDiagnostic(moduleSym, qt.typeName, 'module.type', qt.span));
       return TypeErrorType.INSTANCE;
     }
     return exportType;

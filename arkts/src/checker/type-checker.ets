@@ -35,6 +35,7 @@ import { CheckedSelections, SelectedTarget } from './checked-selections';
 import { IntrinsicOperation } from './intrinsic-operation';
 import { StringIntrinsic } from './string-intrinsic';
 import { BuiltinNamespaceCall } from './builtin-namespace-call';
+import { missingExportDiagnostic } from './missing-export-diagnostic';
 import { NameResolver } from './name-resolver';
 import { FlowSubject, PropertyEpoch, LostBindingRefinement, NullNarrowing } from './null-narrowing';
 import { ReturnAnalysis } from './return-analysis';
@@ -1949,7 +1950,13 @@ export class TypeChecker {
     }
 
     if (sym instanceof ModuleSymbol || sym instanceof ClassSymbol) {
-      this.error(DiagnosticCode.E3001, 'Namespace/class metadata is not a data value', id.span);
+      const observation = new NameObservation(id.name, this.symbolKind(sym),
+        LookupStatus.WRONG_NAMESPACE, this.bindingDeclarationRange(sym));
+      const facts = new DiagnosticFacts('name.wrong-namespace', 'read', 'data value binding', id.name,
+        ['Use namespace members or class metadata only in their specified contexts; no value construction is inferred.'])
+        .withNames(new NameContext([], 0, false, [observation], 1));
+      this.diagnostics.push(CompilerDiagnostic.error(DiagnosticCode.E3001,
+        'Namespace/class metadata is not a data value', id.span.range()).withFacts(facts));
       return TypeErrorType.INSTANCE;
     }
     const ownerDepth = this.uninitializedBindings.get(sym);
@@ -2967,12 +2974,7 @@ export class TypeChecker {
         this.typeMap.set(obj, TypeTable.INSTANCE);
         return exportType;
       }
-      const available: string[] = [];
-      ms.exports.forEach((value, key) => {
-        available.push(key);
-      });
-      this.error(DiagnosticCode.E2004, "Export '" + mae.field + "' not found in module '"
-        + obj.name + "'. Available: " + available.join(', '), mae.span);
+      this.diagnostics.push(missingExportDiagnostic(ms, mae.field, 'module.member', mae.span));
       return TypeErrorType.INSTANCE;
     }
     if (obj instanceof IdentifierExpr) {
@@ -3111,12 +3113,7 @@ export class TypeChecker {
         if (exportType !== undefined) {
           return exportType;
         }
-        const available: string[] = [];
-        sym.exports.forEach((value, key) => {
-          available.push(key);
-        });
-        this.error(DiagnosticCode.E2004, "Export '" + field + "' not found in module '"
-          + obj.name + "'. Available: " + available.join(', '), mae.span);
+        this.diagnostics.push(missingExportDiagnostic(sym, field, 'module.member', mae.span));
         return TypeErrorType.INSTANCE;
       }
     }
