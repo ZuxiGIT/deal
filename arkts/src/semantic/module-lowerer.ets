@@ -9,7 +9,7 @@ import {
   BindingGeneration, BindingCellKind
 } from './ir/selectors';
 import { ClassLayout, FunctionExecutionBinding, LoweredBodyBinding, ClassFieldLayout,
-  ExternalFunctionBinding, ExternalExecutionOwner, HostFunctionBinding,
+  ExternalFunctionBinding, ExternalExecutionOwner, HostFunctionBinding, HostFunctionValueBinding,
   DynamicFunctionValueBinding, AdapterBinding, AdaptValueRef } from './ir/execution-binding';
 import {
   LoweredFunction, LoweredModuleUnit, ClassFactoryRegistry

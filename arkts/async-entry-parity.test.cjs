@@ -104,6 +104,17 @@ const cases = {
       return await adapter(1, extra());
     }
     ${main}`, value: 2 },
+  'adapter-over-imported-async-preserves-argument-order': {
+    source: `import * as p from "./provider";
+    function argument(value: number): number { console.log(String(value)); return value; }
+    ${worker(`
+      const adapter: (x: number, y: number) => Promise<number> = p.target;
+      return await adapter(argument(7), argument(40));`)}`,
+    dependencies: { 'provider.deal': `export async function target(x: number): Promise<number> {
+      console.log("target"); return x + 1;
+    }` },
+    value: 8, stdout: '7\n40\ntarget\n',
+  },
   direct: { source: target + '\n' + worker('return await target(1);'), value: 2 },
   alias: { source: target + '\n' + worker('const alias: (x: number) => Promise<number> = target; return await alias(2);'), value: 3 },
   'private-control': { source: target.replace('export ', '') + '\n' + worker('return await target(3);'), value: 4 },
@@ -218,6 +229,7 @@ test('async entry full operation contracts, identities, origins and ownership ma
   const { projectInput } = require('./host-run.cjs');
   const { ContractSnapshotCanonicalizer: canonical } = require('./src/semantic/ir/contract-canonicalizer.ets');
   const { CanonicalJson } = require('./src/semantic/ir/canonical-json.ets');
+  const { AsyncTokenAlias, AsyncTokenCanonical } = require('./src/semantic/ir/async-token-id.ets');
   const work = fs.mkdtempSync('/tmp/opencode/deal-async-entry-ir-');
   const original = ModuleLowerer.prototype.buildUnit;
   try {
@@ -267,8 +279,21 @@ test('async entry full operation contracts, identities, origins and ownership ma
           const link = start.payload.externalAsyncLink;
           assert.ok(link, name + ' external start has a typed link');
           assert.equal(start.payload.returnBoundaryOpId, null, name + ' entry owns the return cell');
-          assert.equal(start.result.linkKind.name, 'EXTERNAL_LINK');
-          assert.deepEqual(id(start.result.referent), id(link.calleeTokenId));
+          if (start.payload.parameterBoundaryMode.name === 'ELIDED_BY_ADAPTER') {
+            assert.ok(start.result instanceof AsyncTokenCanonical, name + ' adapter source owns its start token');
+            assert.equal(start.result.owner.name, 'DEAL_BODY_TASK');
+            assert.notEqual(start.result.id, link.calleeTokenId.id, name + ' start token is local to the activation');
+            const outer = unit.ops.find(op => op.opId === start.origin.parentOpId);
+            assert.equal(outer?.kind.name, 'ASYNC_START');
+            assert.ok(outer.result instanceof AsyncTokenAlias);
+            assert.equal(outer.result.linkKind.name, 'ADAPTER_INNER');
+            assert.deepEqual(id(outer.result.referent), id(start.result));
+            assert.deepEqual(start.payload.parameterBoundaryOpIds, [], 'outer adapter owns the parameter checks');
+          } else {
+            assert.ok(start.result instanceof AsyncTokenAlias);
+            assert.equal(start.result.linkKind.name, 'EXTERNAL_LINK');
+            assert.deepEqual(id(start.result.referent), id(link.calleeTokenId));
+          }
           const callee = units.find(candidate => candidate.moduleId.path === link.calleeModuleId.path);
           assert.ok(callee, name + ' callee unit exists');
           const entryOp = callee.ops.find(op => op.opId.id === link.calleeTokenId.id);
