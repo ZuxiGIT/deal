@@ -598,6 +598,11 @@ function projectCycleDiagnostics(descriptor: ProjectDescriptor): CompilerDiagnos
   return ModuleDependencyOrder.importCycleDiagnostics(graph.nodes, edges, edgeSpans, programSpans);
 }
 
+function externalSourcePaths(descriptor: ProjectDescriptor): Map<string, string> | null {
+  const paths = descriptor.externalSourceFiles;
+  return paths === undefined ? null : new Map<string, string>(Object.entries(paths));
+}
+
 function projectDiagnostics(descriptor: ProjectDescriptor,
                             diagnostics: CompilerDiagnostic[]): string {
   if (descriptor.languageVersion !== '1.6') {
@@ -611,12 +616,11 @@ function projectDiagnostics(descriptor: ProjectDescriptor,
       ? 'src/' + path.replace(/\./g, '/') + '.deal' : descriptor.sourceFiles[path];
     sources.set(file, descriptor.modules[path]);
   }
+  const externalSources = externalSourcePaths(descriptor);
   const externalKeys = Object.keys(descriptor.externals);
   for (let i = 0; i < externalKeys.length; i++) {
     const specifier = externalKeys[i];
-    const file = descriptor.externalSourceFiles === undefined
-      || descriptor.externalSourceFiles[specifier] === undefined
-      ? specifier + '.d.deal' : descriptor.externalSourceFiles[specifier];
+    const file = externalSources?.get(specifier) ?? specifier + '.d.deal';
     sources.set(file, descriptor.externals[specifier]);
   }
   return DiagnosticStructuredOutput.toV3Json(diagnostics, sources, [], true,
@@ -640,6 +644,19 @@ function entryDiagnostics(program: ProgramNode): CompilerDiagnostic[] {
   }
   return [CompilerDiagnostic.error(DiagnosticCode.E2012,
     "Entry module must export 'main' with non-async signature '(): void'", program.span.range())];
+}
+
+function parseProjectSource(source: string, file: string,
+                            diagnostics: CompilerDiagnostic[]): ProgramNode | null {
+  const lexed = new Lexer(source, file, false, true).tokenize();
+  diagnostics.push(...lexed.diagnostics);
+  if (lexed.diagnostics.some((diagnostic: CompilerDiagnostic) => diagnostic.severity === 'error')) {
+    return null;
+  }
+  const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
+  diagnostics.push(...parsed.diagnostics,
+    ...ModuleShapeValidator.validate(parsed.program, file.endsWith('.d.deal')));
+  return parsed.program;
 }
 
 function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boolean = false,
@@ -668,37 +685,33 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
   const diagnostics: CompilerDiagnostic[] = [];
   const entry = descriptor.entryModule === undefined ? paths[paths.length - 1] : descriptor.entryModule;
   let entryProgram: ProgramNode | null = null;
+  const externalSources = isV16 ? externalSourcePaths(descriptor) : null;
   if (isV16) {
     if (entry === undefined || !paths.includes(entry)) {
       throw new Error('unknown entry module ' + entry);
     }
-    const programs = new Map<string, ProgramNode>();
-    const syntaxDiagnostics: CompilerDiagnostic[] = [];
-    for (let i = 0; i < inputs.length; i++) {
-      const input = inputs[i];
-      const lexed = new Lexer(input.source, input.sourceFile, false, true).tokenize();
-      syntaxDiagnostics.push(...lexed.diagnostics);
-      if (lexed.diagnostics.some((diagnostic: CompilerDiagnostic) => diagnostic.severity === 'error')) {
-        continue;
-      }
-      const parsed = new Parser(lexed.tokens, input.sourceFile, lexed.directiveEvents, true).parse();
-      programs.set(input.path, parsed.program);
-      syntaxDiagnostics.push(...parsed.diagnostics);
-    }
-    for (let i = 0; i < inputs.length; i++) {
-      const input = inputs[i];
-      const parsedProgram = programs.get(input.path);
-      if (parsedProgram !== undefined) {
-        diagnostics.push(...ModuleShapeValidator.validate(parsedProgram,
-          input.sourceFile.endsWith('.d.deal')));
+    const declarationPrograms: ProgramNode[] = [];
+    for (const input of inputs) {
+      const program = parseProjectSource(input.source, input.sourceFile, diagnostics);
+      if (input.path === entry) { entryProgram = program; }
+      if (program !== null && input.sourceFile.endsWith('.d.deal')) {
+        declarationPrograms.push(program);
       }
     }
-    const selectedProgram = programs.get(entry);
-    entryProgram = selectedProgram === undefined ? null : selectedProgram;
-    if (syntaxDiagnostics.length > 0) {
-      syntaxDiagnostics.push(...diagnostics);
-      return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, syntaxDiagnostics)
+    for (const specifier of Object.keys(descriptor.externals)) {
+      const file = externalSources?.get(specifier) ?? specifier + '.d.deal';
+      const program = parseProjectSource(descriptor.externals[specifier], file, diagnostics);
+      if (program !== null && file.endsWith('.d.deal')) {
+        declarationPrograms.push(program);
+      }
+    }
+    if (diagnostics.length > 0) {
+      return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, diagnostics)
         + ',"modules":null,"internalError":null}';
+    }
+    // The JVM extracts declaration signatures after discovery, before validating main.
+    for (const program of declarationPrograms) {
+      diagnostics.push(...ModuleShapeValidator.validateDeclarationFile(program));
     }
     if (diagnostics.length > 0) {
       return reportStart + '"diagnostics":' + projectDiagnostics(descriptor, diagnostics)
@@ -716,8 +729,6 @@ function compileDescriptor(descriptor: ProjectDescriptor, diagnosticsOnly: boole
     }
   }
   const externalsMap = new Map<string, string>(Object.entries(descriptor.externals));
-  const externalSources = isV16 && descriptor.externalSourceFiles !== undefined
-    ? new Map<string, string>(Object.entries(descriptor.externalSourceFiles)) : null;
   let resolvedTargets: Map<string, Map<string, string>> | null = null;
   if (isV16 && descriptor.resolvedImportTargets !== undefined) {
     resolvedTargets = new Map<string, Map<string, string>>();
