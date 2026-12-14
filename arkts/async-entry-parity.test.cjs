@@ -95,6 +95,15 @@ const cases = {
     let value = await target(0x1);
     const compare = async (a: number, b: number): number => a-b;
     Array.from([value, 0x0], (item): number => item).concat([]).toSorted(compare); return value;`), reject: true },
+  'adapter-over-async-evaluates-extra-argument-once': { source: `
+    export async function worker(): Promise<number> {
+      let evaluations: number = 0;
+      const extra = function(): number { evaluations = evaluations + 1; return 40; };
+      const one = async function(value: number): Promise<number> { return value + evaluations; };
+      const adapter: (x: number, y: number) => Promise<number> = one;
+      return await adapter(1, extra());
+    }
+    ${main}`, value: 2 },
   direct: { source: target + '\n' + worker('return await target(1);'), value: 2 },
   alias: { source: target + '\n' + worker('const alias: (x: number) => Promise<number> = target; return await alias(2);'), value: 3 },
   'private-control': { source: target.replace('export ', '') + '\n' + worker('return await target(3);'), value: 4 },

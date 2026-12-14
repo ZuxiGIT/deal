@@ -2890,7 +2890,7 @@ export class ModuleLowerer {
         return this.lowerDynamicAwait(call, slot, awaitSpan, identifier.name, calleeValue);
       }
       if (binding instanceof AdapterBinding) {
-        throw new Error('adapter-over-async await not ported yet');
+        return this.lowerAdapterOverAsync(call, slot, awaitSpan, binding, identifier.name);
       }
       if (binding instanceof LoweredBodyBinding && this.valueCarriedClosure(binding)) {
         return this.lowerAsyncStart(call, slot, awaitSpan, binding, calleeValue);
@@ -2919,7 +2919,8 @@ export class ModuleLowerer {
     const registration = this.registry.bindingOf(
       new FunctionAllocationIdentity(dynamicCallee.id));
     if (registration instanceof AdapterBinding) {
-      throw new Error('adapter-over-async await not ported yet');
+      return this.lowerAdapterOverAsync(call, slot, awaitSpan, registration,
+        ModuleLowerer.describeDynamicCallee(call.callee));
     }
     if (registration !== null
         && !(registration instanceof LoweredBodyBinding)
@@ -3205,6 +3206,138 @@ export class ModuleLowerer {
       this.emit(parameterBoundaryOps[i]);
     }
     return this.lowerAwait(token, completion, awaitSpan, slot);
+  }
+
+  private lowerAdapterOverAsync(call: CallExpr, slot: ValueId | null, awaitSpan: Span,
+                                adapter: AdapterBinding, calleeName: string): ValueId {
+    const sourceRef = adapter.sourceRef;
+    if (!(sourceRef instanceof AdaptValueRef)) {
+      throw new Error('the adapter async source has no retained value (producer defect)');
+    }
+    const sourceIdentity = sourceRef.value;
+    const source = this.registry.bindingOf(new FunctionAllocationIdentity(sourceIdentity.id));
+    const nestedAdapterSource = source instanceof AdapterBinding;
+    const runtimeResolved = source === null || source instanceof DynamicFunctionValueBinding
+      || nestedAdapterSource;
+    const runtimeSourceIdentity = !runtimeResolved ? null : nestedAdapterSource
+      ? this.ids.nextValueId(this.module, this.nextOrdinal++, 0) : sourceIdentity;
+    const target = adapter.targetSignature;
+    const sourceSignature = adapter.sourceSignature;
+    const args: ValueId[] = [];
+    const argTypes: RuntimeDescriptor[] = [];
+    for (let i: number = 0; i < call.args.length; i++) {
+      args.push(this.lowerParameterArgument(call, i, false));
+      argTypes.push(ContainerPayloadDescriptors.resultDescriptorOf(this.checkedType(call.args[i])));
+    }
+    if (args.length !== target.paramTypes.length) {
+      throw new Error("adapter-over-async call of '" + calleeName + "' with " + args.length
+        + ' arguments for ' + target.paramTypes.length + ' target parameters');
+    }
+    const m: number = sourceSignature.paramTypes.length;
+    const outerOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+    const outerAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    let nestedOpId: OpId;
+    let sourceToken: AsyncTokenId;
+    let nestedReturnBoundary: OpId | null = null;
+    let nestedHostLabel: string | null = null;
+    let nestedLink: ExternalAsyncLink | null = null;
+    let nestedSource: AsyncStartSource;
+    let nestedBinding: FunctionExecutionBinding | null = source;
+    let nestedCalleeIdentity: ValueId | null = null;
+    let nestedPolicy = FailurePolicyId.NO_DEAL_FAILURE;
+    const awaitResult = runtimeResolved
+      ? (slot !== null ? slot : this.ids.nextValueId(this.module, this.nextOrdinal++, 0)) : slot;
+    if (runtimeResolved) {
+      nestedOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      nestedReturnBoundary = this.emitCallOwnedReturnBoundary(sourceSignature, awaitResult!,
+        call.span, nestedOpId);
+      nestedSource = AsyncStartSource.DEAL_BODY;
+      sourceToken = new AsyncTokenCanonical(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), AsyncTokenOwner.DEAL_BODY_TASK);
+    } else if (source instanceof LoweredBodyBinding) {
+      const context = this.contextsByFunctionId.get(source.functionId);
+      if (context === undefined) {
+        throw new Error("the adapter's body-source binding has no lowering context (producer defect)");
+      }
+      const entryExportName = this.moduleEntryExportName(context);
+      if (entryExportName === null) {
+        context.assignShape(InvocationShape.SOURCE_ASYNC, context.callSiteOpId);
+        nestedOpId = context.callSiteUsed
+          ? this.ids.nextOpId(this.module, this.nextOrdinal++, 0) : context.callSiteOpId;
+        context.callSiteUsed = true;
+        nestedReturnBoundary = context.returnBoundaryOpId;
+        nestedSource = AsyncStartSource.DEAL_BODY;
+        // Invoke the retained carrier with its creation-site captured cells.
+        nestedCalleeIdentity = sourceIdentity;
+        sourceToken = new AsyncTokenCanonical(
+          this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), AsyncTokenOwner.DEAL_BODY_TASK);
+      } else {
+        nestedOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+        nestedBinding = new ExternalFunctionBinding(this.module, entryExportName,
+          context.signature, ExternalExecutionOwner.SHARED_BODY);
+        nestedSource = AsyncStartSource.EXTERNAL;
+        const calleeToken = new AsyncTokenCanonical(context.shapeOpId!.id,
+          AsyncTokenOwner.DEAL_BODY_TASK);
+        sourceToken = new AsyncTokenCanonical(
+          this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), AsyncTokenOwner.DEAL_BODY_TASK);
+        nestedLink = new ExternalAsyncLink(this.module, entryExportName, calleeToken);
+      }
+    } else if (source instanceof HostFunctionBinding || source instanceof HostFunctionValueBinding) {
+      nestedOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      nestedHostLabel = source.hostModuleId.path + '.'
+        + (source instanceof HostFunctionBinding ? source.exportName : '@value');
+      nestedSource = AsyncStartSource.HOST;
+      nestedPolicy = FailurePolicyId.ASYNC_OPERATION_HANDLE;
+      sourceToken = new AsyncTokenCanonical(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), AsyncTokenOwner.HOST_OPERATION);
+    } else if (source instanceof ExternalFunctionBinding) {
+      nestedOpId = this.ids.nextOpId(this.module, this.nextOrdinal++, 0);
+      const entries = this.calleeExternalEntries.get(source.moduleId.path);
+      const entryOp = entries === undefined ? undefined : entries.get(source.exportName);
+      if (entryOp === undefined) {
+        throw new Error("the adapter's async external source '" + source.moduleId.path + "'."
+          + source.exportName + ' has no recorded EXTERNAL_ENTRY in the callee unit');
+      }
+      const calleeToken = new AsyncTokenCanonical(entryOp.id, AsyncTokenOwner.DEAL_BODY_TASK);
+      sourceToken = new AsyncTokenCanonical(
+        this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), AsyncTokenOwner.DEAL_BODY_TASK);
+      nestedLink = new ExternalAsyncLink(source.moduleId, source.exportName, calleeToken);
+      nestedSource = AsyncStartSource.EXTERNAL;
+    } else {
+      throw new Error('the adapter-over-async source reaches the statically fixed arm (producer defect)');
+    }
+    const outerToken = new AsyncTokenAlias(
+      this.ids.nextTokenId(this.module, this.nextOrdinal++, 0), sourceToken, AsyncLinkKind.ADAPTER_INNER);
+    const nestedAnchor = this.ids.nextAnchorId(this.module, this.nextOrdinal++, 0);
+    const nestedOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.SYNTHETIC, nestedAnchor, outerOpId);
+    this.emit(this.buildOpWithValue(nestedOpId, SemanticOpKind.ASYNC_START,
+      new AsyncStartPayload(runtimeResolved ? new CallCalleeDynamic(runtimeSourceIdentity!)
+        : nestedCalleeIdentity === null ? new CallCalleeStatic(nestedBinding!)
+          : new CallCalleeIndirect(nestedCalleeIdentity), nestedSource,
+        ParameterBoundaryMode.ELIDED_BY_ADAPTER, [], sourceSignature.returnType,
+        nestedReturnBoundary, nestedHostLabel, nestedLink),
+      sourceToken, InternalResultType.INTERNAL_ASYNC, args.slice(0, m), argTypes.slice(0, m),
+      nestedPolicy, nestedOrigin));
+    const parameterBoundaryOps: SemanticOp[] = [];
+    const parameterBoundaryIds: OpId[] = [];
+    for (let i: number = 0; i < args.length; i++) {
+      const boundary = this.buildChildBoundary(BoundaryKind.FUNCTION_PARAMETER,
+        target.paramTypes[i], args[i], call.span, outerOpId);
+      parameterBoundaryOps.push(boundary);
+      parameterBoundaryIds.push(boundary.opId);
+    }
+    const outerOrigin = new SourceOrigin(this.sourceId, this.toSourceSpan(call.span),
+      SourceOriginKind.USER, outerAnchor, this.currentParent());
+    this.emit(this.buildOpWithValue(outerOpId, SemanticOpKind.ASYNC_START,
+      new AsyncStartPayload(new CallCalleeStatic(adapter), AsyncStartSource.DEAL_BODY,
+        ParameterBoundaryMode.RUN, parameterBoundaryIds, target.returnType, null, null, null),
+      outerToken, InternalResultType.INTERNAL_ASYNC, args, argTypes,
+      FailurePolicyId.NO_DEAL_FAILURE, outerOrigin));
+    for (let i: number = 0; i < parameterBoundaryOps.length; i++) {
+      this.emit(parameterBoundaryOps[i]);
+    }
+    return this.lowerAwait(outerToken, target.returnType, awaitSpan, awaitResult);
   }
 
   private lowerAwait(token: AsyncTokenId, completion: RuntimeDescriptor, awaitSpan: Span,

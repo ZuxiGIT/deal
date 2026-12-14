@@ -57,7 +57,7 @@ import { SemanticProfile, StructuredBodyTable } from '../semantic/ir/module-tail
 import { ExternalExecutionOwner } from '../semantic/ir/execution-binding';
 import { SourceSpan, SourceOrigin } from '../semantic/ir/source-origin';
 import { StdlibCatalogEntry, StdlibFunctionCatalog } from '../semantic/stdlib-function-catalog';
-import { AsyncTokenId, AsyncTokenAlias } from '../semantic/ir/async-token-id';
+import { AsyncTokenId, AsyncTokenAlias, AsyncTokenCanonical } from '../semantic/ir/async-token-id';
 import { ChainOperandCompletion, ChainIndex } from './chain-operand-completion';
 import { SourceMapRecorder, SourceMapping } from './source-map';
 
@@ -246,6 +246,7 @@ export class JsEmitterSession {
   private readonly bindingDeclarations = new Map<BlockId, SemanticOp[]>();
   private readonly chainOperands = new Map<ModuleId, ChainIndex>();
   private readonly startByTokenId = new Map<number, OpId>();
+  private readonly nestedStartOwner = new Map<OpId, OpId>();
   private readonly awaitOfStart = new Map<OpId, SemanticOp>();
   private readonly classPlanExprs = new Map<string, string>();
   private readonly classFieldsExprs = new Map<string, string>();
@@ -421,6 +422,21 @@ export class JsEmitterSession {
       }
       this.functionParameters.set(id.id, parameters.slice());
     });
+    for (let i: number = 0; i < unit.ops.length; i++) {
+      const op = unit.ops[i];
+      if (op.kind.name === 'ASYNC_START') {
+        const parentId = op.origin === null ? null : op.origin.parentOpId;
+        const parent = parentId === null ? undefined : this.opsById.get(parentId);
+        if (parent !== undefined && parent.kind.name === 'ASYNC_START') {
+          if (!(op.result instanceof AsyncTokenCanonical)) {
+            throw new Error('the nested ASYNC_START carries no canonical token result (producer defect)');
+          }
+          // The adapter invocation publishes this operation; never start its source twice.
+          this.nestedStartOwner.set(op.opId, parentId!);
+          this.skippedOps.add(op.opId);
+        }
+      }
+    }
     for (let i = 0; i < unit.ops.length; i++) {
       const op = unit.ops[i];
       if (op.kind.name !== 'AWAIT') {
@@ -1864,6 +1880,9 @@ export class JsEmitterSession {
 
   private emitAsyncStart(op: SemanticOp): void {
     const payload = op.payload as AsyncStartPayload;
+    if (this.nestedStartOwner.has(op.opId)) {
+      throw new Error('the nested adapter-source ASYNC_START must execute inside its owner (producer defect)');
+    }
     const arguments_: string[] = [];
     for (let i = 0; i < payload.parameterBoundaryOpIds.length; i++) {
       const boundary = this.opsById.get(payload.parameterBoundaryOpIds[i]);
@@ -2019,7 +2038,8 @@ export class JsEmitterSession {
     if (found === undefined) {
       throw new Error('the async token ' + token + ' resolves to no started operation');
     }
-    return found;
+    const owner = this.nestedStartOwner.get(found);
+    return owner === undefined ? found : owner;
   }
 
   private emitAwait(op: SemanticOp): void {
