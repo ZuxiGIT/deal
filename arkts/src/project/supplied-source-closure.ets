@@ -15,6 +15,7 @@ import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
 import { ParseResult } from '../parser/parser';
 import { DealType } from '../types/types';
 import { ModuleDependencyOrder } from './dependency-order';
+import { EffectSyntaxStamp } from './effect-syntax-stamp';
 import { ModuleRegistry, ProjectModuleInput } from './registry';
 import { parseSuppliedSource } from './supplied-source-preparation';
 
@@ -85,12 +86,14 @@ export class SuppliedSourceClosure {
     new Map<string, SuppliedSourceOccurrence[]>();
   private readonly occurrencesByTarget: Map<Object, SuppliedSourceOccurrence[]> =
     new Map<Object, SuppliedSourceOccurrence[]>();
+  private readonly effectSyntax = new Map<string, EffectSyntaxStamp>();
 
   private constructor(units: SuppliedSourceModule[]) {
     for (let i = 0; i < units.length; i++) {
       const unit = units[i];
       this.modules.set(unit.path, unit);
       this.paths.push(unit.path);
+      this.effectSyntax.set(unit.path, new EffectSyntaxStamp(unit.program));
       this.indexOccurrences(unit);
     }
   }
@@ -239,6 +242,13 @@ export class SuppliedSourceClosure {
       throw new Error('Unknown supplied source module: ' + path);
     }
     return unit;
+  }
+
+  // The effect walker must not turn changed syntax into an apparent proof of
+  // absence. Other consumers continue to borrow the original checked AST.
+  effectSyntaxMatches(path: string): boolean {
+    const stamp = this.effectSyntax.get(path);
+    return stamp !== undefined && stamp.matches(this.moduleOf(path).program);
   }
 
   sourceOf(path: string): string {

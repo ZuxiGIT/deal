@@ -42,6 +42,21 @@ Host artifact publication requires Python 3 with POSIX `fcntl` for JVM-compatibl
 interprocess locking. An unavailable coordinator reports an operational
 `publication.stage` failure (exit 1).
 
+## Internal effect analysis
+
+`src/amend/effect-analysis.ets` takes an exact AST root from a clean supplied-source
+closure and rejects changes to the syntax edges it consumes. It models
+straight-line synchronous functions (including throw and `never` completion),
+local calls with parameter substitution, exact local fields, and checker-selected
+`Date.now` memory effects. Imported and opaque callees remain unknown. Syntax
+and calls share a traversal depth budget. If an operand cannot complete, the
+walker skips the pending invocation or store and marks the expression partial
+rather than claiming parity with the JVM's broader facts. Completeness does not
+imply determinism. Do not use these internal facts for admission.
+
+Run `node --test arkts/effect-analysis-parity.test.cjs` with `ARKTS_JVM_CLASSES`
+set to compare all seven effect channels in the supported cases.
+
 ## Native builds and runtime checks
 
 Run `OHOS_SDK=/path/to/sdk node arkts/test-tools/lint-sdk.cjs` for SDK ArkTS 1.1
