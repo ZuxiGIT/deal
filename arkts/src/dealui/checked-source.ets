@@ -3,11 +3,9 @@ import { ClassDeclaration, ClassField, ExportDeclaration, FunctionDeclaration, I
 import { ClassSymbol, FunctionSymbol, ModuleSymbol, VariableSymbol } from '../checker/symbols';
 import { bridgeSchemaDigest } from './bridge-schema';
 import { CompilerDiagnostic } from '../diagnostics/compiler-diagnostic';
-import { Lexer } from '../lexer/lexer';
-import { Parser } from '../parser/parser';
 import { ModuleDependencyOrder } from '../project/dependency-order';
-import { ModuleShapeValidator } from '../project/module-shape';
 import { ModuleRegistry, ProjectModuleInput } from '../project/registry';
+import { parseSuppliedSource } from '../project/supplied-source-preparation';
 import { CanonicalClassIdentity, ModuleIdentityProject, ProjectModuleIdentity } from '../identity/identity';
 import { DealType, TypeArray, TypeBoolean, TypeClass, TypeErrorType, TypeFunc, TypeNever,
   TypeNull, TypeNullable, TypeNumber, TypeString, TypeTable, TypeUndefined, TypeUnknown,
@@ -134,13 +132,7 @@ export class UiCheckedSource {
         throw new Error('Missing supplied source or import inventory: ' + file);
       }
       inputs.push(new ProjectModuleInput(file, source, file));
-      const lexed = new Lexer(source, file, false, true).tokenize();
-      const parsed = new Parser(lexed.tokens, file, lexed.directiveEvents, true).parse();
-      const program = parsed.program;
-      diagnostics.push(...lexed.diagnostics, ...parsed.diagnostics);
-      const declaration = file.endsWith('.d.deal');
-      diagnostics.push(...ModuleShapeValidator.validate(program, declaration));
-      if (declaration) diagnostics.push(...ModuleShapeValidator.validateDeclarationFile(program));
+      const program = parseSuppliedSource(source, file, diagnostics).program;
       programs.set(file, program);
       programSpans.set(file, program.span);
       const spans = new Map<string, Span>();
