@@ -353,6 +353,7 @@ export class StdlibFunctionId implements ClosedSelector {
   static readonly NUMBER_IS_NAN: StdlibFunctionId = new StdlibFunctionId('NUMBER_IS_NAN');
   static readonly NUMBER_TO_FIXED: StdlibFunctionId = new StdlibFunctionId('NUMBER_TO_FIXED');
   static readonly TIME_NOW_MILLIS: StdlibFunctionId = new StdlibFunctionId('TIME_NOW_MILLIS');
+  static readonly LEGACY_TIME_NOW_MILLIS: StdlibFunctionId = new StdlibFunctionId('LEGACY_TIME_NOW_MILLIS');
 
   static readonly RESERVED_NAMES: string[] = [];
 

@@ -82,7 +82,7 @@ function typeTextOf(node: TypeNode | null): string {
 }
 
 function collectModuleFacts(program: ProgramNode, sourceFile: string,
-                            moduleId: ModuleId,
+                            moduleId: ModuleId, legacyLanguage: boolean,
                             isExternal?: (raw: string) => boolean,
                             resolveModule?: (raw: string) => string | null): ModuleFacts {
   const imports: ResolvedImport[] = [];
@@ -94,7 +94,7 @@ function collectModuleFacts(program: ProgramNode, sourceFile: string,
       const raw = importDecl.modulePath;
       let kind = ExternalModuleKind.IMPLEMENTATION;
       let resolved: ModuleId;
-      if (raw.startsWith('std/')) {
+      if (legacyLanguage && raw.startsWith('std/')) {
         kind = ExternalModuleKind.STDLIB;
         resolved = new ModuleId('std.' + raw.substring('std/'.length));
       } else if (isExternal !== undefined && isExternal(raw)) {
@@ -176,7 +176,7 @@ export function compileProjectSource(sourceText: string, sourceFile: string,
   if (identifiedChecks.diagnostics.length > 0) {
     return new CompileProjectResult(null, identifiedChecks.diagnostics, 1);
   }
-  const facts = collectModuleFacts(parseResult.program, sourceFile, moduleId);
+  const facts = collectModuleFacts(parseResult.program, sourceFile, moduleId, true);
   const input = new CheckedModuleInput(moduleId, sourceFile, parseResult.program,
     identifiedChecks, facts.imports, facts.exports, CheckedModuleKind.IMPLEMENTATION);
   const allocator = SemanticIdAllocator.over([moduleId]);
@@ -273,6 +273,7 @@ function lowerProjectModules(registry: ModuleRegistry, ordered: string[],
       const checks = registry.checkedResultOf(path);
       const program = registry.programOf(path);
       const facts = collectModuleFacts(program, registry.sourceFileOf(path), moduleId,
+        profile !== SemanticProfile.DEAL_V1_6_BINARY64,
         (raw: string): boolean => externalsMap.has(raw),
         (raw: string): string | null => registry.resolveSpecifier(raw, path));
       const lowerer = new ModuleLowerer(moduleId, registry.sourceFileOf(path),

@@ -23,27 +23,47 @@ function snapshot(directory) {
     fs.statSync(path.join(directory, file)).isFile()).sort().map(file =>
     [file, fs.readFileSync(path.join(directory, file), 'utf8')]));
 }
-function compare(name, source, succeeds, imports = {}) {
+function compare(name, source, succeeds, imports = {}, { clock = null, hostTime = false } = {}) {
   const work = fs.mkdtempSync('/tmp/opencode/deal-builtin-namespace-');
   try {
     for (const [file, text] of Object.entries({ 'main.deal': source, ...imports })) {
       fs.mkdirSync(path.dirname(path.join(work, 'src', file)), { recursive: true });
       fs.writeFileSync(path.join(work, 'src', file), text);
     }
-    fs.writeFileSync(path.join(work, 'deal.json'), JSON.stringify({languageVersion:'1.6',backend:'js',moduleRoots:['src']}));
+    const manifest = {languageVersion:'1.6',backend:'js',moduleRoots:['src']};
+    if (hostTime) {
+      fs.writeFileSync(path.join(work, 'time.d.deal'), 'export function nowMillis(): number;');
+      manifest.externals = {'std/time':{declaration:'time.d.deal'}};
+    }
+    fs.writeFileSync(path.join(work, 'deal.json'), JSON.stringify(manifest));
     const output = path.join(work,'out'), diagnostics = path.join(work,'diag.json');
+    const executeArtifact = args => {
+      if (hostTime) {
+        fs.mkdirSync(path.join(output, 'std'), { recursive: true });
+        fs.writeFileSync(path.join(output, 'std/time.js'), 'exports.nowMillis = () => 37;');
+      }
+      return invoke(process.execPath,args);
+    };
     const args = ['compile',path.join(work,'src/main.deal'),'--backend','js','--output',output,'--diagnostics-json',diagnostics];
     const expected = invoke('java',['-cp',classes,'deal.Main',...args]);
     assert.equal(expected.status,succeeds ? 0 : 1,name+' frozen: '+expected.stderr);
     const expectedDiagnostics = fs.readFileSync(diagnostics,'utf8'), artifacts = snapshot(output);
-    const runtime = succeeds ? invoke(process.execPath,[path.join(output,'main.js')]) : null;
+    const nodeArgs = [path.join(output,'main.js')];
+    if (clock !== null) {
+      const preload = path.join(work,'clock.cjs');
+      fs.writeFileSync(preload, 'let tick = 0; Date.now = () => 1700000000000 + ++tick;\n');
+      nodeArgs.unshift('--require',preload);
+    }
+    const runtime = succeeds ? executeArtifact(nodeArgs) : null;
     if (runtime) assert.equal(runtime.status,0,name+' runtime: '+runtime.stderr);
+    if (clock !== null) assert.equal(runtime.stdout,clock);
+    if (hostTime) assert.equal(runtime.stdout,'37\n');
     fs.rmSync(output,{recursive:true,force:true});fs.rmSync(diagnostics);
     const actual = invoke(process.execPath,[path.join(__dirname,'host-run.cjs'),...args]);
     assert.equal(actual.status,expected.status,name+' exit: '+actual.stderr+' '+fs.readFileSync(diagnostics,'utf8'));
     assert.equal(fs.readFileSync(diagnostics,'utf8'),expectedDiagnostics,name+' raw diagnostics');
     assert.deepEqual(snapshot(output),artifacts,name+' JS/map/runtime bytes');
-    if (runtime) assert.deepEqual(invoke(process.execPath,[path.join(output,'main.js')]),runtime,name+' execution');
+    if (runtime) assert.deepEqual(executeArtifact(nodeArgs),runtime,name+' execution');
   } finally { fs.rmSync(work,{recursive:true,force:true}); }
 }
 const accepted = {
@@ -122,7 +142,7 @@ test('namespace algorithms lower to canonical selectors and ordinary checked bou
   try{
     const entry=path.join(work,'src/main.deal');fs.mkdirSync(path.dirname(entry));
     fs.writeFileSync(entry,accepted.math.replace('export function main():void{',
-      'export function main():void{Array.isArray([1]);'));
+      'export function main():void{Array.isArray([1]);Date.now();'));
     fs.writeFileSync(path.join(work,'deal.json'),JSON.stringify({languageVersion:'1.6',backend:'js',moduleRoots:['src']}));
     const units=[];ModuleLowerer.prototype.buildUnit=function(...args){const unit=original.apply(this,args);units.push(unit);return unit;};
     const report=JSON.parse(compileProjectJson(JSON.stringify(projectInput(entry,path.join(work,'out')))));
@@ -130,9 +150,12 @@ test('namespace algorithms lower to canonical selectors and ordinary checked bou
     const ops=units.flatMap(unit=>unit.ops);
     assert.equal(ops.filter(op=>['MODULE_IMPORT','EXPORT_READ'].includes(op.kind.name)).length,0);
     const calls=ops.filter(op=>op.kind.name==='STDLIB_CALL'&&
-      (op.payload.function.name.startsWith('MATH_')||op.payload.function.name==='ARRAY_IS_ARRAY'));
+      (op.payload.function.name.startsWith('MATH_')||
+       ['ARRAY_IS_ARRAY','TIME_NOW_MILLIS'].includes(op.payload.function.name)));
     assert.deepEqual(calls.map(op=>op.payload.function.name).sort(),
-      ['MATH_FLOOR','MATH_CEIL','MATH_SQRT','MATH_ABS_NUMBER','MATH_MIN','MATH_MAX','MATH_POW','MATH_ROUND','ARRAY_IS_ARRAY'].sort());
+      ['MATH_FLOOR','MATH_CEIL','MATH_SQRT','MATH_ABS_NUMBER','MATH_MIN','MATH_MAX','MATH_POW','MATH_ROUND',
+       'ARRAY_IS_ARRAY','TIME_NOW_MILLIS'].sort());
+    assert.deepEqual(calls.find(op=>op.payload.function.name==='TIME_NOW_MILLIS').payload.args,[]);
     for(const call of calls){
       assert.equal(call.payload.effectCapability.name,'STDLIB_SEMANTICS');
       const cells=ops.filter(op=>op.kind.name==='BOUNDARY'&&op.origin.parentOpId===call.opId);
@@ -142,6 +165,28 @@ test('namespace algorithms lower to canonical selectors and ordinary checked bou
   }finally{ModuleLowerer.prototype.buildUnit=original;fs.rmSync(work,{recursive:true,force:true});}
 });
 for(const [name,source] of Object.entries(accepted)) test(name+' frozen full chain',()=>compare(name,source,true));
+test('Date.now frozen full chain reads the clock separately at each call',()=>compare('Date.now',
+  `export function main():void{let a=Date.now(); let b=(Date.now)();
+  console.log(String(a)); console.log(String(b));}`,true,{}, {clock:'1700000000001\n1700000000002\n'}));
+test('declared std/time uses its host binding, not Date.now',()=>compare('std/time host',
+  'import * as time from "std/time";export function main():void{console.log(String(time.nowMillis()));}',
+  true,{}, {hostTime:true}));
+test('Date.now rejects arguments',()=>compare('Date.now arity',
+  'export function main():void{Date.now(1);}',false));
+test('Date.now cannot be extracted',()=>compare('Date.now extraction',
+  'export function main():void{let f=Date.now;}',false));
+test('compile-js retains its existing module-backed std/time binding',()=>{
+  const { compileProjectSource }=require('./src/project/compile.ets');
+  const result=compileProjectSource(
+    'import * as time from "std/time";export function main():null{let t=time.nowMillis();return null;}',
+    'src/main.deal','out');
+  assert.equal(result.exitCode,0,result.message);
+  assert.deepEqual(result.diagnostics,[]);
+  const source=result.emission.modules[0].source;
+  assert.match(source,/\$require\("\.\/std\/time"\)/);
+  assert.match(source,/\["nowMillis"\]\.\$f\(/);
+  assert.doesNotMatch(source,/Date\.now\(/);
+});
 for(const [member,arity] of Object.entries({floor:1,ceil:1,sqrt:1,abs:1,min:2,max:2,round:1,pow:2,isArray:1})) {
   const owner=member==='isArray'?'Array':'Math';
   for(const count of [arity-1,arity+1]) test(owner+'.'+member+' arity '+count,()=>compare(member,

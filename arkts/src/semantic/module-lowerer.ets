@@ -3530,7 +3530,7 @@ export class ModuleLowerer {
     }
     const namespaceFunction = ModuleLowerer.namespaceFunction(this.checks.selections.intrinsics.get(call));
     if (namespaceFunction !== null) {
-      return this.lowerBuiltinSingleArgument(call, slot, namespaceFunction);
+      return this.lowerBuiltinAlgorithm(call, slot, namespaceFunction);
     }
     const stdlibEntry = StdlibCallRecognition.recognize(call.callee,
       this.currentCheckerScope(), this.moduleImports);
@@ -3580,7 +3580,7 @@ export class ModuleLowerer {
         }
         if (namespace.name === 'JSON' && access.field === 'stringify'
             && (namespaceSymbol === null || namespaceSymbol instanceof IntrinsicSymbol)) {
-          return this.lowerBuiltinSingleArgument(call, slot, StdlibFunctionId.JSON_STRINGIFY);
+          return this.lowerBuiltinAlgorithm(call, slot, StdlibFunctionId.JSON_STRINGIFY);
         }
         if (namespace.name === 'Number'
             && (access.field === 'isFinite' || access.field === 'isNaN')
@@ -4263,12 +4263,13 @@ export class ModuleLowerer {
     if (operation === IntrinsicOperation.MATH_MAX) return StdlibFunctionId.MATH_MAX;
     if (operation === IntrinsicOperation.MATH_POW) return StdlibFunctionId.MATH_POW;
     if (operation === IntrinsicOperation.MATH_ROUND) return StdlibFunctionId.MATH_ROUND;
+    if (operation === IntrinsicOperation.DATE_NOW) return StdlibFunctionId.TIME_NOW_MILLIS;
     if (operation === IntrinsicOperation.ARRAY_IS_ARRAY) return StdlibFunctionId.ARRAY_IS_ARRAY;
     return null;
   }
 
-  private lowerBuiltinSingleArgument(call: CallExpr, slot: ValueId | null,
-                                      functionId: StdlibFunctionId): ValueId {
+  private lowerBuiltinAlgorithm(call: CallExpr, slot: ValueId | null,
+                                functionId: StdlibFunctionId): ValueId {
     const entry = StdlibFunctionCatalog.forFunction(functionId);
     if (entry === null) {
       throw new Error('the closed stdlib catalog does not carry ' + functionId.name);

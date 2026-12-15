@@ -2425,6 +2425,8 @@ export class JsEmitterSession {
         || payload.function === StdlibFunctionId.NUMBER_IS_NAN) {
       this.emitLine(this.slotOf(op) + ' = Number.' + row.exportName + '('
         + callArguments[0] + ');');
+    } else if (payload.function === StdlibFunctionId.TIME_NOW_MILLIS) {
+      this.emitLine(this.slotOf(op) + ' = Date.now();');
     } else if (payload.function === StdlibFunctionId.ARRAY_IS_ARRAY) {
       this.emitLine(this.slotOf(op) + ' = $rt.isArray(' + callArguments[0] + ');');
     } else if (row.modulePath === 'builtin.math') {

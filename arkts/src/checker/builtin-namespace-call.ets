@@ -34,6 +34,8 @@ export class BuiltinNamespaceCall {
       [TypeNumber.INSTANCE, TypeNumber.INSTANCE], TypeNumber.INSTANCE),
     new BuiltinNamespaceCall('Math', 'round', IntrinsicOperation.MATH_ROUND,
       [TypeNumber.INSTANCE], TypeNumber.INSTANCE),
+    new BuiltinNamespaceCall('Date', 'now', IntrinsicOperation.DATE_NOW,
+      [], TypeNumber.INSTANCE),
     new BuiltinNamespaceCall('Array', 'isArray', IntrinsicOperation.ARRAY_IS_ARRAY,
       [TypeUnknown.INSTANCE], TypeBoolean.INSTANCE),
     new BuiltinNamespaceCall('Array', 'from', IntrinsicOperation.ARRAY_FROM,
