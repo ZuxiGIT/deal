@@ -5,8 +5,8 @@
 // AST and checker identities are borrowed for read-only compiler use, not
 // published as an immutable snapshot. The closure owns its import inventory.
 
-import { CallExpr, ExpressionNode, IdentifierExpr, ImportDeclaration, MemberAccessExpr, ProgramNode,
-  QualifiedType, Span, TryStatement, TypeNode } from '../ast/nodes';
+import { CallExpr, ClassField, ExpressionNode, IdentifierExpr, ImportDeclaration, MemberAccessExpr, ProgramNode,
+  Property, QualifiedType, Span, TryStatement, TypeNode } from '../ast/nodes';
 import { CheckResult } from '../checker/check-result';
 import { DeclarationNode, SelectedTarget } from '../checker/checked-selections';
 import { IntrinsicOperation } from '../checker/intrinsic-operation';
@@ -247,8 +247,23 @@ export class SuppliedSourceClosure {
   // The effect walker must not turn changed syntax into an apparent proof of
   // absence. Other consumers continue to borrow the original checked AST.
   effectSyntaxMatches(path: string): boolean {
-    const stamp = this.effectSyntax.get(path);
-    return stamp !== undefined && stamp.matches(this.moduleOf(path).program);
+    // Selected call targets and resolved annotations can borrow provider
+    // declarations. Validate their syntax too, following the checked inventory.
+    const pending: string[] = [path];
+    const seen = new Set<string>(pending);
+    for (let i = 0; i < pending.length; i++) {
+      const current = pending[i];
+      const stamp = this.effectSyntax.get(current);
+      if (stamp === undefined) return false;
+      const unit = this.moduleOf(current);
+      if (!stamp.matches(unit.program)) return false;
+      unit.imports.forEach((target: string): void => {
+        if (seen.has(target)) return;
+        seen.add(target);
+        pending.push(target);
+      });
+    }
+    return true;
   }
 
   sourceOf(path: string): string {
@@ -329,6 +344,9 @@ export class SuppliedSourceClosure {
     });
     selections.members.forEach((target: SelectedTarget, node: MemberAccessExpr) => {
       add('member', node, node.span, target);
+    });
+    selections.properties.forEach((target: ClassField, node: Property) => {
+      add('property', node, node.span, target);
     });
     selections.callees.forEach((target: SelectedTarget, node: CallExpr) => {
       add('callee', node, node.span, target);

@@ -10,7 +10,7 @@ const ast = require('./src/ast/nodes.ets');
 const { SuppliedSourceClosure } = require('./src/project/supplied-source-closure.ets');
 const { IntrinsicOperation } = require('./src/checker/intrinsic-operation.ets');
 const { summarizeEffects } = require('./src/amend/effect-analysis.ets');
-const { Dispatch, UnknownKind } = require('./src/amend/effect-facts.ets');
+const { AllocationRoot, Dispatch, UnknownKind } = require('./src/amend/effect-facts.ets');
 
 let cp;
 function oracle(root, source) {
@@ -54,7 +54,11 @@ function checked(source, name, imports) {
 // Compare all seven channels as sets. Coordinates bridge independent frontend
 // objects; exact object identities are asserted separately below.
 const coord = node => `${node.constructor.name}@${node.span.file}:${node.span.startScalarOffset}:${node.span.endScalarOffset}`;
-const access = p => [coord(p.root), ...p.fields.map(coord)].join('/');
+function access(p) {
+  const root = p.root instanceof AllocationRoot
+    ? `allocation:${coord(p.root.site)}@${p.root.context.map(coord).join(',')}` : coord(p.root);
+  return [root, ...p.fields.map(coord)].join('/');
+}
 function project(summary) {
   const lines = [];
   for (const key of ['reads', 'writes', 'escapes', 'returns']) {
@@ -73,7 +77,7 @@ function parity(source, name) {
   const { closure, program, check, root } = checked(source, name);
   const actual = summarizeEffects(closure, file, root);
   assert.deepEqual(project(actual), oracle(name, source));
-  return { program, check, root, actual };
+  return { closure, program, check, root, actual };
 }
 
 const clock = 'function clock(): number { return Date.now(); }';
@@ -158,6 +162,128 @@ test('a borrowed field store retains prior slot origins and the newly stored ali
   assert.ok([...actual.escapes].some(path => path.root === root.params[1] && path.fields.length === 0));
 });
 
+test('a nominal return exposes its allocation and only the reference field it stores', () => {
+  const { closure, root, program, check, actual } = parity(`class Row { value: number; }
+    class State { current: Row; sequence: number; }
+    function make(row: Row): State { return { sequence: Date.now(), current: row }; }`, 'make');
+  const literal = root.body.statements[0].expr;
+  const current = literal.properties[1];
+  const field = program.statements[1].fields[0];
+  const [returned] = actual.returns;
+  assert.ok(returned.root instanceof AllocationRoot);
+  assert.equal(returned.root.site, literal);
+  assert.deepEqual(returned.root.context, []);
+  assert.ok(actual.escapes.has(returned));
+  assert.equal(check.selections.properties.get(current), field);
+  const [occurrence] = closure.occurrencesTargeting(field).filter(item => item.kind === 'property');
+  assert.equal(occurrence.node, current);
+  assert.equal(occurrence.target, field);
+  const alias = [...actual.aliases].find(fact => fact.at === current);
+  assert.equal(alias.slot.root, returned.root);
+  assert.deepEqual(alias.slot.fields, [field]);
+  const [borrowed] = alias.targets;
+  assert.equal(borrowed.root, root.params[0]);
+  assert.ok(actual.escapes.has(borrowed));
+  assert.equal(actual.escapes.size, 2);
+  assert.equal(actual.writes.size, 0, 'initialization is not an explicit field write');
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('a read still records its fresh slot when the initialized scalar has no origin', () => {
+  const { root, program, actual } = parity(`class State { score: number; }
+    function score(): number { let state: State = { score: 1 }; return state.score; }`, 'score');
+  const slot = [...actual.reads].find(p => p.root instanceof AllocationRoot);
+  assert.equal(slot.root.site, root.body.statements[0].initializer);
+  assert.deepEqual(slot.fields, [program.statements[0].fields[0]]);
+  for (const key of ['writes', 'escapes', 'returns', 'unknowns']) assert.equal(actual[key].size, 0, key);
+});
+
+test('nested call-site contexts separate allocations at the same checked literal', () => {
+  const { root, program, actual } = parity(`class Row { value: number; } class State { current: Row; }
+    function wrap(row: Row): State { return { current: row }; }
+    function forward(row: Row): State { return wrap(row); }
+    function run(row: Row, other: Row): number {
+      let first = forward(row);
+      let second = forward(other);
+      let kept = first;
+      second.current.value = 2;
+      return kept.current.value;
+    }`, 'run');
+  const [first, second, kept] = root.body.statements;
+  const literal = program.statements[2].body.statements[0].expr;
+  const inner = program.statements[3].body.statements[0].expr;
+  const variableAlias = node => [...actual.aliases].find(fact => fact.at === node);
+  const [left] = variableAlias(first).targets;
+  const [right] = variableAlias(second).targets;
+  assert.notEqual(left.root, right.root);
+  assert.equal(left.root.site, literal);
+  assert.equal(right.root.site, literal);
+  assert.deepEqual(left.root.context, [first.initializer, inner]);
+  assert.deepEqual(right.root.context, [second.initializer, inner]);
+  assert.deepEqual([...variableAlias(kept).targets], [left]);
+  const [returned] = actual.returns;
+  const [written] = actual.writes;
+  const field = program.statements[0].fields[0];
+  assert.deepEqual(returned.fields, [field]);
+  assert.equal(returned.root, root.params[0]);
+  assert.ok(actual.reads.has(returned));
+  assert.deepEqual(written.fields, [field]);
+  assert.equal(written.root, root.params[1]);
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('fresh outer stores do not escape their new values; descendant writes retain borrowed identity', () => {
+  const { root, program, actual } = parity(`class Row { value: number; } class State { current: Row; }
+    function update(row: Row, replacement: Row): void {
+      let state: State = { current: row };
+      state.current = replacement;
+      state.current.value = state.current.value + 1;
+    }`, 'update');
+  const literal = root.body.statements[0].initializer;
+  const [outer, original, injected] = actual.writes;
+  assert.ok(outer.root instanceof AllocationRoot);
+  assert.equal(outer.root.site, literal);
+  assert.deepEqual(outer.fields, [program.statements[1].fields[0]]);
+  assert.equal(original.root, root.params[0]);
+  assert.equal(injected.root, root.params[1]);
+  assert.deepEqual(original.fields, [program.statements[0].fields[0]]);
+  assert.deepEqual(injected.fields, original.fields);
+  assert.ok(actual.reads.has(original));
+  assert.ok(actual.reads.has(injected));
+  assert.equal(actual.escapes.size, 0);
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('a store into an already escaped fresh outer exposes its newly stored reference', () => {
+  const { root, actual } = parity(`class Row { value: number; }
+    class Fresh { current: Row; } class Borrowed { child: Fresh; }
+    function publish(borrowed: Borrowed, old: Row, next: Row): void {
+      let fresh: Fresh = { current: old };
+      borrowed.child = fresh;
+      fresh.current = next;
+    }`, 'publish');
+  const [borrowed, fresh] = actual.writes;
+  assert.equal(borrowed.root, root.params[0]);
+  assert.ok(fresh.root instanceof AllocationRoot);
+  assert.deepEqual([...actual.escapes].map(p => p.root), [fresh.root, root.params[1], root.params[2]]);
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('eager arithmetic and comparisons traverse operands but have no result origins', () => {
+  const { program, actual } = parity(`class State { score: number; valid: boolean; } ${clock}
+    function write(state: State, delta: number): void {
+      state.score = -(state.score + clock()) * delta / 2 % 9 - 1;
+      state.valid = (state.score <= delta) === (clock() > 0);
+    }`, 'write');
+  const [score, valid] = program.statements[0].fields;
+  assert.deepEqual([...actual.writes].map(p => p.fields[0]), [score, valid]);
+  assert.ok([...actual.reads].some(p => p.fields[0] === score));
+  assert.equal(actual.calls.size, 2);
+  assert.equal(actual.escapes.size, 0);
+  assert.equal(actual.returns.size, 0);
+  assert.equal(actual.unknowns.size, 0);
+});
+
 test('mutating recursion keeps the selected call, writes, and the analysis-limit unknown', () => {
   const { root, actual } = parity(`class State { timestamp: number; }
     function repeat(state: State): void { state.timestamp = 1; repeat(state); }`, 'repeat');
@@ -183,6 +309,37 @@ test('nested blocks across local calls reach a combined analysis limit rather th
   const { actual } = parity(chain(8, 16), 'step0');
   assert.equal(actual.unknowns.size, 0);
   assert.ok([...actual.calls].some(c => c.intrinsic === IntrinsicOperation.DATE_NOW));
+});
+
+function provenanceFanout(stages) {
+  const steps = Array.from({ length: stages }, (_, i) => `let p${i + 1} = double(p${i});`).join('\n');
+  return `class Node { left: Node; right: Node; stamp: number; }
+    function double(node: Node): Node { node.left = node.right; return node.left; }
+    function run(p0: Node): Node {
+      p0.stamp = Date.now();
+      ${steps}
+      return p${stages};
+    }`;
+}
+
+test('borrowed path fanout has exact seven-channel parity below the work limit', () => {
+  const { actual } = parity(provenanceFanout(4), 'run');
+  assert.equal(actual.returns.size, 16);
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('aggregate provenance work is bounded before a clean eight-stage fanout completes', () => {
+  const { closure, root, program } = checked(provenanceFanout(8), 'run');
+  const actual = summarizeEffects(closure, file, root);
+  assert.ok(actual.unknowns.size > 0);
+  assert.ok([...actual.unknowns].every(u => u.kind === UnknownKind.ANALYSIS_LIMIT));
+  assert.ok([...actual.writes].some(p => p.root === root.params[0] && p.fields[0] === program.statements[0].fields[2]));
+  assert.ok([...actual.calls].some(c => c.intrinsic === IntrinsicOperation.DATE_NOW));
+  assert.ok([...actual.calls].some(c => c.candidates[0] === program.statements[1]));
+  assert.ok(actual.reads.size > 0 && actual.aliases.size > 0 && actual.escapes.size > 0);
+  assert.equal(actual.returns.size, 0);
+  const publishedTargets = [...actual.aliases].reduce((count, alias) => count + alias.targets.size, 0);
+  assert.ok(publishedTargets < 32768, `copied ${publishedTargets} alias targets`);
 });
 
 test('a local never body retains its earlier write and throw, not either caller successor', () => {
@@ -252,6 +409,56 @@ test('a throwing argument preserves earlier evaluation and marks the JVM diverge
   assert.equal(actual.returns.size, 0);
 });
 
+test('an abrupt nominal initializer cuts off later fields and cannot return or escape the allocation', () => {
+  const source = `class State { before: number; after: number; }
+    class Product { last: number; middle: number; first: number; }
+    function stop(error: Error): never { throw error; }
+    function fail(error: Error): number { return stop(error); }
+    function run(state: State, error: Error): Product {
+      return { first: state.before = Date.now(), middle: fail(error), last: state.after = 2 };
+    }`;
+  const { closure, root, program } = checked(source, 'run');
+  const literal = root.body.statements[0].expr;
+  const actual = summarizeEffects(closure, file, root);
+  assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [[literal, UnknownKind.UNSUPPORTED]]);
+  assert.deepEqual([...actual.writes].map(p => p.fields[0]), [program.statements[0].fields[0]]);
+  assert.equal(actual.returns.size, 0);
+  assert.deepEqual([...actual.escapes].map(p => p.root), [root.params[1]]);
+
+  // Frozen JVM reaches no later initializer either, but still publishes the literal root.
+  const frozen = oracle('run', source);
+  const allocation = `allocation:${coord(literal)}@`;
+  assert.ok(frozen.includes(`returns|${allocation}`));
+  assert.ok(frozen.includes(`escapes|${allocation}`));
+  assert.ok(frozen.includes(`aliases|${coord(literal)}|${allocation}|${allocation}`));
+  assert.deepEqual(project(actual).filter(line => !line.startsWith('unknowns|')),
+    frozen.filter(line => !line.includes(allocation)));
+});
+
+test('an abrupt eager operand cuts off the right operand and enclosing store', () => {
+  const source = `class State { before: number; after: number; }
+    function stop(error: Error): never { throw error; }
+    function fail(error: Error): number { return stop(error); }
+    function run(state: State, error: Error): void {
+      state.after = ((state.before = Date.now()) + fail(error)) + (state.after = 2);
+    }`;
+  const { closure, root, program } = checked(source, 'run');
+  const assignment = root.body.statements[0].expr;
+  const actual = summarizeEffects(closure, file, root);
+  assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
+    [assignment.value.left, UnknownKind.UNSUPPORTED],
+    [assignment.value, UnknownKind.UNSUPPORTED],
+    [assignment, UnknownKind.UNSUPPORTED],
+  ]);
+  assert.deepEqual([...actual.writes].map(p => p.fields[0]), [program.statements[0].fields[0]]);
+  assert.deepEqual([...actual.escapes].map(p => p.root), [root.params[1]]);
+  const frozen = oracle('run', source);
+  const divergent = `writes|${coord(root.params[0])}/${coord(program.statements[0].fields[1])}`;
+  assert.ok(frozen.includes(divergent), 'frozen walker records the enclosing store');
+  assert.deepEqual(project(actual).filter(line => !line.startsWith('unknowns|')),
+    frozen.filter(line => line !== divergent));
+});
+
 test('a partial non-never callee does not hide a potentially reached caller successor', () => {
   const { closure, root, program } = checked(`class State { timestamp: number; }
     function maybe(flag: boolean, error: Error): void { if (flag) { return; } throw error; }
@@ -306,16 +513,59 @@ test('a builtin Error parameter is a value; its synthetic fields are outside the
   ]);
 });
 
-test('contextual assertions and narrowing control flow remain explicitly unsupported', () => {
-  for (const [source, select] of [
-    ['function f(value: unknown): number { return value as number; }', root => root.body.statements[0].expr],
-    ['function f(value: number | null): number { if (value !== null) { return value; } return 0; }',
-      root => root.body.statements[0]],
-  ]) {
-    const { closure, root } = checked(source, 'f');
-    const summary = summarizeEffects(closure, file, root);
-    assert.deepEqual([...summary.unknowns].map(u => [u.at, u.kind]), [[select(root), UnknownKind.UNSUPPORTED]]);
-  }
+test('checked scalar assertions preserve the operand origin and its read', () => {
+  const { root, actual } = parity('function f(value: unknown): number { return value as number; }', 'f');
+  const [returned] = actual.returns;
+  assert.equal(returned.root, root.params[0]);
+  assert.ok(actual.reads.has(returned));
+  assert.ok(actual.escapes.has(returned));
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('a checked dependency assertion preserves a returned alias and a placeholder invents no origin', () => {
+  const { root, program, actual } = parity(`class Dependency { state: number; }
+    function keep(dep: Dependency): Dependency { return dep; }
+    function run(raw: unknown): number {
+      let dep = keep(raw as Dependency);
+      let placeholder = (undefined as unknown) as Dependency;
+      return dep.state;
+    }`, 'run');
+  const [dep, placeholder] = root.body.statements;
+  const operandAssertion = dep.initializer.args[0];
+  const assertionAlias = [...actual.aliases].find(fact => fact.at === operandAssertion);
+  assert.equal(assertionAlias.slot.root, root.params[0]);
+  assert.ok([...actual.aliases].some(fact => fact.at === dep && fact.targets.has(assertionAlias.slot)));
+  assert.ok(![...actual.aliases].some(fact => fact.at === placeholder || fact.at === placeholder.initializer));
+  const [returned] = actual.returns;
+  assert.equal(returned.root, root.params[0]);
+  assert.deepEqual(returned.fields, [program.statements[0].fields[0]]);
+  assert.ok(actual.reads.has(returned));
+  assert.equal(actual.unknowns.size, 0);
+});
+
+test('an assertion with an abrupt operand preserves reached effects but has no result', () => {
+  const source = `class Dependency { state: number; }
+    function stop(error: Error): never { throw error; }
+    function fail(error: Error): unknown { return stop(error); }
+    function run(error: Error): Dependency { return fail(error) as Dependency; }`;
+  const { closure, root } = checked(source, 'run');
+  const actual = summarizeEffects(closure, file, root);
+  assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
+    [root.body.statements[0].expr, UnknownKind.UNSUPPORTED],
+  ]);
+  assert.deepEqual([...actual.escapes].map(p => p.root), [root.params[0]]);
+  assert.equal(actual.returns.size, 0);
+  assert.deepEqual(project(actual).filter(line => !line.startsWith('unknowns|')), oracle('run', source));
+});
+
+test('unchecked flow in a narrowing branch remains explicitly unsupported', () => {
+  const { closure, root } = checked(`function f(value: number | null): number {
+    if (value !== null) { return value; } return 0;
+  }`, 'f');
+  const summary = summarizeEffects(closure, file, root);
+  assert.deepEqual([...summary.unknowns].map(u => [u.at, u.kind]), [
+    [root.body.statements[0], UnknownKind.UNSUPPORTED],
+  ]);
 });
 
 test('a same-spelled, foreign root cannot acquire a complete summary', () => {
@@ -345,6 +595,141 @@ test('checked array edges are matched in order, even after child effects would b
   root.body.statements.reverse();
   const summary = summarizeEffects(closure, file, root);
   assert.deepEqual([...summary.unknowns].map(u => [u.at, u.kind]), [[root, UnknownKind.UNRESOLVED_TYPE]]);
+});
+
+test('literal, eager-operand, and assertion syntax edges are stamped before analysis', () => {
+  const { closure, root } = checked(`class Product { value: number; revision: number; }
+    function make(raw: unknown): Product {
+      return { value: -(raw as number) + Date.now(), revision: 1 };
+    }`, 'make');
+  const literal = root.body.statements[0].expr;
+  const [property, revision] = literal.properties;
+  const binary = property.value;
+  const unary = binary.left;
+  const assertion = unary.expr;
+  const clean = project(summarizeEffects(closure, file, root));
+  for (const [node, key, replacement] of [
+    [literal, 'properties', [revision, property]],
+    [property, 'key', revision.value],
+    [property, 'name', revision.name],
+    [property, 'value', revision.value],
+    [binary, 'left', revision.value],
+    [binary, 'op', ast.BinaryOp.COALESCE],
+    [binary, 'right', revision.value],
+    [binary.right.callee, 'field', 'other'],
+    [binary.right.callee.obj, 'name', 'Other'],
+    [unary, 'op', ast.UnaryOp.TYPEOF],
+    [unary, 'expr', revision.value],
+    [assertion, 'value', revision.value],
+    [assertion, 'target', new ast.NamedType(assertion.target.span, 'number')],
+  ]) {
+    const original = node[key];
+    node[key] = replacement;
+    const actual = summarizeEffects(closure, file, root);
+    assert.deepEqual(project(actual), [`unknowns|${coord(root)}|UNRESOLVED_TYPE`], `${coord(node)}.${key}`);
+    node[key] = original;
+    assert.deepEqual(project(summarizeEffects(closure, file, root)), clean);
+  }
+});
+
+test('in-place member and binding selector edits invalidate the checked literal', () => {
+  const { closure, root, program } = checked(`class Row { value: number; }
+    class State { left: Row; right: Row; }
+    class Box { r: Row; }
+    function make(s: State): Box { return { r: s.left }; }`, 'make');
+  const member = root.body.statements[0].expr.properties[0].value;
+  const clean = summarizeEffects(closure, file, root);
+  assert.ok([...clean.reads].some(p => p.fields[0] === program.statements[1].fields[0]));
+  for (const [node, key, replacement] of [
+    [member, 'field', 'right'],
+    [member.obj, 'name', 'other'],
+    [root.params[0], 'name', 'other'],
+    [root.params[0].type, 'name', 'Box'],
+    [root.returnType, 'name', 'Row'],
+    [program.statements[1].fields[0], 'name', 'replaced'],
+    [program.statements[1].fields[0].type, 'name', 'Box'],
+    [program.statements[2], 'name', 'Other'],
+  ]) {
+    const original = node[key];
+    node[key] = replacement;
+    assert.deepEqual(project(summarizeEffects(closure, file, root)),
+      [`unknowns|${coord(root)}|UNRESOLVED_TYPE`], `${coord(node)}.${key}`);
+    node[key] = original;
+  }
+  assert.deepEqual(project(summarizeEffects(closure, file, root)), project(clean));
+});
+
+test('in-place edits to checked assertion targets and nested annotations invalidate provenance', () => {
+  const { closure, root, program } = checked(`class A { x: number; } class B { x: number; }
+    function read(raw: unknown): number {
+      let callback: ((p: readonly A[]) => A | null) = raw as ((p: readonly A[]) => A | null);
+      return (raw as A).x;
+    }`, 'read');
+  const [variable, returned] = root.body.statements;
+  const simpleTarget = returned.expr.obj.target;
+  const callbackTarget = variable.initializer.target;
+  const [param] = callbackTarget.params;
+  const array = param.type;
+  const nullable = callbackTarget.returnType;
+  const clean = summarizeEffects(closure, file, root);
+  assert.ok([...clean.reads].some(p => p.fields[0] === program.statements[0].fields[0]));
+  for (const [node, key, replacement] of [
+    [simpleTarget, 'name', 'B'],
+    [callbackTarget, 'isAsync', true],
+    [callbackTarget, 'params', []],
+    [param, 'type', simpleTarget],
+    [array, 'elementType', simpleTarget],
+    [array, 'readonly', false],
+    [array.elementType, 'name', 'B'],
+    [nullable, 'innerType', simpleTarget],
+    [nullable, 'undefinedMember', true],
+    [variable.typeAnnotation.returnType.innerType, 'name', 'B'],
+  ]) {
+    const original = node[key];
+    node[key] = replacement;
+    assert.deepEqual(project(summarizeEffects(closure, file, root)),
+      [`unknowns|${coord(root)}|UNRESOLVED_TYPE`], `${coord(node)}.${key}`);
+    node[key] = original;
+  }
+  assert.deepEqual(project(summarizeEffects(closure, file, root)), project(clean));
+});
+
+test('import syntax and borrowed provider declarations are checked before analysis', () => {
+  const { closure, root, program } = checked(`import * as host from "host.d.deal";
+    function run(raw: unknown): host.Dep { host.terminate(); return raw as host.Dep; }`, 'run',
+  { 'host.d.deal': 'export class Dep {} export function terminate(): void;' });
+  const provider = closure.programOf('host.d.deal').statements[1].declaration;
+  const target = root.body.statements[1].expr.target;
+  for (const [node, key, replacement] of [
+    [program.statements[0], 'alias', 'other'],
+    [program.statements[0], 'modulePath', 'other.d.deal'],
+    [target, 'moduleName', 'other'],
+    [target, 'typeName', 'Other'],
+    [provider, 'name', 'other'],
+    [provider.returnType, 'name', 'never'],
+  ]) {
+    const original = node[key];
+    node[key] = replacement;
+    assert.deepEqual(project(summarizeEffects(closure, file, root)),
+      [`unknowns|${coord(root)}|UNRESOLVED_TYPE`], `${coord(node)}.${key}`);
+    node[key] = original;
+  }
+});
+
+test('lazy operators and nonnominal object literals remain explicitly unsupported', () => {
+  for (const source of [
+    'function f(flag: boolean): boolean { return flag && Date.now() > 0; }',
+    'function f(n: number | null): number { return n ?? Date.now(); }',
+    'function f(): Record<string, unknown> { return { ["time"]: Date.now() }; }',
+  ]) {
+    const { closure, root } = checked(source, 'f');
+    const actual = summarizeEffects(closure, file, root);
+    assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
+      [root.body.statements[0].expr, UnknownKind.UNSUPPORTED],
+    ]);
+    assert.equal(actual.calls.size, 0);
+    assert.equal(actual.returns.size, 0);
+  }
 });
 
 test('invalid module shape and checker errors cannot produce an analysis input', () => {

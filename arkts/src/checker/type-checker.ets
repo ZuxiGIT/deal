@@ -121,6 +121,7 @@ export class TypeChecker {
   private readonly resolvedBindings = new Map<IdentifierExpr, Symbol>();
   private readonly selectedIntrinsics = new Map<CallExpr, IntrinsicOperation>();
   private readonly selectedMembers = new Map<MemberAccessExpr, SelectedTarget>();
+  private readonly selectedProperties = new Map<Property, ClassField>();
   private readonly selectedCallees = new Map<CallExpr, SelectedTarget>();
   private readonly lostRefinementReads: Map<ExpressionNode, LostBindingRefinement> = new Map<ExpressionNode, LostBindingRefinement>();
   private readonly propertyReadEpochs: Map<ExpressionNode, PropertyEpoch> = new Map<ExpressionNode, PropertyEpoch>();
@@ -194,7 +195,7 @@ export class TypeChecker {
       new Map<IdentifierExpr, Symbol>(checker.resolvedBindings),
       new CheckedSelections(checker.selectedIntrinsics, checker.selectedMembers,
         nameResolver.selectedTypes, nameResolver.selectedNamespaces, nameResolver.selectedAnnotations,
-        checker.selectedCallees, nameResolver.selectedDeclarations));
+        checker.selectedCallees, nameResolver.selectedDeclarations, checker.selectedProperties));
   }
 
   static hasErrors(diagnostics: CompilerDiagnostic[]): boolean {
@@ -3514,6 +3515,7 @@ export class TypeChecker {
       if (field === undefined) {
         continue;
       }
+      this.selectedProperties.set(property, field);
       const fieldType = fieldTypes.get(field.name) as DealType;
       const savedExpected = this.expectedType;
       const savedContextualClass = this.contextualClassDecl;

@@ -1,17 +1,30 @@
-// Internal effect facts for one checked module. An AST declaration object is
-// the binding identity here; none of these objects are transport handles.
-import { ClassField, ExpressionNode, FunctionExpr, Parameter, StatementNode } from '../ast/nodes';
+// Internal effect facts for one checked module. AST objects identify bindings
+// and occurrences; none of these facts are transport handles.
+import { CallExpr, ClassField, ExpressionNode, FunctionExpr, ObjectLiteralExpr, Parameter, Property,
+  StatementNode } from '../ast/nodes';
 import { IntrinsicOperation } from '../checker/intrinsic-operation';
 
 export type EffectBinding = StatementNode | Parameter | ClassField | FunctionExpr;
-export type EffectSite = StatementNode | ExpressionNode | Parameter;
+export type EffectSite = StatementNode | ExpressionNode | Parameter | Property;
 
-// The current slice models binding roots and exact field steps only.
+// Allocation and call-site occurrences are identities, not source coordinates.
+export class AllocationRoot {
+  readonly site: ObjectLiteralExpr;
+  readonly context: ReadonlyArray<CallExpr>;
+
+  constructor(site: ObjectLiteralExpr, context: ReadonlyArray<CallExpr>) {
+    this.site = site;
+    this.context = context.slice();
+  }
+}
+
+export type EffectRoot = EffectBinding | AllocationRoot;
+
 export class AccessPath {
-  readonly root: EffectBinding;
+  readonly root: EffectRoot;
   readonly fields: ReadonlyArray<ClassField>;
 
-  constructor(root: EffectBinding, fields: ClassField[]) {
+  constructor(root: EffectRoot, fields: ClassField[]) {
     this.root = root;
     this.fields = fields.slice();
   }
