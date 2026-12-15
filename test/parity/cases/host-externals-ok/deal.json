@@ -1,1 +1,0 @@
-{"languageVersion": "1.5", "backend": "js", "moduleRoots": ["src"], "externals": {"calendar": {"declaration": "calendar.d.deal"}}}

@@ -18,7 +18,6 @@ From the DEAL repository root:
 
 ```sh
 export ARKTS_JVM_CLASSES=/path/to/frozen/classes
-ARKTS_COMPILER=arkts/host-run.cjs tools/parity-js.sh compare
 NODE_OPTIONS=--max-old-space-size=512 node --test arkts/parity.test.cjs arkts/object-key-parity.test.cjs arkts/native-parity-suite.test.cjs
 ```
 

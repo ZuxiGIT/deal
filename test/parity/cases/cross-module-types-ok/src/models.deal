@@ -1,8 +1,0 @@
-export class Item {
-  label: string;
-}
-
-export class Bundle {
-  items: Item[];
-  total: number;
-}

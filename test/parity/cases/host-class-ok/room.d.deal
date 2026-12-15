@@ -1,4 +1,0 @@
-export class Room {
-  name: string;
-  capacity: number;
-}
