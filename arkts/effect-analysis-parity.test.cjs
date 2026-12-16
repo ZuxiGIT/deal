@@ -10,7 +10,7 @@ const ast = require('./src/ast/nodes.ets');
 const { SuppliedSourceClosure } = require('./src/project/supplied-source-closure.ets');
 const { IntrinsicOperation } = require('./src/checker/intrinsic-operation.ets');
 const { summarizeEffects } = require('./src/amend/effect-analysis.ets');
-const { AllocationRoot, Dispatch, UnknownKind } = require('./src/amend/effect-facts.ets');
+const { AllocationRoot, Dispatch, ElementStep, KeyStep, UnknownKind } = require('./src/amend/effect-facts.ets');
 
 let cp;
 function oracle(root, source) {
@@ -57,7 +57,8 @@ const coord = node => `${node.constructor.name}@${node.span.file}:${node.span.st
 function access(p) {
   const root = p.root instanceof AllocationRoot
     ? `allocation:${coord(p.root.site)}@${p.root.context.map(coord).join(',')}` : coord(p.root);
-  return [root, ...p.fields.map(coord)].join('/');
+  return [root, ...p.fields.map(step => step instanceof ElementStep ? 'element'
+    : step instanceof KeyStep ? `key:${step.name}` : coord(step))].join('/');
 }
 function project(summary) {
   const lines = [];
@@ -284,6 +285,78 @@ test('eager arithmetic and comparisons traverse operands but have no result orig
   assert.equal(actual.unknowns.size, 0);
 });
 
+test('branch joins preserve each reaching alias without writing through a returned branch', () => {
+  const { root, actual } = parity(`class Row { value: number; }
+    function update(first: Row, second: Row, flag: boolean, early: boolean): Row {
+      let chosen = first;
+      if (flag) { if (early) { return first; } chosen = second; }
+      chosen.value = 7;
+      return chosen;
+    }`, 'update');
+  assert.equal(actual.unknowns.size, 0);
+  assert.deepEqual(new Set([...actual.writes].filter(p => p.fields.length === 1).map(p => p.root)),
+    new Set(root.params.slice(0, 2)));
+  assert.deepEqual(new Set([...actual.returns].map(p => p.root)), new Set(root.params.slice(0, 2)));
+});
+
+test('an early return inside a branch cannot feed effects into its successor', () => {
+  const { root, actual } = parity(`class Row { value: number; }
+    function update(first: Row, second: Row, early: boolean): Row {
+      let chosen = first;
+      if (early) { chosen = second; return chosen; }
+      chosen.value = 7;
+      return chosen;
+    }`, 'update');
+  assert.equal(actual.unknowns.size, 0);
+  assert.deepEqual([...actual.writes].filter(p => p.fields.length === 1).map(p => p.root), [root.params[0]]);
+  assert.deepEqual(new Set([...actual.returns].map(p => p.root)), new Set(root.params.slice(0, 2)));
+});
+
+test('string iteration keeps element origins and early exits without losing loop effects', () => {
+  const { root, actual } = parity(`function scan(text: string, stop: string): string {
+      let found = "";
+      for (let ch of text) {
+        if (ch === stop) { return ch; }
+        if (ch === "+" || ch === "-") { continue; }
+        found = ch;
+        if (!(ch === "0")) { break; }
+      }
+      return found;
+    }`, 'scan');
+  assert.equal(actual.unknowns.size, 0);
+  assert.ok([...actual.reads].some(p => p.root === root.params[0] && p.fields[0] instanceof ElementStep));
+  assert.ok([...actual.returns].some(p => p.root === root.params[0] && p.fields[0] instanceof ElementStep));
+});
+
+test('writes through a loop element retain the borrowed state origin', () => {
+  const { root, actual } = parity(`class Row { value: number; } class State { rows: Row[]; }
+    function update(state: State, stop: boolean): void {
+      for (let row of state.rows) {
+        if (stop) { break; }
+        row.value = 7;
+      }
+    }`, 'update');
+  assert.equal(actual.unknowns.size, 0);
+  assert.equal(actual.writes.size, 1);
+  const [write] = actual.writes;
+  assert.equal(write.root, root.params[0]);
+  assert.deepEqual(write.fields.map(step => step.name), ['rows', '[]', 'value']);
+});
+
+test('a loop carries heap writes into later iterations and keeps the zero-trip path', () => {
+  const { root, actual } = parity(`class Row { value: number; } class State { current: Row; }
+    function update(state: State, replacement: Row, again: boolean): void {
+      while (again) {
+        state.current.value = 7;
+        state.current = replacement;
+      }
+      state.current.value = 9;
+    }`, 'update');
+  assert.equal(actual.unknowns.size, 0);
+  assert.ok([...actual.writes].some(p => p.root === root.params[0] && p.fields.length === 2));
+  assert.ok([...actual.writes].some(p => p.root === root.params[1] && p.fields.length === 1));
+});
+
 test('mutating recursion keeps the selected call, writes, and the analysis-limit unknown', () => {
   const { root, actual } = parity(`class State { timestamp: number; }
     function repeat(state: State): void { state.timestamp = 1; repeat(state); }`, 'repeat');
@@ -459,18 +532,65 @@ test('an abrupt eager operand cuts off the right operand and enclosing store', (
     frozen.filter(line => line !== divergent));
 });
 
-test('a partial non-never callee does not hide a potentially reached caller successor', () => {
-  const { closure, root, program } = checked(`class State { timestamp: number; }
+test('an abrupt index operand marks the interrupted index and member accesses partial', () => {
+  const source = `class Row { score: number; }
+    function stop(error: Error): never { throw error; }
+    function fail(row: Row, error: Error): number { row.score = Date.now(); return stop(error); }
+    function run(rows: Row[], row: Row, error: Error): number {
+      rows[fail(row, error)].score;
+      row.score = 2;
+      return row.score;
+    }`;
+  const { closure, root, program } = checked(source, 'run');
+  const actual = summarizeEffects(closure, file, root);
+  const member = root.body.statements[0].expr;
+  const index = member.obj;
+  const [field] = program.statements[0].fields;
+  const elementPath = `${coord(root.params[0])}/element`;
+  const scorePath = `${elementPath}/${coord(field)}`;
+  const frozen = oracle('run', source);
+  const divergent = [
+    `aliases|${coord(index)}|${elementPath}|${elementPath}`,
+    `reads|${elementPath}`,
+    `reads|${scorePath}`,
+  ];
+  for (const fact of divergent) assert.ok(frozen.includes(fact), fact);
+  assert.ok(frozen.every(line => !line.startsWith('unknowns|')));
+  assert.deepEqual(project(actual).filter(line => !line.startsWith('unknowns|')),
+    frozen.filter(line => !divergent.includes(line)));
+  assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
+    [index, UnknownKind.UNSUPPORTED],
+    [member, UnknownKind.UNSUPPORTED],
+  ]);
+  const [write] = actual.writes;
+  assert.equal(actual.writes.size, 1);
+  assert.equal(write.root, root.params[1]);
+  assert.deepEqual(write.fields, [field]);
+  assert.deepEqual([...actual.escapes].map(p => p.root), [root.params[2]]);
+  assert.equal(actual.returns.size, 0);
+});
+
+test('a callee that can return or throw preserves the caller successor', () => {
+  const { root, actual } = parity(`class State { timestamp: number; }
     function maybe(flag: boolean, error: Error): void { if (flag) { return; } throw error; }
     function run(flag: boolean, error: Error, state: State): void {
       maybe(flag, error); state.timestamp = Date.now();
     }`, 'run');
+  assert.equal(actual.unknowns.size, 0);
+  assert.equal(actual.writes.size, 1);
+  assert.equal([...actual.writes][0].root, root.params[2]);
+});
+
+test('a partial non-never callee does not hide a potentially reached caller successor', () => {
+  const { closure, root, program } = checked(`class State { timestamp: number; }
+    function maybe(error: Error): void { try { throw error; } catch (caught) { return; } throw error; }
+    function run(error: Error, state: State): void { maybe(error); state.timestamp = Date.now(); }`, 'run');
   const actual = summarizeEffects(closure, file, root);
   assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
     [program.statements[1].body.statements[0], UnknownKind.UNSUPPORTED],
   ]);
   assert.equal(actual.writes.size, 1);
-  assert.equal([...actual.writes][0].root, root.params[2]);
+  assert.equal([...actual.writes][0].root, root.params[1]);
 });
 
 test('an imported never declaration keeps its checked call target without analyzing the provider', () => {
@@ -492,7 +612,7 @@ test('an imported never declaration keeps its checked call target without analyz
 test('unsupported reached nodes fail closed without erasing a subsequent dynamic call', () => {
   const { closure, root } = checked(`class Timer { now: () => number; }
     function run(timer: Timer, flag: boolean): number {
-      if (flag) { Date.now(); } return timer.now();
+      try { if (flag) { Date.now(); } } catch (error) {} return timer.now();
     }`, 'run');
   const { unknowns } = summarizeEffects(closure, file, root);
   assert.deepEqual([...unknowns].map(u => [u.at, u.kind]), [
@@ -558,14 +678,12 @@ test('an assertion with an abrupt operand preserves reached effects but has no r
   assert.deepEqual(project(actual).filter(line => !line.startsWith('unknowns|')), oracle('run', source));
 });
 
-test('unchecked flow in a narrowing branch remains explicitly unsupported', () => {
-  const { closure, root } = checked(`function f(value: number | null): number {
+test('a checked nullable scalar narrowing branch preserves its origin', () => {
+  const { root, actual } = parity(`function f(value: number | null): number {
     if (value !== null) { return value; } return 0;
   }`, 'f');
-  const summary = summarizeEffects(closure, file, root);
-  assert.deepEqual([...summary.unknowns].map(u => [u.at, u.kind]), [
-    [root.body.statements[0], UnknownKind.UNSUPPORTED],
-  ]);
+  assert.equal(actual.unknowns.size, 0);
+  assert.deepEqual([...actual.returns].map(p => p.root), [root.params[0]]);
 });
 
 test('a same-spelled, foreign root cannot acquire a complete summary', () => {
@@ -716,20 +834,25 @@ test('import syntax and borrowed provider declarations are checked before analys
   }
 });
 
-test('lazy operators and nonnominal object literals remain explicitly unsupported', () => {
+test('lazy operators retain effects of the potentially reached right operand', () => {
   for (const source of [
     'function f(flag: boolean): boolean { return flag && Date.now() > 0; }',
     'function f(n: number | null): number { return n ?? Date.now(); }',
-    'function f(): Record<string, unknown> { return { ["time"]: Date.now() }; }',
   ]) {
-    const { closure, root } = checked(source, 'f');
-    const actual = summarizeEffects(closure, file, root);
-    assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
-      [root.body.statements[0].expr, UnknownKind.UNSUPPORTED],
-    ]);
-    assert.equal(actual.calls.size, 0);
-    assert.equal(actual.returns.size, 0);
+    const { actual } = parity(source, 'f');
+    assert.equal(actual.unknowns.size, 0);
+    assert.equal([...actual.calls][0].intrinsic, IntrinsicOperation.DATE_NOW);
   }
+});
+
+test('nonnominal object literals remain explicitly unsupported', () => {
+  const { closure, root } = checked('function f(): Record<string, unknown> { return { ["time"]: Date.now() }; }', 'f');
+  const actual = summarizeEffects(closure, file, root);
+  assert.deepEqual([...actual.unknowns].map(u => [u.at, u.kind]), [
+    [root.body.statements[0].expr, UnknownKind.UNSUPPORTED],
+  ]);
+  assert.equal(actual.calls.size, 0);
+  assert.equal(actual.returns.size, 0);
 });
 
 test('invalid module shape and checker errors cannot produce an analysis input', () => {

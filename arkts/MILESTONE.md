@@ -45,14 +45,14 @@ interprocess locking. An unavailable coordinator reports an operational
 ## Internal effect analysis
 
 `src/amend/effect-analysis.ets` takes an exact AST root from a clean supplied-source
-closure and rejects changes to the syntax edges it consumes. It models
-straight-line synchronous functions (including throw and `never` completion),
-local calls with parameter substitution, exact local fields, and checker-selected
-`Date.now` memory effects. Imported and opaque callees remain unknown. Syntax
-and calls share a traversal depth budget. If an operand cannot complete, the
-walker skips the pending invocation or store and marks the expression partial
-rather than claiming parity with the JVM's broader facts. Completeness does not
-imply determinism. Do not use these internal facts for admission.
+closure and rejects changes to the syntax edges it consumes. It models bounded
+synchronous control flow, local calls with parameter substitution, nominal
+fields, array elements, and a checked subset of scalar intrinsics. Loop joins
+retain zero-iteration and break exits; only reaching paths advance execution.
+Imported and opaque calls, exception handlers, and other unmodeled syntax retain
+unknowns. Syntax and calls share a traversal depth budget. If an operand cannot
+complete, the walker skips the pending invocation or store and marks the
+expression partial. Completeness does not imply determinism or admission.
 
 Run `node --test arkts/effect-analysis-parity.test.cjs` with `ARKTS_JVM_CLASSES`
 set to compare all seven effect channels in the supported cases.

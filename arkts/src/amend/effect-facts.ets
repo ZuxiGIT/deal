@@ -1,18 +1,20 @@
 // Internal effect facts for one checked module. AST objects identify bindings
 // and occurrences; none of these facts are transport handles.
-import { CallExpr, ClassField, ExpressionNode, FunctionExpr, ObjectLiteralExpr, Parameter, Property,
-  StatementNode } from '../ast/nodes';
+import { ArrayLiteralExpr, CallExpr, ClassField, ExpressionNode, FunctionExpr, ObjectLiteralExpr,
+  Parameter, Property, StatementNode } from '../ast/nodes';
 import { IntrinsicOperation } from '../checker/intrinsic-operation';
 
 export type EffectBinding = StatementNode | Parameter | ClassField | FunctionExpr;
 export type EffectSite = StatementNode | ExpressionNode | Parameter | Property;
 
 // Allocation and call-site occurrences are identities, not source coordinates.
+export type AllocationSite = ObjectLiteralExpr | ArrayLiteralExpr;
+
 export class AllocationRoot {
-  readonly site: ObjectLiteralExpr;
+  readonly site: AllocationSite;
   readonly context: ReadonlyArray<CallExpr>;
 
-  constructor(site: ObjectLiteralExpr, context: ReadonlyArray<CallExpr>) {
+  constructor(site: AllocationSite, context: ReadonlyArray<CallExpr>) {
     this.site = site;
     this.context = context.slice();
   }
@@ -20,11 +22,28 @@ export class AllocationRoot {
 
 export type EffectRoot = EffectBinding | AllocationRoot;
 
+export class ElementStep {
+  static readonly INSTANCE: ElementStep = new ElementStep();
+  readonly name: string = '[]';
+
+  private constructor() {}
+}
+
+export class KeyStep {
+  readonly name: string;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+export type PathStep = ClassField | ElementStep | KeyStep;
+
 export class AccessPath {
   readonly root: EffectRoot;
-  readonly fields: ReadonlyArray<ClassField>;
+  readonly fields: ReadonlyArray<PathStep>;
 
-  constructor(root: EffectRoot, fields: ClassField[]) {
+  constructor(root: EffectRoot, fields: PathStep[]) {
     this.root = root;
     this.fields = fields.slice();
   }
