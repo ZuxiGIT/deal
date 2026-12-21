@@ -162,15 +162,7 @@ class UiSyntaxViewParser extends UiExpressionParser {
       this.fail('UI1014', 'Structural control flow is not namespaced; write ' + structural
         + '(...) instead of ui.' + structural + '(...)', start);
     }
-    if (this.matchText('When')) {
-      const open = this.requireText('(');
-      const condition = this.expression();
-      this.requireText(')');
-      const conditionSpan = this.span(open);
-      const yes = this.body();
-      const no = this.matchText('Else') ? this.body() : null;
-      return new UiSyntaxWhen(condition, conditionSpan, yes, no, this.span(start));
-    }
+    if (this.atText('When')) return this.whenNode();
     if (this.matchText('ForEach')) {
       const open = this.requireText('(');
       if (!this.at(TokenKind.ID)) this.collectionError();
@@ -213,6 +205,27 @@ class UiSyntaxViewParser extends UiExpressionParser {
     const body = this.atText('{') ? this.body() : null;
     this.matchText(';');
     return new UiSyntaxCall(name, args, argumentSpan, body, this.span(start));
+  }
+
+  private whenNode(): UiSyntaxWhen {
+    const start = this.requireText('When');
+    const open = this.requireText('(');
+    const condition = this.expression();
+    this.requireText(')');
+    const conditionSpan = this.span(open);
+    const yes = this.body();
+    let no: UiSyntaxBody | null = null;
+    if (this.matchText('Else')) {
+      if (this.atText('When')) {
+        const nested = this.whenNode();
+        no = new UiSyntaxBody(nested.span, [nested]);
+      } else if (this.atText('{')) {
+        no = this.body();
+      } else {
+        this.fail('UI1009', "Expected '{' or 'When' after Else", this.peek());
+      }
+    }
+    return new UiSyntaxWhen(condition, conditionSpan, yes, no, this.span(start));
   }
 
   private collectionError(): void {

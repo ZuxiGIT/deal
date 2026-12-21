@@ -164,6 +164,7 @@ for (const [name, source] of [
   ['roots', 'view A(): View { When(x) { a.Section() { b.Section() } } Else { ForEach(rows, row: Row, key: row.id) { b.Box() { b.Section() } } } Box() { Inner() } } view B(): View { Section() { Wrapper() { Section() } } }'],
   ['delimiters', 'view A(): View { Box(value: "}", other: "(") {} ; Box() Box(value: "// @ui-root") }'],
   ['emptyStructural', 'view A(): View { When(true) {} Else {} ForEach(rows, row: Row, key: row.id) {} }'],
+  ['elseWhen', 'view A(): View { When(a) { A() } Else When(b) { B() } Else When(c) {} Else { C() } D() }'],
   ['multipleImports', 'import * as a from "a" import * as b from "b" view A(): View { a.Box() }'],
 ]) test(`complete syntax and FragmentRegions facts: ${name}`, () => {
   const [file, ref] = oracle('view-' + name, source);
@@ -196,6 +197,8 @@ for (const [name, source, code] of [
   ['laterView', 'view A(): View {} view B(): View { Box(value: x +) }', 'UI1007'],
   ['trailing', 'view A(): View {} garbage', 'UI1009'],
   ['if', 'view A(): View { if(x) {} }', 'UI1021'], ['jsx', 'view A(): View { <Box/> }', 'UI1021'],
+  ['returnNode', 'view A(): View { return ui.Column() {} }', 'UI1009'],
+  ['invalidElse', 'view A(): View { When(a) {} Else Column() }', 'UI1009'],
   ['namespace', 'view A(): View { ui.When(x) {} }', 'UI1014'],
   ['computedEach', 'view A(): View { ForEach(rows.filter(), row: Row, key: row.id) {} }', 'UI1022'],
   ['arrayEach', 'view A(): View { ForEach([], row: Row, key: row.id) {} }', 'UI1022'],

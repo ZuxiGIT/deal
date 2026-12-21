@@ -273,22 +273,23 @@ export class UiParser extends UiExpressionParser {
 
   private node(): Node {
     const start = this.peek();
+    if (this.atText('if')) {
+      this.unsupported('UI1021', 'Imperative if is not a view node; use When(condition) { ... } Else { ... }', start);
+    }
+    if (this.atText('<')) {
+      this.unsupported('UI1021', 'JSX is not supported; use a named component invocation', start);
+    }
     if (this.atNamespacedStructural('When') || this.atNamespacedStructural('ForEach')) {
       const structural = this.tokens[this.position + 2].text;
       this.fail('UI1014', 'Structural control flow is not namespaced; write ' + structural
         + '(...) instead of ui.' + structural + '(...)', start);
     }
-    if (this.matchText('When')) {
-      this.requireText('(');
-      const condition = this.expression();
-      this.requireText(')');
-      const yes = this.nodes();
-      const no = this.matchText('Else') ? this.nodes() : [];
-      return new When(condition, yes, no, this.span(start));
-    }
+    if (this.atText('When')) return this.whenNode();
     if (this.matchText('ForEach')) {
       this.requireText('(');
+      if (!this.at(TokenKind.ID)) this.collectionError();
       const source = this.path();
+      if (!this.atText(',')) this.collectionError();
       this.requireText(',');
       const item = this.id();
       this.requireText(':');
@@ -307,12 +308,19 @@ export class UiParser extends UiExpressionParser {
     if (!this.atText(')')) {
       let more = true;
       while (more) {
+        if (this.atText('{')) {
+          this.unsupported('UI1023', 'Object-wrapped props are not supported; write Component(prop: value)', this.peek());
+        }
+        if (!this.at(TokenKind.ID) || this.tokens[this.position + 1]?.text !== ':') {
+          this.unsupported('UI1023', 'Positional arguments are not supported; write Component(prop: value)', this.peek());
+        }
         const argument = this.id();
         this.requireText(':');
+        const value = this.expression();
         if (args.has(argument)) {
           this.fail('UI1004', 'Duplicate argument \'' + argument + '\'', start);
         }
-        args.set(argument, this.expression());
+        args.set(argument, value);
         more = this.matchText(',') && !this.atText(')');
       }
     }
@@ -326,6 +334,29 @@ export class UiParser extends UiExpressionParser {
     }
     this.matchText(';');
     return new Call(name, args, children, childBlock, this.span(start));
+  }
+
+  private whenNode(): When {
+    const start = this.requireText('When');
+    this.requireText('(');
+    const condition = this.expression();
+    this.requireText(')');
+    const yes = this.nodes();
+    let no: Node[] = [];
+    if (this.matchText('Else')) {
+      if (this.atText('When')) {
+        no = [this.whenNode()];
+      } else if (this.atText('{')) {
+        no = this.nodes();
+      } else {
+        this.fail('UI1009', "Expected '{' or 'When' after Else", this.peek());
+      }
+    }
+    return new When(condition, yes, no, this.span(start));
+  }
+
+  private collectionError(): void {
+    this.unsupported('UI1022', 'ForEach requires a direct collection path; prepare computed collections in DEAL', this.peek());
   }
 
   private packDefault(): Expr {

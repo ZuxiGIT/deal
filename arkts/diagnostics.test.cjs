@@ -66,6 +66,34 @@ test('namespaced When recovery includes Else and does not leak lexical scopes', 
   assert.deepEqual(codes(result), ['UI1014', 'UI2024']);
 });
 
+test('checked-view parser accepts Else When and uses the JVM syntax diagnostics', () => {
+  const source = body => `view Main(): View { ${body} }`;
+  const module = UiParser.parseViews(viewPath, source('When(first) {} Else When(next) { Box() } Else {} Tail()'));
+  const [branch, sibling] = module.views[0].nodes;
+  assert.equal(branch.elseNodes[0].condition.parts[0], 'next');
+  assert.equal(sibling.name, 'Tail');
+
+  for (const [body, code, message, guidance] of [
+    ['When(a) {} Else Box()', 'UI1009', "Expected '{' or 'When' after Else", false],
+    ['if (a) {}', 'UI1021', 'Imperative if is not a view node; use When(condition) { ... } Else { ... }', true],
+    ['<Box />', 'UI1021', 'JSX is not supported; use a named component invocation', true],
+    ['ForEach(rows.filter(), row: Row, key: row.id) {}', 'UI1022', 'ForEach requires a direct collection path; prepare computed collections in DEAL', true],
+    ['Box({text: label})', 'UI1023', 'Object-wrapped props are not supported; write Component(prop: value)', true],
+    ['Box(label)', 'UI1023', 'Positional arguments are not supported; write Component(prop: value)', true],
+    ['Box(text: a, text: b)', 'UI1004', "Duplicate argument 'text'", false],
+    ['Box(text: a, text: helper())', 'UI1016', 'Function calls are not supported in view expressions. Compute this value in DEAL and bind a state/row field.', false],
+  ]) {
+    assert.throws(() => UiParser.parseViews(viewPath, source(body)), error => {
+      assert.ok(error instanceof UiDiagnostic);
+      assert.equal(error.code, code);
+      assert.equal(error.message, message);
+      assert.deepEqual(error.facts().guidance, guidance
+        ? ['Compute application values in DEAL; bind declared fields or use When/ForEach in the view.'] : []);
+      return true;
+    });
+  }
+});
+
 test('multiple independent nodes collect in source traversal order', () => {
   const result = inspect(view('ui.Text(value: state.first)\nui.NoSuch()\nui.Text(value: state.second)'));
   assert.deepEqual(codes(result), ['UI2024', 'UI2012', 'UI2024']);
