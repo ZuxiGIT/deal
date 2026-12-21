@@ -495,7 +495,7 @@ export class Parser {
     if (this.match(TokenType.RBRACE)) {
       rbrace = this.previous();
     } else {
-      this.error(DiagnosticCode.E1006, "Expected '}'", this.peek());
+      this.missingCloser(TokenType.RBRACE, DiagnosticCode.E1006, "Expected '}'", lbrace);
       rbrace = this.previousOrCurrent();
     }
     return new Block(this.spanBetween(lbrace, rbrace), statements.slice());
@@ -535,7 +535,7 @@ export class Parser {
     if (this.match(TokenType.RBRACE)) {
       rbrace = this.previous();
     } else {
-      this.error(DiagnosticCode.E1006, "Expected '}' at end of class body", this.peek());
+      this.missingCloser(TokenType.RBRACE, DiagnosticCode.E1006, "Expected '}' at end of class body", lbrace);
       rbrace = this.previousOrCurrent();
     }
     return new ClassDeclaration(this.spanBetween(classToken, rbrace),
@@ -564,8 +564,7 @@ export class Parser {
     }
     const optional = this.match(TokenType.QUESTION);
 
-    if (!this.match(TokenType.COLON)) {
-      this.error(DiagnosticCode.E1008, "Expected ':' after field name", this.peek());
+    if (this.expect(TokenType.COLON, DiagnosticCode.E1008, "Expected ':' after field name") === null) {
       return null;
     }
     const type = this.parseType();
@@ -598,7 +597,11 @@ export class Parser {
     const isAsync = this.match(TokenType.ASYNC);
     const startToken = isAsync ? this.previous() : this.peek();
     if (isAsync && this.peek().line !== startToken.line) {
-      this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+      if (this.v16Syntax) {
+        this.lineTerminatorError('No line terminator between async and function', 'async-function', startToken);
+      } else {
+        this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+      }
     }
     this.advance(); // consumes FUNCTION
     const nameToken = this.expect(TokenType.IDENTIFIER, DiagnosticCode.E1007, "Expected function name after 'function'");
@@ -624,7 +627,13 @@ export class Parser {
       }
     }
     if (isAsync && suffix.isExternal) {
-      this.error(DiagnosticCode.E1011, 'External declarations must omit async', startToken);
+      if (this.v16Syntax) {
+        this.subsetError(DiagnosticCode.E1011, 'External declarations must omit async', startToken,
+          'external-async', 'external declaration without async implementation marker',
+          'External declarations express async results using Promise<T> without the async implementation marker.');
+      } else {
+        this.error(DiagnosticCode.E1011, 'External declarations must omit async', startToken);
+      }
     }
     return new FunctionDeclaration(sp, nameToken.lexeme,
       suffix.params, suffix.returnType, suffix.body, suffix.isAsync, suffix.isExternal);
@@ -633,13 +642,37 @@ export class Parser {
   private parseFunctionSuffix(lparenMessage: string, returnTypeMessage: string,
                               allowExternal: boolean,
                               allowUntypedParameters: boolean): FunctionSuffix | null {
-    this.expect(TokenType.LPAREN, DiagnosticCode.E1009, lparenMessage);
-    const paramResult = this.parseParameterList(allowUntypedParameters);
-    this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after function parameters");
+    const lparen = this.expect(TokenType.LPAREN, DiagnosticCode.E1009, lparenMessage);
+    if (this.v16Syntax && lparen === null) {
+      this.synchronize();
+      return null;
+    }
+    const paramResult = this.parseParameterList(allowUntypedParameters || this.v16Syntax);
+    if (this.v16Syntax && allowExternal) {
+      for (const parameter of paramResult.params) {
+        if (parameter.type === null) {
+          this.error(DiagnosticCode.E1008, 'Function declarations require parameter annotations', this.peek());
+        }
+      }
+    }
+    if (this.v16Syntax && lparen !== null) {
+      this.expectCloser(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after function parameters", lparen);
+    } else {
+      this.expect(TokenType.RPAREN, DiagnosticCode.E1010, "Expected ')' after function parameters");
+    }
 
     if (!this.match(TokenType.COLON)) {
-      this.error(DiagnosticCode.E1011, returnTypeMessage, this.peek());
-      this.synchronize();
+      if (this.v16Syntax) {
+        this.subsetError(DiagnosticCode.E1011,
+          'Function result annotation is required; declare the intended result type', this.peek(),
+          'function-result', ': result type',
+          'Annotate the intended result explicitly; void permits no value return, and async implementations require Promise<R>.',
+          new LanguageDifference('TYPESCRIPT', 'DIFFERENT_SEMANTICS', 'explicit-function-result'));
+        if (this.peek().type === TokenType.LBRACE) { this.parseBlock(); } else { this.synchronize(); }
+      } else {
+        this.error(DiagnosticCode.E1011, returnTypeMessage, this.peek());
+        this.synchronize();
+      }
       return null;
     }
     const result = this.parseResultAnnotation();
@@ -728,7 +761,7 @@ export class Parser {
     if (!this.isAtEnd() && Parser.canStartExpression(this.peek().type)) {
       if (this.peek().line !== retToken.line) {
         if (this.v16Syntax) {
-          this.arrowLineTerminatorError('No line terminator between return and its operand', 'return-operand', retToken);
+          this.lineTerminatorError('No line terminator between return and its operand', 'return-operand', retToken);
         } else {
           this.error(DiagnosticCode.E1007, 'No line terminator between return and its operand', this.peek());
         }
@@ -1048,7 +1081,7 @@ export class Parser {
     const throwToken = this.advance();
     if (this.peek().line !== throwToken.line) {
       if (this.v16Syntax) {
-        this.arrowLineTerminatorError('No line terminator between throw and its operand', 'throw-operand', throwToken);
+        this.lineTerminatorError('No line terminator between throw and its operand', 'throw-operand', throwToken);
       } else {
         this.error(DiagnosticCode.E1007, 'No line terminator between throw and its operand', this.peek());
       }
@@ -1931,8 +1964,9 @@ export class Parser {
         this.synchronize();
         return new LiteralExpr(this.spanOf(token), new NullLiteral());
       }
-      const closer = this.expect(TokenType.RPAREN, DiagnosticCode.E1015,
-        "Expected ')' after expression");
+      const closer = this.v16Syntax
+        ? this.expectCloser(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after expression", token)
+        : this.expect(TokenType.RPAREN, DiagnosticCode.E1015, "Expected ')' after expression");
       if (closer !== null) {
         this.expressionEnvelopes.set(inner,
           this.spanBetweenSpans(this.spanOf(token), this.spanOf(closer)));
@@ -2307,7 +2341,7 @@ export class Parser {
     const async = this.match(TokenType.ASYNC);
     const start = async ? this.previous() : this.peek();
     if (async && start.line !== this.peek().line) {
-      this.arrowLineTerminatorError('No line terminator between async and (', 'async-arrow', start);
+      this.lineTerminatorError('No line terminator between async and (', 'async-arrow', start);
     }
     this.expect(TokenType.LPAREN, DiagnosticCode.E1009, "Expected '(' before arrow parameters");
     const params = this.parseParameterList(true).params;
@@ -2331,7 +2365,7 @@ export class Parser {
       return null;
     }
     if (this.peek().line !== this.previous().line) {
-      this.arrowLineTerminatorError('No line terminator before =>', 'arrow', this.previous());
+      this.lineTerminatorError('No line terminator before =>', 'arrow', this.previous());
     }
     this.expect(TokenType.ARROW, DiagnosticCode.E1012, "Expected '=>' after arrow result");
     if (result.isAsync !== async) {
@@ -2357,7 +2391,7 @@ export class Parser {
       body, result.isAsync, expressionBody);
   }
 
-  private arrowLineTerminatorError(message: string, rule: string, left: Token): void {
+  private lineTerminatorError(message: string, rule: string, left: Token): void {
     const found = this.peek();
     const context = 'line-terminator.' + rule;
     const lexeme = found.lexeme;
@@ -2380,7 +2414,11 @@ export class Parser {
     const isAsync = this.match(TokenType.ASYNC);
     const startToken = isAsync ? this.previous() : this.peek();
     if (isAsync && this.peek().line !== startToken.line) {
-      this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+      if (this.v16Syntax) {
+        this.lineTerminatorError('No line terminator between async and function', 'async-function', startToken);
+      } else {
+        this.error(DiagnosticCode.E1007, 'No line terminator between async and function', this.peek());
+      }
     }
     this.advance(); // consumes FUNCTION
 
@@ -2430,7 +2468,7 @@ export class Parser {
     if (this.match(TokenType.RBRACKET)) {
       rbracket = this.previous();
     } else {
-      this.error(DiagnosticCode.E1035, "Expected ']' to close array literal", this.peek());
+      this.missingCloser(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']' to close array literal", lbracket);
       rbracket = this.previousOrCurrent();
     }
 
@@ -2441,7 +2479,7 @@ export class Parser {
     const lbrace = this.advance();
     const properties: Property[] = [];
 
-    if (Parser.isObjectKey(this.peek())) {
+    if (this.atObjectProperty()) {
       const first = this.parseProperty();
       if (first !== null) {
         properties.push(first);
@@ -2451,7 +2489,7 @@ export class Parser {
         if (this.peek().type === TokenType.RBRACE) {
           break;
         }
-        if (!Parser.isObjectKey(this.peek())) {
+        if (!this.atObjectProperty()) {
           this.error(DiagnosticCode.E1038,
             'Expected object literal key', this.peek());
           break;
@@ -2471,7 +2509,12 @@ export class Parser {
     if (this.match(TokenType.RBRACE)) {
       rbrace = this.previous();
     } else {
-      this.error(DiagnosticCode.E1006, "Expected '}' to close object literal", this.peek());
+      const message: string = "Expected '}' to close object literal";
+      if (this.v16Syntax) {
+        this.expectCloser(TokenType.RBRACE, DiagnosticCode.E1006, message, lbrace);
+      } else {
+        this.error(DiagnosticCode.E1006, message, this.peek());
+      }
       rbrace = this.previousOrCurrent();
     }
 
@@ -2505,8 +2548,21 @@ export class Parser {
     return null;
   }
 
+  private atObjectProperty(): boolean {
+    const token: Token = this.peek();
+    return Parser.isObjectKey(token) || (this.v16Syntax && token.type === TokenType.ELLIPSIS);
+  }
+
   private parseProperty(): Property | null {
     const nameToken = this.advance();
+    if (nameToken.type === TokenType.ELLIPSIS) {
+      this.rejectedSubset(DiagnosticCode.E1042, 'Object spread is not supported; supply explicit fields',
+        nameToken, 'object-spread', 'supported DEAL syntax',
+        'Write the intended class/Record fields explicitly, preserving evaluation order and optional-field presence.',
+        'object-spread');
+      this.parseAssignment();
+      return null;
+    }
     let key: ExpressionNode | null = null;
     let name: string | null = nameToken.lexeme;
     if (nameToken.type === TokenType.LBRACKET) {
@@ -2514,7 +2570,11 @@ export class Parser {
       if (key === null) {
         return null;
       }
-      this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']' after computed key");
+      if (this.v16Syntax) {
+        this.expectCloser(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']' after computed key", nameToken);
+      } else {
+        this.expect(TokenType.RBRACKET, DiagnosticCode.E1035, "Expected ']' after computed key");
+      }
       name = null;
     } else if (nameToken.type === TokenType.STRING_LITERAL) {
       name = Parser.unescapeString(nameToken.lexeme);
@@ -2615,6 +2675,14 @@ export class Parser {
       this.error(code, message, this.peek());
     }
     return null;
+  }
+
+  private missingCloser(kind: TokenType, code: DiagnosticCode, message: string, opener: Token): void {
+    if (this.v16Syntax) {
+      this.expectCloser(kind, code, message, opener);
+    } else {
+      this.error(code, message, this.peek());
+    }
   }
 
   private expectCloser(kind: TokenType, code: DiagnosticCode, message: string, opener: Token): Token | null {
@@ -2774,7 +2842,8 @@ export class Parser {
   }
 
   private subsetError(code: DiagnosticCode, message: string, token: Token,
-                      rule: string, expected: string, guidance: string): void {
+                      rule: string, expected: string, guidance: string,
+                      difference: LanguageDifference | null = null): void {
     let lexeme = token.lexeme;
     let end = Math.min(80, lexeme.length);
     if (end < lexeme.length && end > 0) {
@@ -2782,10 +2851,11 @@ export class Parser {
       const after = lexeme.charCodeAt(end);
       if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) { end--; }
     }
-    const facts = new DiagnosticFacts('syntax.subset.' + rule, 'parse.subset',
+    let facts = new DiagnosticFacts('syntax.subset.' + rule, 'parse.subset',
       expected, token.type.name, [guidance]).withSyntax(new SyntaxContext(
       'subset.' + rule, [], token.type.name, lexeme.substring(0, end), lexeme.length,
       end < lexeme.length));
+    if (difference !== null) { facts = facts.withLanguageDifference(difference); }
     this.diagnostics.push(this.fromTokenAnchor(code, 'error', message, token).withFacts(facts));
   }
 

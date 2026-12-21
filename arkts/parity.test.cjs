@@ -75,6 +75,49 @@ test('frontend conformance diagnostics match frozen JVM', () => {
   }
   assert.equal(failures.length, 0, `${failures.length}/${files.length} mismatches; dumps in ${work}\n${failures.join('\n')}`);
 });
+test('object literal repair diagnostics match frozen JVM', () => {
+  const file = 'object-literal-repair.deal';
+  for (const literal of ['{...state, id: 1}', '{id: 1, ...state}', '{, id: 1}', '{id: 1']) {
+    const source = `// 😀\nfunction copy(state: Row): Row { return ${literal}; }`;
+    const expected = run('java', ['-cp', adapterClasspath, 'deal.arkts.test.FrontendOracle', file, source]);
+    const actual = DiagnosticStructuredOutput.toV3Json(frontendDiagnostics(source, file), null, null, null);
+    assert.equal(actual, expected, literal);
+  }
+});
+
+test('function, delimiter and import repair diagnostics match frozen JVM', () => {
+  const file = 'syntax-repair.deal';
+  for (const body of [
+    'function f() { return 1; } export class Later {}',
+    'let f = function() { return 1; };',
+    'async function f(): Promise<number>;',
+    'async /*\n*/ function f(): Promise<number> { return 1; }',
+    'let f = async /*\n*/ function(): Promise<number> { return 1; };',
+    'function f(arg): number { return 1; }',
+    'function : number { return 1; }',
+    'function f: number { return 1; }',
+    'function f(arg: number: number { return arg; }',
+    'function f(): void { return;',
+    'class Row { value: number;',
+    'function f(): number { return (1 + 2; }',
+    'function f(): number[] { return [1, 2; }',
+    'function f(): Record<string, unknown> { return {["a": 1}; }',
+    'class Row { value number; }',
+    'function f(): Record<string, unknown> { return {value 1}; }',
+    'import * foo from "./app";',
+    'import * as ;',
+    'import * as foo "./app";',
+    'import * as foo from foo;',
+    'function f(): void { try { return; } }',
+    'function f(): void { (1 + 2) = 3; }',
+  ]) {
+    const source = '// 😀\r\n' + body;
+    const expected = run('java', ['-cp', adapterClasspath, 'deal.arkts.test.FrontendOracle', file, source]);
+    const actual = DiagnosticStructuredOutput.toV3Json(frontendDiagnostics(source, file), null, null, null);
+    assert.equal(actual, expected, body);
+  }
+});
+
 function compareProject(name, sources, externals = {}, expectedStatus = 0) {
   const directory = path.join(work, name);
   for (const [file, source] of Object.entries(sources)) { const target = path.join(directory, file); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, source); }

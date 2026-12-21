@@ -278,6 +278,34 @@ function originalSyntax(source) {
   return { lexed, parsed: new Parser(lexed.tokens, dealPath, lexed.directiveEvents).parse() };
 }
 
+test('DEAL 1.6 diagnoses object spread at the ellipsis with explicit-field guidance', () => {
+  const syntax = body => {
+    const source = `// 😀\nfunction copy(state: Row): Row { return ${body}; }`;
+    const lexed = new Lexer(source, dealPath, false, true).tokenize();
+    assert.deepEqual(lexed.diagnostics, []);
+    return {source, diagnostics: new Parser(lexed.tokens, dealPath, lexed.directiveEvents, true).parse().diagnostics};
+  };
+  for (const body of ['{...state, id: 1}', '{id: 1, ...state}']) {
+    const {source, diagnostics} = syntax(body);
+    assert.deepEqual(codes({diagnostics}), ['E1042']);
+    const [{facts, range}] = diagnostics;
+    assert.equal(range.startScalarOffset, source.indexOf('...'));
+    assert.equal(source.slice(range.startScalarOffset, range.endScalarOffset), '...');
+    assert.equal(facts.reason, 'syntax.subset.object-spread');
+    assert.deepEqual(facts.guidance, [
+      'Write the intended class/Record fields explicitly, preserving evaluation order and optional-field presence.',
+    ]);
+  }
+  assert.deepEqual(syntax('{id: state.id}').diagnostics, []);
+  const invalidKey = syntax('{, id: 1}').diagnostics[0];
+  assert.equal(invalidKey.code, 'E1038');
+  assert.deepEqual(invalidKey.facts.guidance, []);
+  const {source, diagnostics} = syntax('{id: 1');
+  assert.equal(diagnostics[0].code, 'E1006');
+  assert.deepEqual(diagnostics[0].facts.guidance, ['Close the delimiter opened at the related location.']);
+  assert.equal(diagnostics[0].notes[0].range.startScalarOffset, source.indexOf('{id'));
+});
+
 function inspectedSyntax(source) {
   const diagnostics = new InspectionDiagnostics();
   const syntax = inspectDealSyntax(dealPath, source, diagnostics);
